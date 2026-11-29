@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -25,7 +26,16 @@ from silverquillm.net_card_score import (
 )
 from silverquillm.results_repo import suite_keys
 
-from ._read import MAX_USD, count, instant, mapping, number, read_json, timestamp_ms
+from ._read import (
+    MAX_USD,
+    count,
+    file_identity,
+    instant,
+    mapping,
+    number,
+    read_json,
+    timestamp_ms,
+)
 from .candidates import CandidateDisplay, candidate_display
 
 GIT_TIMEOUT = 5
@@ -358,7 +368,16 @@ def _state(path: Path) -> tuple[int, int] | None:
 class HistoryStore:
     """The Results Repo's records, re-read only where a record's files changed."""
 
-    def __init__(self, results_repo: Path | None, bench_root: Path | None = None):
+    def __init__(
+        self,
+        results_repo: Path | None,
+        bench_root: Path | None = None,
+        *,
+        on_read: Callable[[Path, tuple, Any, Any, RunSummary], None] | None = None,
+    ):
+        self.on_read = on_read
+        """Called with each record's directory, its files' identities before reading, its two
+        documents and its summary, whenever this store reads them."""
         self.results_repo = Path(results_repo) if results_repo is not None else None
         self.bench_root = Path(bench_root) if bench_root is not None else None
         self._cache: dict[Path, tuple[tuple, tuple | None, RunSummary | None]] = {}
@@ -429,8 +448,11 @@ class HistoryStore:
         return cached
 
     def _summary(self, key: tuple, manifest: Path, scores: Path, run_dir: Path) -> tuple:
+        identity = (file_identity(manifest), file_identity(scores)) if self.on_read else None
         manifest_document, scores_document = read_json(manifest), read_json(scores)
         summary = summarize(manifest_document, scores_document, run_dir)
+        if self.on_read is not None and summary is not None:
+            self.on_read(run_dir, identity, manifest_document, scores_document, summary)
         state, data = self._scoring_for(summary)
         if summary is not None and data is not None:
             try:

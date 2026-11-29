@@ -219,13 +219,15 @@ class Monitor:
             self.config = HostConfig(path=config_path(self.environ), loaded=False)
         self.locations = self._resolve()
         self.host_label = _local_host_label(self.environ, self.hostname, self.config)
+        self._records = RecordCache()
         self.history_store = HistoryStore(
-            self.locations["results_repo"].path, self.locations["bench_root"].path
+            self.locations["results_repo"].path,
+            self.locations["bench_root"].path,
+            on_read=self._prime_record,
         )
         self._history: list[RunSummary] = []
         self._history_at = float("-inf")
         self._live: dict[str, _Live] = {}
-        self._records = RecordCache()
         self._codex_readings: dict[str, tuple[float, UsageReading | None]] = {}
         self._observed: dict[tuple[str, str], UsageReading] = {}
         self._repo = RepoFreshness(None, None)
@@ -248,6 +250,12 @@ class Monitor:
 
     def path(self, key: str) -> Path | None:
         return self.locations[key].path
+
+    def _prime_record(self, directory, identity, manifest, scores, summary: RunSummary) -> None:
+        # This host's records are judged for spend (``accountable``) and for its run
+        # directories' finality, so judge them from the documents history already read.
+        if self.host_label is not None and summary.host_label == self.host_label:
+            self._records.prime_published(directory, identity, manifest, scores)
 
     def history(self, *, refresh: bool = False) -> list[RunSummary]:
         """Every record in the Results Repo clone, newest first; re-read at most every 10 s."""
@@ -444,6 +452,7 @@ class Monitor:
         containers, docker_error = self.docker()
         held = held_locks(self.proc_locks)
         profiles = login_profiles(self.path("state_root"), held, now=now)
+        history = self.history()  # first, so its reads judge this host's published records
         runs = live_runs(
             self.path("runs_dir"),
             containers,
@@ -453,7 +462,6 @@ class Monitor:
             cache=self._records,
         )
         self._track(runs)
-        history = self.history()
         views = [self._view(run, history, now) for run in runs]
         queued = queued_batches(self.path("batches_dir"))
         dispatch = dispatch_mode(self.path("batches_dir"))

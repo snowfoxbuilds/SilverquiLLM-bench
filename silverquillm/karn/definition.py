@@ -12,6 +12,7 @@ import subprocess
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path, PurePosixPath
 
@@ -131,6 +132,24 @@ def _guest_path(value: str) -> str:
     return value
 
 
+@lru_cache(maxsize=len(SCHEMES))
+def _definition_validator(version: int) -> Draft202012Validator:
+    schema = json.loads(
+        files(__package__).joinpath(f"definition-v{version}.schema.json").read_bytes()
+    )
+    return Draft202012Validator(schema)
+
+
+@lru_cache(maxsize=4096)
+def _payload_schema_valid(schema: bytes) -> bool:
+    # Keyed by canonical bytes: definitions of one candidate repeat the same payload schemas.
+    try:
+        Draft202012Validator.check_schema(json.loads(schema))
+    except SchemaError:
+        return False
+    return True
+
+
 def decode_definition(raw: bytes) -> dict:
     if len(raw) > MAX_DOCUMENT:
         raise KarnError("definition_size_limit")
@@ -141,10 +160,7 @@ def decode_definition(raw: bytes) -> dict:
         version = document.get("definition_version")
         if type(version) is not int or version not in SCHEMES:
             raise KarnError("invalid_definition:definition_version")
-    schema = json.loads(
-        files(__package__).joinpath(f"definition-v{version}.schema.json").read_bytes()
-    )
-    errors = list(Draft202012Validator(schema).iter_errors(document))
+    errors = list(_definition_validator(version).iter_errors(document))
     if errors:
         location = ".".join(str(part) for part in errors[0].absolute_path)
         raise KarnError("invalid_definition" + (":" + location if location else ""))
@@ -192,10 +208,8 @@ def decode_definition(raw: bytes) -> dict:
             )
             if effective["access"] == "read_only":
                 raise KarnError("read_only_output_surface")
-        try:
-            Draft202012Validator.check_schema(row["schema"])
-        except SchemaError:
-            raise KarnError("invalid_payload_schema") from None
+        if not _payload_schema_valid(canonical(row["schema"])):
+            raise KarnError("invalid_payload_schema")
     bootstrap = runtime["bootstrap"]
     if bootstrap:
         for key in ("identity_input", "handoff", "home", "shell"):

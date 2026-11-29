@@ -13,7 +13,7 @@ from pathlib import Path
 from silverquillm.karn.records import InvalidRunRecordError, KarnIdentity
 from silverquillm.karn.subscription_usage import provider_for
 
-from ._read import count, instant, mapping, read_json
+from ._read import count, file_identity, instant, mapping, read_json
 from .candidates import CandidateDisplay, candidate_display
 from .containers import RunContainer
 from .history import RunSummary, validated_summary
@@ -85,12 +85,14 @@ UNREADABLE_PUBLISHED = "unreadable_published_record"
 AMBIGUOUS_PUBLISHED = "ambiguous_published_record"
 
 
-def _file_state(path: Path) -> tuple[int, int, int] | None:
-    try:
-        info = os.stat(path, follow_symlinks=False)
-    except OSError:
+def _published_summary(directory: Path, manifest: object, scores: object) -> RunSummary | None:
+    """As ``read_record`` requires, a published record's identity must match its directory."""
+    summary = validated_summary(manifest, scores, directory)
+    if summary is not None and (
+        summary.run_id != directory.name or summary.candidate_hash != directory.parent.name
+    ):
         return None
-    return (info.st_ino, info.st_mtime_ns, info.st_size)
+    return summary
 
 
 @dataclass
@@ -111,7 +113,7 @@ class RecordCache:
 
     def read(self, path: Path) -> RunSummary | str | None:
         """The retained record at ``path``, None when absent, or ``UNREADABLE``."""
-        key = _file_state(path)
+        key = file_identity(path)
         if key is None:
             self._retained.pop(path, None)
             return None
@@ -132,17 +134,21 @@ class RecordCache:
             self._published.pop(directory, None)
             return None
         manifest, scores = directory / "manifest.json", directory / "scores.json"
-        key = (_file_state(manifest), _file_state(scores))
+        key = (file_identity(manifest), file_identity(scores))
         cached = self._published.get(directory)
         if cached is None or cached[0] != key:
-            summary = validated_summary(read_json(manifest), read_json(scores), directory)
-            if summary is not None and (
-                summary.run_id != directory.name or summary.candidate_hash != directory.parent.name
-            ):
-                summary = None
-            cached = (key, summary)
+            cached = (key, _published_summary(directory, read_json(manifest), read_json(scores)))
             self._published[directory] = cached
         return cached[1] if cached[1] is not None else UNREADABLE
+
+    def prime_published(
+        self, directory: Path, key: tuple, manifest: object, scores: object
+    ) -> None:
+        """Judge a published record from documents a caller already read, under the file
+        identities it saw before reading them, so ``published`` need not read them again."""
+        cached = self._published.get(directory)
+        if cached is None or cached[0] != key:
+            self._published[directory] = (key, _published_summary(directory, manifest, scores))
 
     def select(self, run_dir: Path, record: RunSummary | None) -> None:
         if record is not None:

@@ -21,6 +21,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 from silverquillm.results_repo import (
@@ -129,6 +130,24 @@ class KarnIdentity:
         return result
 
 
+@lru_cache(maxsize=1024)
+def _recorded_definition(raw: bytes) -> tuple | None:
+    """A recorded definition's digest, id, image and version, None when it does not decode.
+
+    Records of one candidate embed the same definition, so each is decoded once per process.
+    """
+    try:
+        definition = decode_definition(raw)
+    except KarnError:
+        return None
+    return (
+        digest(canonical(definition)),
+        definition["definition_id"],
+        definition["image"],
+        definition["definition_version"],
+    )
+
+
 @dataclass
 class KarnRunRecord:
     manifest: dict
@@ -211,15 +230,17 @@ class KarnRunRecord:
         except (TypeError, ValueError):
             raise InvalidRunRecordError("run_date must be a timestamp with a timezone") from None
         try:
-            definition = decode_definition(canonical(self.run_metadata["candidate_definition"]))
+            recorded = _recorded_definition(canonical(self.run_metadata["candidate_definition"]))
         except KarnError:
             raise InvalidRunRecordError("invalid recorded definition") from None
+        if recorded is None:
+            raise InvalidRunRecordError("invalid recorded definition")
         identity = self.candidate
-        if (
-            digest(canonical(definition)) != identity.definition_digest
-            or definition["definition_id"] != identity.definition_id
-            or definition["image"] != identity.image
-            or definition["definition_version"] != identity.definition_version
+        if recorded != (
+            identity.definition_digest,
+            identity.definition_id,
+            identity.image,
+            identity.definition_version,
         ):
             raise InvalidRunRecordError("recorded definition does not match candidate identity")
         execution = self.run_metadata["execution"]
