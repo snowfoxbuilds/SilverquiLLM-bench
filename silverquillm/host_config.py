@@ -85,6 +85,12 @@ class HostConfig:
     anthropic_concurrency: int | None = None
     """``[model_server] anthropic_concurrency``: how many Anthropic-engine runs may be live at
     once; None for the bench's default (#291)."""
+    monitor_snapshot: Path | None = None
+    """Where an open dashboard keeps its Monitor Snapshot; None writes none
+    (RUN-MONITORING.md, Command and scope)."""
+    max_live_runs: int | None = None
+    """How many runs the scheduler may have live at once across every pool; None for no cap
+    beyond the pools' own."""
 
 
 @dataclass(frozen=True)
@@ -105,8 +111,17 @@ def config_path(environ: Mapping[str, str] | None = None) -> Path:
 def load_host_config(
     path: Path | None = None, environ: Mapping[str, str] | None = None
 ) -> HostConfig:
-    """Read the configuration file; a missing file yields the defaults."""
-    path = config_path(environ) if path is None else path
+    """Read the configuration file; a missing file yields the defaults.
+
+    Whatever else reading or parsing the file raises (``RecursionError`` from deep nesting, a
+    ``ValueError`` from an absurd number) is a ``HostConfigError`` naming the file: callers
+    catch only that, and one escaping a scheduler pass would interrupt every live run.
+    """
+    if path is None:
+        try:
+            path = config_path(environ)
+        except RuntimeError as error:
+            raise HostConfigError(f"host configuration path: {error}") from None
     try:
         with path.open("rb") as handle:
             document = tomllib.load(handle)
@@ -114,23 +129,43 @@ def load_host_config(
         return HostConfig(path=path, loaded=False)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise HostConfigError(f"{path}: {error}") from None
+    except Exception as error:  # noqa: BLE001 - see the docstring
+        raise HostConfigError(f"{path}: {type(error).__name__}: {error}") from None
+    try:
+        return _host_config(path, document)
+    except HostConfigError:
+        raise
+    except Exception as error:  # noqa: BLE001 - see the docstring
+        raise HostConfigError(f"{path}: {type(error).__name__}: {error}") from None
+
+
+def _host_config(path: Path, document: dict) -> HostConfig:
     unknown = sorted(
-        set(document) - set(LOCATIONS) - {"usage_rates", "monitor", "host_label", "model_server"}
+        set(document)
+        - set(LOCATIONS)
+        - {
+            "usage_rates",
+            "monitor",
+            "host_label",
+            "model_server",
+            "monitor_snapshot",
+            "max_live_runs",
+        }
     )
     if unknown:
         raise HostConfigError(f"{path}: unknown key(s) {', '.join(unknown)}")
-    locations = {}
-    for key in LOCATIONS:
-        if key in document:
-            value = document[key]
-            if not isinstance(value, str) or not value.strip():
-                raise HostConfigError(f"{path}: {key} must be a non-empty path string")
-            location = Path(value).expanduser()
-            # A relative path is relative to the file, never to whichever directory a command runs in.
-            locations[key] = location if location.is_absolute() else path.parent / location
+    locations = {key: _file_path(path, key, document[key]) for key in LOCATIONS if key in document}
+    monitor_snapshot = (
+        _file_path(path, "monitor_snapshot", document["monitor_snapshot"])
+        if "monitor_snapshot" in document
+        else None
+    )
     host_label = document.get("host_label")
     if host_label is not None and (not isinstance(host_label, str) or not host_label.strip()):
         raise HostConfigError(f"{path}: host_label must be a non-empty string")
+    max_live_runs = document.get("max_live_runs")
+    if max_live_runs is not None and (type(max_live_runs) is not int or max_live_runs < 1):
+        raise HostConfigError(f"{path}: max_live_runs must be a positive integer")
     return HostConfig(
         path=path,
         loaded=True,
@@ -138,8 +173,26 @@ def load_host_config(
         usage_rates=_usage_rates(path, document.get("usage_rates", {})),
         theme=_theme(path, document.get("monitor", {})),
         host_label=host_label,
+        monitor_snapshot=monitor_snapshot,
+        max_live_runs=max_live_runs,
         **_model_server(path, document.get("model_server", {})),
     )
+
+
+def _file_path(path: Path, key: str, value) -> Path:
+    if not isinstance(value, str) or not value.strip():
+        raise HostConfigError(f"{path}: {key} must be a non-empty path string")
+    location = _expanded(path, key, value)
+    # A relative path is relative to the file, never to whichever directory a command runs in.
+    return location if location.is_absolute() else path.parent / location
+
+
+def _expanded(path: Path, key: str, value: str) -> Path:
+    """``value`` with a leading ``~`` expanded; ``~name`` with no such home is a config error."""
+    try:
+        return Path(value).expanduser()
+    except RuntimeError as error:
+        raise HostConfigError(f"{path}: {key} {value!r}: {error}") from None
 
 
 def _model_server(path: Path, table) -> dict:
@@ -167,7 +220,7 @@ def _model_server(path: Path, table) -> dict:
     def location(value, key):
         if not isinstance(value, str) or not value.strip():
             raise HostConfigError(f"{path}: {key} must be a non-empty path string")
-        resolved = Path(value).expanduser()
+        resolved = _expanded(path, key, value)
         return resolved if resolved.is_absolute() else path.parent / resolved
 
     builds = table.get("llama_cpp", {})
@@ -212,7 +265,11 @@ def _gpu_slots(path: Path, slots) -> tuple[str, ...]:
             raise HostConfigError(
                 f'{path}: [model_server] gpu_slots entries are GPU indices like "0" or "0,1"'
             )
-        numbers = {int(index) for index in indices}
+        try:
+            numbers = {int(index) for index in indices}
+        except ValueError as error:
+            # An index of thousands of digits passes the pattern but not Python's int limit.
+            raise HostConfigError(f"{path}: model_server.gpu_slots: {error}") from None
         if len(numbers) != len(indices) or numbers & seen:
             raise HostConfigError(
                 f"{path}: [model_server] gpu_slots may not name a GPU twice ({slot})"

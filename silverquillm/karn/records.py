@@ -21,6 +21,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 from silverquillm.results_repo import (
@@ -31,7 +32,15 @@ from silverquillm.results_repo import (
     suite_keys,
 )
 
-from .definition import DIGEST, SCHEMES, KarnError, canonical, decode_definition, digest
+from .definition import (
+    DIGEST,
+    MAX_CACHED_INPUT,
+    SCHEMES,
+    KarnError,
+    canonical,
+    decode_definition,
+    digest,
+)
 from .observations import (
     SUBAGENT_EFFORTS_MAX,
     SUBAGENT_LABEL_MAX,
@@ -129,6 +138,32 @@ class KarnIdentity:
         return result
 
 
+def _decode_recorded(raw: bytes) -> tuple | None:
+    """A recorded definition's digest, id, image and version, None when it does not decode."""
+    try:
+        definition = decode_definition(raw)
+    except KarnError:
+        return None
+    return (
+        digest(canonical(definition)),
+        definition["definition_id"],
+        definition["image"],
+        definition["definition_version"],
+    )
+
+
+# Records of one candidate embed the same definition, so each is decoded once per process.
+_recorded_definition = lru_cache(maxsize=1024)(_decode_recorded)
+
+
+def _judged_definition(raw: bytes) -> tuple | None:
+    """The recorded definition's verdict, cached unless the input is too large to key on
+    (which includes every one over the definition size limit)."""
+    if len(raw) > MAX_CACHED_INPUT:
+        return _decode_recorded(raw)
+    return _recorded_definition(raw)
+
+
 @dataclass
 class KarnRunRecord:
     manifest: dict
@@ -211,15 +246,17 @@ class KarnRunRecord:
         except (TypeError, ValueError):
             raise InvalidRunRecordError("run_date must be a timestamp with a timezone") from None
         try:
-            definition = decode_definition(canonical(self.run_metadata["candidate_definition"]))
+            recorded = _judged_definition(canonical(self.run_metadata["candidate_definition"]))
         except KarnError:
             raise InvalidRunRecordError("invalid recorded definition") from None
+        if recorded is None:
+            raise InvalidRunRecordError("invalid recorded definition")
         identity = self.candidate
-        if (
-            digest(canonical(definition)) != identity.definition_digest
-            or definition["definition_id"] != identity.definition_id
-            or definition["image"] != identity.image
-            or definition["definition_version"] != identity.definition_version
+        if recorded != (
+            identity.definition_digest,
+            identity.definition_id,
+            identity.image,
+            identity.definition_version,
         ):
             raise InvalidRunRecordError("recorded definition does not match candidate identity")
         execution = self.run_metadata["execution"]

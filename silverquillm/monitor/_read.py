@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -18,6 +19,16 @@ MAX_USD = Decimal(10) ** 12
 MAX_COUNT = 10**15
 # 9999-12-31T23:59:59.999Z, the last instant a datetime can hold.
 MAX_TIMESTAMP_MS = 253_402_300_799_999
+
+
+def file_identity(path: Path) -> tuple[int, int, int] | None:
+    """A file's inode, modification time and size, never followed through a link; None when
+    it cannot be read. A record whose files keep their identity keeps its verdict."""
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    return (info.st_ino, info.st_mtime_ns, info.st_size)
 
 
 def read_json(path: Path, *, limit: int = MAX_DOCUMENT) -> Any:

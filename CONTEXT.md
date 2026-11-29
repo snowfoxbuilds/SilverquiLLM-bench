@@ -4,6 +4,11 @@ Canonical terms for this project. Coding agents and specs use these terms exactl
 
 ## Terms
 
+Terms for running and reading benchmark runs carry one of three tags (grilling 2026-11-29).
+*(run data)* is what a run is, as its Run Record says; *(operations)* builds, queues and collects runs; *(analysis)* groups, grades and compares them.
+Analysis terms may build on operations terms (an Arm is made of Campaigns); operations terms never depend on analysis terms.
+Untagged terms are the benchmark's own content.
+
 **Ability Word**
 
 Italicized flavor label printed on a card naming a triggered or static effect (e.g. Converge, Prepared, Opus, Paradigm, Landfall, Heroic). Has no inherent rules meaning — the actual rules text follows the label and produces the behavior. Tests target the behavior described by that text, never the label itself.
@@ -22,12 +27,19 @@ The `tests.py` files a coding agent writes during a Tested Mode run — one per 
 
 _Avoid_: "benchmark tests" (ambiguous — "benchmark" already names Run/Tier/Mode, and Audited Tests also serve the benchmark), "candidate tests" (reserve for promotion candidates mined from Agent Tests), "harvested tests" (Harvested Results is the post-harvest dataset; pre-harvest these are Agent Tests)
 
-**Agent Turn**
+**Agent Turn** *(run data)*
 
 One model response or one tool call made during a Benchmark Run, including descendant-agent work.
 The total combines both kinds of event; response and tool-call counts remain separately observable (grilling 2026-09-26).
 
 _Avoid_: "Codex turn" (one native user request can contain many Agent Turns), "tool call" as a synonym for the total
+
+**Arm** *(analysis)*
+
+A group of a Study's runs that its analysis compares as one side of a comparison, such as a baseline, a new release, or a control (grilling 2026-11-29).
+Usually one Campaign's counting runs; sometimes several Campaigns pooled, part of one, or runs selected otherwise.
+It is named in its analysis, never in a file of its own, and one Campaign may be a different Arm in each Study that uses it.
+_Avoid_: "campaign" for this (a Campaign is what was collected), "variant"
 
 **Attributed Card**
 
@@ -79,7 +91,7 @@ An unmodified Workspace now scores 0 on the Net Card Score, and its per-test out
 
 _Avoid_: "Baseline Score", "zero point"
 
-**Batch**
+**Batch** *(operations)*
 
 A group of runs queued together: one Batch TOML in the host's batch directory, holding an optional `not_before` (RFC 3339 with an offset) and an ordered list of run specs (Karn build output + construct + benchmark, with an optional budget).
 Historical Candidate Bundle batches (candidate ref + mode) are unsupported and never run.
@@ -91,7 +103,7 @@ Edits to a running Batch affect only not-yet-started runs; a failed run continue
 
 _Avoid_: "job" (the substrate's job dir is a different concept), "queue entry" for the file (a Batch holds several runs)
 
-**Benchmark Candidate**
+**Benchmark Candidate** *(run data)*
 
 An executable agent configuration selected for evaluation.
 For Karn, the candidate is an immutable image paired with the Construct Definition, version 4 or 5, that selects its runtime behavior (grilling 2026-09-26).
@@ -106,7 +118,7 @@ New Karn runs take their planning and task guidance from the selected benchmark,
 
 _Avoid_: "execution mode" (Automaton versus Vehicle is an upstream distinction), "strategy" (candidate behavior)
 
-**Benchmark Run**
+**Benchmark Run** *(run data)*
 
 One budgeted execution of a Benchmark Candidate against a benchmark's entire Card Pool and instruction data, followed by harvesting and Audited Eval.
 Each run has its own observations and results, including when it belongs to a Resume Chain.
@@ -126,11 +138,13 @@ Benchmark mode (`MODE=blind`) where the prompt does not instruct the agent to wr
 
 _Avoid_: "blind implementation" as a noun (deprecated — was `blind_impl.py`)
 
-**Campaign**
+**Campaign** *(operations)*
 
-A group of Benchmark Runs with exactly the same settings: the same Candidate Hash, benchmark workspace and budget, each run one more data point (grilling 2026-10-14).
-Membership follows from the Run Records; a campaign file in the Results Repo states its target and the run attributes a run needs to count.
-_Avoid_: "batch" for this (a Batch is only what was queued together), "sweep" (a sweep is several campaigns)
+A group of Benchmark Runs with exactly the same settings, the same Candidate Hash, benchmark workspace and budget, collected in one window of time, each run one more data point (grilling 2026-10-14).
+Membership follows from the Run Records: a run is a member when its settings match and it started inside the campaign's collection window (grilling 2026-11-29).
+The windows of one set of settings never overlap, so re-running an image after its campaign closed starts a new campaign.
+A campaign file in the Results Repo states its target, its window, the Run Attributes a run needs to count, and the issue whose Sweep created it; it names no Cohort or Study.
+_Avoid_: "batch" for this (a Batch is only what was queued together), "arm" (an Arm is how an analysis uses runs, often a campaign's)
 
 **Candidate Bundle** *(legacy interchange format)*
 
@@ -138,7 +152,7 @@ The self-contained directory artifact a Benchmark Candidate is exchanged as: the
 
 _Avoid_: "worker-type TOML" as the candidate input (a bare TOML is not self-contained — it references Config Repo siblings), "candidate config"
 
-**Candidate Hash**
+**Candidate Hash** *(run data)*
 
 The bench's key for a verified candidate: the SHA-256 of the canonical JSON of the whole identity triple `{"adapter", "base_digest", "instruction_hash"}` (`silverquillm.results_repo.candidate_hash`; the-ozolith's canonical identity omits the adapter name, so the instruction hash alone is not injective over the triple). Names `results/<candidate-hash>/` in the Results Repo and, as its first eight characters (`hash8`), the `candidates/<slug>--<hash8>/` directory of a checked-in candidate (#39 §4: identity-hash suffix, flat, deduplicating). A recorded value everywhere it appears: recomputed on every run and every test run.
 
@@ -156,14 +170,14 @@ JSON file (`card_spec.json`) containing a card's name, mana cost, type line, and
 
 _Avoid_: "card data", "card definition"
 
-**Cards Broken**
+**Cards Broken** *(analysis)*
 
 The existing cards with at least one failing Collateral Test attributed to them after the agent's changes (grilling 2026-10-14).
 Subtracted in the Net Card Score.
 
 _Avoid_: "regressions", "cards regressed"
 
-**Cards Fixed**
+**Cards Fixed** *(analysis)*
 
 The cards other than targets hosting a related Known Defect whose attributed Dependency Tests all pass after the agent's changes (grilling 2026-10-14).
 A related Known Defect hosted on a target card counts toward Cards Implemented instead (grilling 2026-10-19).
@@ -171,7 +185,7 @@ Fixing a Known Defect that no target card depends on earns nothing, and a Depend
 
 _Avoid_: "defects fixed" (the count is of cards, one card per mechanic)
 
-**Cards Implemented**
+**Cards Implemented** *(analysis)*
 
 The target cards whose attributed Implementation Tests and Dependency Tests all pass (grilling 2026-10-14, 2026-10-19).
 The count is all-or-nothing per card, so a card with many tests weighs the same as a card with few.
@@ -184,12 +198,12 @@ Retired with the MSH benchmark: the checkpoint/capability-DAG design served boun
 
 _Avoid_: "Output Snapshot" (runner-owned 60-second Git commits), "snapshot" alone
 
-**Cohort**
+**Cohort** *(analysis)*
 
 A named group of Benchmark Runs that are comparable analytically, kept in the Results Repo as a member list, its acceptance criteria and its current grading inputs (grilling 2026-10-14).
-A label that makes querying easier, never the ground truth of any run attribute: whether a run counts is decided by each analysis.
-Every run is in exactly one default cohort (same benchmark and benchmark workspace); ad hoc cohorts may overlap it.
-_Avoid_: "cohort" for the regrade summary's candidate × grading-inputs groups
+A label that makes querying easier, never the ground truth of any Run Attribute: whether a run counts is decided by each analysis.
+A cohort is either a default cohort, one per benchmark workspace holding every run on it, or a Study; Studies may overlap default cohorts and each other.
+_Avoid_: "cohort" for the regrade summary's candidate × grading-inputs groups, "ad hoc cohort" (say Study)
 
 **Collateral Test**
 
@@ -198,6 +212,11 @@ Failing it after the agent's changes is a collateral mistake: the agent broke be
 Collateral Tests are one group across the FDN and engine suites, each counting toward an existing card, so every engine breakage shows up as a broken existing card.
 
 _Avoid_: "regression" for the failure
+
+**Collection Window** *(operations)*
+
+The span of time in which a Campaign collects runs, including its opening and excluding its closing; a run on the Campaign's Settings Key belongs to it only when its recorded execution start (else its run date) falls inside the window (grilling 2026-11-29).
+_Avoid_: "batch window"
 
 **Combined Regression** *(retired — grilling 2026-10-14)*
 
@@ -213,7 +232,7 @@ Classification of card difficulty: trivial (1×), simple (2×), medium (3×), co
 
 _Avoid_: "difficulty level", "tier" (as a standalone key name)
 
-**Construct Definition**
+**Construct Definition** *(run data)*
 
 The Karn-owned artifact binding an immutable image to its declared execution behavior and required runtime facilities.
 Distinct Construct Definitions may select the same image.
@@ -226,7 +245,7 @@ When an LLM has seen target card implementations in its training data, invalidat
 
 _Avoid_: "data leakage" (too generic)
 
-**Cooldown**
+**Cooldown** *(operations)*
 
 One window, from a start to an end, during which a Login Profile or a GPU Slot takes no new Benchmark Run, such as while a subscription nears a usage limit or while the operator wants a GPU for other work (grilling 2026-10-08; generalized grilling 2026-11-18).
 It gates only the launch of a run: a run that took the profile or GPU Slot before the window began keeps it until it ends, whatever its budget, and the window ends by itself, except that a GPU Slot's Cooldown is extended while its GPUs are still used outside the bench (grilling 2026-11-19).
@@ -234,7 +253,7 @@ A Cooldown on a Login Profile may be scoped to Fable runs only, leaving the prof
 
 _Avoid_: "Login Cooldown" (renamed, ADR-024), "disabled slot", "pause" (the profile stays enrolled and its runs are not paused), "lockout", "reservation"
 
-**Cooldown Schedule**
+**Cooldown Schedule** *(operations)*
 
 The set of Cooldowns, in force or still to come, that one Login Profile or one GPU Slot holds (grilling 2026-11-18).
 A Cooldown already in force and one that starts in the future are the same kind of thing; the operator writes either, a Usage Limit writes one when it trips, and a Provider Limit Stop writes one until the limit's reset (grilling 2026-11-29).
@@ -275,14 +294,6 @@ Modification or addition to `engine/` files by the agent during a benchmark run.
 
 _Avoid_: "engine modification" (neutral — use "engine extension" to imply additive/constructive intent)
 
-**Engine Regression** *(retired — grilling 2026-10-14)*
-
-Retired evaluation dimension (ADR-021).
-Was: the Audited Engine Tests run against the agent's final Writable Engine and reported as their own pass rate.
-They are now the engine suite, whose tests are Dependency Tests or Collateral Tests, each counting toward an existing card.
-
-_Avoid_: "Engine Regression", "engine test" alone (say "Audited Engine Tests" or "Engine Reference Tests")
-
 **Engine Reference Tests**
 
 The agent-visible core MTG-engine mechanics tests at `workspace/engine_tests/` (mana, stack, combat, state-based actions, etc.), staged so agents can check their Engine Extensions locally (ADR-006).
@@ -291,7 +302,15 @@ The graded counterpart is the hidden Audited Engine Tests suite.
 
 _Avoid_: "Engine Tests" alone (formerly named both the visible and the graded suite), "engine test" alone
 
-**Estimated Cost**
+**Engine Regression** *(retired — grilling 2026-10-14)*
+
+Retired evaluation dimension (ADR-021).
+Was: the Audited Engine Tests run against the agent's final Writable Engine and reported as their own pass rate.
+They are now the engine suite, whose tests are Dependency Tests or Collateral Tests, each counting toward an existing card.
+
+_Avoid_: "Engine Regression", "engine test" alone (say "Audited Engine Tests" or "Engine Reference Tests")
+
+**Estimated Cost** *(run data)*
 
 The bench's own API-equivalent USD estimate of a Benchmark Run's observed model usage, priced from a versioned model-price table.
 It supports resource-use comparisons and does not represent the actual subscription charge attributable to the run (grilling 2026-09-26).
@@ -299,7 +318,7 @@ It checks the Reported Cost on each request the price table prices fully, and is
 
 _Avoid_: "billed cost", "subscription cost" for this estimate
 
-**Estimated Weekly Usage**
+**Estimated Weekly Usage** *(operations)*
 
 The share of one Login Profile's weekly subscription allowance that is used up, as the operator monitor estimates it (grilling 2026-10-07).
 It starts from the provider's own newest usage reading for that Login Profile while that reading's weekly window lasts, and adds Run Cost observed since, converted at a host-configured provider rate.
@@ -308,7 +327,7 @@ It is an operating aid, not a measurement of any Benchmark Run.
 
 _Avoid_: "quota", "credits", "credential slot usage"
 
-**Exclusion**
+**Exclusion** *(run data)*
 
 A write-once Results Repo entry that leaves one Run Record out of every analysis, naming a reason code and a note, without changing the record.
 A rule excludes a run on an observed fact, such as a host failure or zero Agent Turns; an operator excludes anything a rule cannot see, and a superseded run names the record that replaces it.
@@ -342,14 +361,21 @@ The immutable, benchmark-owned vocabulary of Player Decision kinds and attribute
 
 _Avoid_: "symbol" alone (collides with MTG mana symbols), "symbol set"
 
-**GPU Slot**
+**GPU Slot** *(operations)*
 
 A host-local set of GPUs that one model-server run claims at a time and on which its model server runs (grilling 2026-11-16).
 A host's GPU Slots are the number of model-server runs it serves at once, as its Login Profiles are for subscription runs.
 
 _Avoid_: "server slot" and "model-server slot" (llama-server's own `-np` slots are parallel decoding sequences), "slot" alone (Login Profiles are named `slot-<n>`)
 
-**Grader Container**
+**Grade** *(run data)*
+
+The per-test outcomes of one Benchmark Run on one set of grading inputs (grilling 2026-11-29).
+The Run Record holds the Grade the bench made at the run's end, or none when grading failed; a Regrade adds another.
+A Campaign counts a run as graded only by the Grade in its own Run Record, so no Study's choice of grading inputs changes what a Campaign collects.
+_Avoid_: "score" for the outcomes (a score, such as the Net Card Score, is derived from a Grade)
+
+**Grader Container** *(operations)*
 
 The network-less, bench-owned container in which every grading pass and engine-viability probe runs the candidate's code, so candidate code never executes on the benchmark host.
 It protects the host, not the integrity of the candidate's own score.
@@ -372,7 +398,7 @@ The consolidated dataset produced by the harvest script from all Validated Resul
 
 _Avoid_: "harvest" alone, "test dump"
 
-**Held Run**
+**Held Run** *(operations)*
 
 A Resumable Run whose latest Run Leg's workload ended at a Provider Limit Stop or an interruption, kept unpublished and ungraded until the operator resumes it or settles it (grilling 2026-11-29; ADR-025).
 It holds no Login Profile and no container; only the operator ends the hold, and settling grades its partial work.
@@ -449,21 +475,21 @@ A benchmark is built by porting a copy of it.
 
 _Avoid_: "master workspace", "reference workspace"
 
-**Login Block**
+**Login Block** *(operations)*
 
 A hold that keeps one Login Profile out of every new Benchmark Run because its login plugin reported that the login must be signed in again, as after it expired (grilling 2026-11-04).
 Runs treat a blocked profile as busy and wait for it, but the block never ends by itself: only signing the profile in again, or the operator lifting it, ends it.
 
 _Avoid_: "expired slot", "broken slot", "disabled slot", "Cooldown" (a Cooldown is a window with an end; a block ends only by signing in or by the operator)
 
-**Login Pool**
+**Login Pool** *(operations)*
 
 The host-local set of Login Profiles enrolled through one login plugin, such as every Claude subscription login on the host.
 A run takes any free profile from its candidate's pool, so the number of profiles is the number of runs that provider can serve at once (grilling 2026-09-28).
 
 _Avoid_: "credential pool" (a profile holds one login, never a copied credential)
 
-**Login Profile**
+**Login Profile** *(operations)*
 
 One host-local subscription login in a Login Pool, through which a run authenticates independently of Benchmark Candidate identity.
 Any candidate using the pool's login plugin may use any of its profiles, and only one run uses a profile at a time on the host (grilling 2026-09-26; pooled grilling 2026-09-28).
@@ -476,28 +502,38 @@ Refinements riding on a Player Decision (spend restrictions, snow, doesn't-empty
 
 _Avoid_: "tags" (working name)
 
-**Multi-leg Run**
+**Monitor Cache** *(operations)*
+
+What the run monitor has derived from a host's files, kept between invocations so a monitor or `top --json` started cold costs what a warm poll does (grilling 2026-11-29, #259).
+_Avoid_: "snapshot" for this (a Monitor Snapshot is what the monitor shows, not what it remembers)
+
+**Monitor Snapshot** *(operations)*
+
+The document `top --json` prints, kept in a file while the monitor runs so a reader on another host sees this host's runs, queue and logins without running anything here (grilling 2026-11-29).
+_Avoid_: "status file"
+
+**Multi-leg Run** *(run data)*
 
 A Karn Benchmark Run executed in more than one Run Leg (grilling 2026-11-29; ADR-025).
 It keeps one run id, Workspace, budget and Run Record, its record lists its legs, and analyses count it by default.
 
 _Avoid_: "Resumed Run" (Karn's term for a Run, not a Benchmark Run), "Resume Leg" and "Resume Chain" (the historical lineage's linked, independent runs), "rerun" (a fresh execution is another Benchmark Run), "recovered run" (recovery settles a run without executing it again)
 
-**Net Card Score**
+**Net Card Score** *(analysis)*
 
 The headline score of a Benchmark Run (grilling 2026-10-14): Cards Implemented plus Cards Fixed minus Cards Broken, over the number of target cards plus the other cards hosting related Known Defects.
 An unmodified Workspace scores 0 and the Known-Best Workspace with the Test Oracle Impls scores 1; a run that breaks more existing cards than it makes work scores below 0, with no floor.
 
 _Avoid_: "overall score", the target-card test pass rate as the headline
 
-**Output Snapshot**
+**Output Snapshot** *(run data)*
 
 A periodic runner-retained copy of the Workspace during a Benchmark Run, used as progress evidence and a possible fallback for grading.
 Karn retains copies with content digests and capture times under the [Karn Benchmark Contract](docs/specs/KARN-BENCHMARK-CONTRACT.md#operator-entrypoints-and-records); historical image runs stored snapshots as host-side Git commits.
 
 _Avoid_: "checkpoint" (overloaded with spec checkpoints), "progress log" (that's `progress.jsonl`)
 
-**Pipeline Validation Run**
+**Pipeline Validation Run** *(operations)*
 
 A benchmark run whose purpose is to validate that the orchestration pipeline works end-to-end (workspace staging, container launch, result harvesting, evaluation). Not intended to produce meaningful scores — audited tests are not required. Precedes scored benchmark runs.
 
@@ -541,7 +577,7 @@ A Benchmark Candidate checked into the bench repo's `candidates/<slug>--<hash8>/
 
 _Avoid_: "imported candidate", "registered candidate" (nothing is registered — the directory is discovered)
 
-**Provider Limit Stop**
+**Provider Limit Stop** *(run data)*
 
 The ending of a Resumable Run's Run Leg at its subscription's own usage limit: the Recipe's runtime files end the native CLI at the first request the provider rejects and report the ending, with the limit's reset time when the CLI gave one (grilling 2026-11-29).
 It is a cause outside the candidate, so the run becomes a Held Run; a run that is not resumable never has one, and meets a usage limit as it always has, and neither does a candidate with no subscription login.
@@ -567,13 +603,19 @@ They may be wrong, including by encoding a Known Defect; a good agent fixes a te
 
 _Avoid_: "visible tests" (informal), "staged tests" (informal)
 
+**Regrade** *(run data)*
+
+A Grade of an existing Benchmark Run made after it, on any grading inputs including its original ones, published beside the Run Record and never in it.
+Choosing which inputs a Study reads its grades on, and re-scoring it onto them, is analysis; the published Regrade itself is run data.
+_Avoid_: "rerun" (a Regrade never runs the model again)
+
 **Replay Validation**
 
 Engine correctness check that replays 17lands GRE (Game Rules Engine) state streams through the Python engine and verifies full game state at every GRE message boundary. Data source: 17lands pre-parsed GRE JSON — clean JSON files containing `GameStateType_Full` and `GameStateType_Diff` messages with object-level fidelity (zones, gameObjects by `grpId`/`instanceId`, life totals, annotations). Execution model: **observer mode** with state-diff comparison — seat 1 (17lands user) fully validated, seat 2 (opponent) actions oracle-injected from public game objects. Single parser, single format. See [17lands Replay Data Schema](docs/specs/17LANDS-REPLAY-SCHEMA.md) and [ADR-003](docs/adr/ADR-003-replay-validation-over-differential-testing.md).
 
 _Avoid_: "differential testing" (deprecated XMage approach), "checkpoint validation" (we do full state comparison, not just EOT checkpoints), "aggregate CSV" (that's a different 17lands dataset)
 
-**Reported Cost**
+**Reported Cost** *(run data)*
 
 The API-equivalent USD figure a Benchmark Run's native agent CLI reports for its own model requests, such as Claude Code's per-request cost.
 Like the Estimated Cost it is not the subscription charge; unlike it, the bench does not compute it, so it covers pricing the bench's table lacks (ADR-023).
@@ -581,7 +623,7 @@ Codex reports none.
 
 _Avoid_: "actual cost", "billed cost"
 
-**Results Repo**
+**Results Repo** *(run data)*
 
 The dedicated private git repository `bench-results` that is the home of benchmark results (#39 §3), git-as-truth: one Run Record per Benchmark Run, filed under its Candidate Hash, with Exclusions and each record's Workspace Archive beside the records.
 It also holds the operator runbook (its `AGENTS.md`), Cohorts, Campaigns, published regrades and analyses, and is the working directory of operational agents (grilling 2026-10-14).
@@ -590,7 +632,7 @@ Historical `ozolith-v1` candidates keep their vendored Candidate Bundle beside t
 
 _Avoid_: "results dir" (the per-run `docker/<image>/results/` working output), "leaderboard repo" (publishing is the separate port into the bench repo's `published/` — see Published Result)
 
-**Resumable Run**
+**Resumable Run** *(run data)*
 
 A Karn Benchmark Run launched with resuming turned on, by its Batch's `resumable` setting or a direct run's flag (grilling 2026-11-29; ADR-025).
 Only such a run is ever held, and only when its workload was cut short; resuming is best-effort, and every other run behaves as if resuming did not exist.
@@ -616,13 +658,19 @@ Extra lines the runner appends to the User Prompt when staging a Resume Leg. Alw
 
 _Avoid_: "resume notice", "resume header"
 
-**Run Cost**
+**Run Attribute** *(run data)*
+
+A fact about one Benchmark Run computed on demand from its Run Record, Exclusions and Regrades, such as whether it executed, was graded, or used its requested model; never stored (grilling 2026-10-15).
+Campaigns count runs by them, and analyses state the ones they require.
+_Avoid_: "valid run" (validity is each analysis's choice of attributes)
+
+**Run Cost** *(run data)*
 
 The cost the bench shows and sums for a Benchmark Run, recorded as `run_cost`: its Reported Cost whenever the native CLI gave one, otherwise its Estimated Cost (ADR-023).
 
 _Avoid_: "cost" for either component alone when the distinction matters
 
-**Run Leg**
+**Run Leg** *(run data)*
 
 One uninterrupted stretch of a Karn Benchmark Run's execution, from a container's start to that container's ending (grilling 2026-11-29; ADR-025).
 Every run whose workload started has at least one; a leg has its own telemetry and logs, and its own Login Profile when the candidate has a login plugin, and the run's budget counts only the time its legs ran.
@@ -636,19 +684,13 @@ Minimal runtime facts written by the runner to `/workspace/run_manifest.json` im
 
 _Avoid_: "config.json" (implies agent configuration), "agent config"
 
-**Run Record**
+**Run Record** *(run data)*
 
 An immutable account of a Benchmark Run's selected candidate, benchmark, conditions, observed outcomes, and available evidence.
 It retains grading, Reported and Estimated Cost, Agent Turns, and diagnostics when available, explaining missing or partial observations instead of discarding an unsuccessful run (grilling 2026-09-26).
 Historical records retain their original schemas, identities, and interpretation.
 
 _Avoid_: "run summary" (`run_summary.json` is the legacy per-run aggregate the record's scores are mapped from), "result" alone
-
-**SOS Card Stub**
-
-The starting-state `card_impl.py` for an SOS card: a `class CardName(CardImpl): pass` declaration with a TODO docstring. Pins class name, inheritance, and import path so audited tests can reliably import. Provides no behavior — `CardImpl` is no-op-by-default (all hooks return safe defaults), so stubs are runnable from day one and tests fail on missing behavior, not import/structure. The agent's task is to fill in the class body.
-
-_Avoid_: "empty template" (technically inaccurate — stubs are non-empty), "skeleton card"
 
 **Script Entry**
 
@@ -664,6 +706,11 @@ Seeded Defects are fixed per benchmark version, so every run on that version see
 
 _Avoid_: "fuzzed engine", "fuzzing" (fuzzing names random-input testing), "planted bug"
 
+**Settings Key** *(operations)*
+
+The settings that make runs the same for a Campaign: the same recorded Candidate Hash (as stored in each Run Record, whatever identity scheme produced it), benchmark workspace digest and budget (grilling 2026-11-29).
+_Avoid_: "config"
+
 **Simulated Benchmark**
 
 A Platform Test that runs the whole run pipeline (staging, execution, grading, the Run Record) on a toy benchmark, with a stand-in for the agent's container and the Grader Container, so nothing launches a model or Docker (grilling 2026-10-03).
@@ -671,12 +718,30 @@ A Simulated Benchmark is an end-to-end test.
 
 _Avoid_: "fake run", "mock benchmark" (only the agent host and the container runtime are stand-ins), "Pipeline Validation Run" (that runs a real benchmark through real containers)
 
+**SOS Card Stub**
+
+The starting-state `card_impl.py` for an SOS card: a `class CardName(CardImpl): pass` declaration with a TODO docstring. Pins class name, inheritance, and import path so audited tests can reliably import. Provides no behavior — `CardImpl` is no-op-by-default (all hooks return safe defaults), so stubs are runnable from day one and tests fail on missing behavior, not import/structure. The agent's task is to fill in the class body.
+
+_Avoid_: "empty template" (technically inaccurate — stubs are non-empty), "skeleton card"
+
 **Starting Patch**
 
 A benchmark-owned patch that stages a target card as its Known-Best implementation with part of its behavior taken out, instead of a behavior-free stub.
 The task for that card is restoring what the patch took out; smoke's Healer's Hawk starts without flying.
 
 _Avoid_: "partial stub", "seeded bug" (a Seeded Defect is a Known Defect, which no Starting Patch is)
+
+**Study** *(analysis)*
+
+A named Cohort made for one question, with the grading inputs its analysis reads grades on (grilling 2026-11-29).
+Its members are chosen by name, by a match on run fields, or as every member of a list of Campaigns; one Campaign may serve several Studies, and re-grading one Study never moves another's grading inputs.
+_Avoid_: "ad hoc cohort", "experiment", "sweep" (a Sweep is the Campaigns one issue creates)
+
+**Sweep** *(operations)*
+
+The Campaigns one issue creates, such as one per effort or one per model in a CLI degradation check (grilling 2026-11-29).
+It has no file of its own.
+_Avoid_: "study" (a Study is how runs are analysed), "batch"
 
 **System Prompt**
 
@@ -719,7 +784,12 @@ Benchmark mode (`MODE=tested`) where the prompt instructs the agent to write tes
 
 _Avoid_: "test-informed implementation" (deprecated — was `tested_impl.py`)
 
-**Usage Limit**
+**Top-up** *(operations)*
+
+A Batch written for a Campaign, holding one run spec per run the Campaign still lacks.
+_Avoid_: "retry" (a Top-up queues fresh runs; a run is never retried in place)
+
+**Usage Limit** *(operations)*
 
 An operator's per-Login-Profile ceiling on its Estimated Weekly Usage, and optionally on its Fable limit, kept to reserve the rest of the subscription for other use (grilling 2026-11-18).
 When a run's release of the profile finds the estimate at or above the ceiling, a Cooldown is written until the window's next reset, or for seven days when no reading tells when that is; a Fable ceiling's Cooldown is scoped to Fable runs.
@@ -753,7 +823,7 @@ Historical image runs wrote `prompt.md` and `run_manifest.json` into the Workspa
 
 _Avoid_: "working directory", "sandbox", "per-card workspace" (deprecated — workspace is per-run), "staged from scratch" (deprecated — workspace is a pre-built directory copied wholesale)
 
-**Workspace Archive**
+**Workspace Archive** *(run data)*
 
 The graded Workspace copy of a Run Record, kept in the Results Repo as a diff from its benchmark input's staged baseline, so any host can rebuild and re-grade it.
 
@@ -792,7 +862,11 @@ _Avoid_: "persistent engine" (deprecated — implied per-card sequential accumul
 - A Karn Benchmark Run whose workload started has one or more Run Legs, and every run has exactly one Run Record; each Run Leg uses at most one Login Profile, none for a candidate with no login plugin, and a later leg may use another profile of the same Login Pool (grilling 2026-11-29).
 - Only a Resumable Run becomes a Held Run. A Held Run has no Run Record and holds no Login Profile; it becomes a Multi-leg Run when the operator resumes it, or ends `interrupted` when the operator settles it (grilling 2026-11-29).
 - A Batch holds ordered run specs; the scheduler dispatches them across free login slots, resolves each candidate's identity at run start, and records outcomes in its own state, never in the Batch.
-- A Benchmark Run belongs to exactly one Campaign and one default Cohort; a Campaign's runs all fall in one default Cohort.
+- A Benchmark Run belongs to at most one Campaign and exactly one default Cohort; a Campaign's runs all fall in one default Cohort.
+- A Campaign has one Settings Key and one Collection Window; Collection Windows of one Settings Key never overlap, and at most one is open.
+- A Campaign belongs to at most one Sweep, and may serve any number of Studies; a Campaign never names a Cohort or a Study.
+- A Study has any number of Arms; an Arm draws its runs from Campaigns or from the Study's members by another rule.
+- A Benchmark Run has at most one Grade in its Run Record (none when grading failed) and any number of Regrades, at most one per set of grading inputs.
 - Filesystem checks (does the file exist, does it differ from the template?) are the source of truth for agent output. Exit codes, stdout, and thinking traces are diagnostics only.
 - `run_summary.json` is automatically generated after evaluation by aggregating per-card `result.json` files. The aggregator is a pure, idempotent function.
 - The runner does NOT orchestrate test iteration — the agent self-manages. The runner stages, launches, harvests, evaluates.

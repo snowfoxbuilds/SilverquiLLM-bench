@@ -209,6 +209,7 @@ Codex's existing opt-in telemetry is an implementation path to qualify without c
 Claude Code mirrors it (grilling 2026-09-28): the session transcript under its config directory is the durable source that recovery also reads, and its OpenTelemetry request and tool events cross-check it.
 A request the two streams report differently, in shared token counts or model, keeps the transcript's values and leaves the measurements partial; OTel supplies usage only for a request the transcript never records, such as a compaction's.
 The transcript's format is internal to Claude Code, but no Claude Code version is required: a run's measurements are partial only for what its own streams show, and qualifying a version from a real run is an optional check.
+No Codex version is required either (grilling 2026-11-29): a Codex run's measurements are partial only for what its own telemetry shows, never for its version, and `qualify codex-telemetry`, which checks a version's capture against scripted ground truth offline, is an optional check the operator runs on each new version's image.
 
 Each record also keeps the newest subscription usage reading the run observed for its Login Profile: the provider's weekly-window utilization percentage, the window length, its reset time, and when the reading was observed (grilling 2026-10-07).
 Claude reports it in `rate_limit_event` stdout lines (the `seven_day` window); a Claude record also keeps, under `fable`, the newest reading of the Fable limit (the `seven_day_overage_included` window), in the same shape, when the run observed one (#264).
@@ -347,6 +348,16 @@ An entry is recorded as started only once its worker holds a Login Profile. When
 A model-server candidate is bounded by the host's GPU Slots, or to one at a time on a host without them, instead ([Local Model Server](LOCAL-MODEL-SERVER.md)), and the scheduler defers it, in queue order, until one frees (grilling 2026-11-16).
 An Anthropic-engine candidate is bounded by the host's relay slots, `anthropic_concurrency` of them, and deferred the same way (#291).
 Other candidates without a login plugin have no pool to bound concurrency, so the scheduler runs at most one of them at a time.
+A host may also cap its live runs in total, across every pool, with the host configuration's `max_live_runs` (grilling 2026-11-29).
+The scheduler reads it on every pass, so a change takes effect without a restart.
+Each pass counts every live run once, by run id, whether the scheduler or a running run container shows it: the scheduler's own live runs (its own workers and the launched Batch runs whose worker is still alive) together with the run containers running on the host, read from Docker with the run container label.
+The scheduler's runs matter because a run has no container while it stages, starts a model server, harvests or grades; the containers also cover a direct `silverquillm run`, a run whose worker died, and a second scheduler on another Batch directory.
+Docker is asked only while a cap is set, with a timeout of a few seconds; when it cannot be read, that pass counts the scheduler's own runs alone and the scheduler logs the change once.
+While they reach it, no entry starts in any Batch, so queue order is kept, and lowering it below the live count never stops a run.
+A host configuration the scheduler cannot read starts nothing until it is fixed, as a damaged control file pauses dispatch.
+Unset, the pools alone bound concurrency.
+The cap governs the scheduler's launches only: a direct `silverquillm run` counts toward it but is never refused by it, so a direct launch that races a scheduler pass can exceed the cap until a run ends.
+It exists so several studies can share a host without exhausting its CPU, memory or disk.
 With `--once`, the scheduler fills currently eligible slots and drains its own workers, continuing to dispatch as slots become available. It returns when no workers of its own remain and no queued entry is currently eligible; it does not wait for externally busy slots, cooldown expiry, or future `not_before` times. Continuous serving retries deferred entries on later passes.
 On restart, recovery checks every running state row; a row still owned by a live worker is deferred without interrupting that worker. Other eligible work may proceed.
 In the target design a row whose Resumable Run's workload was interrupted is held, with its login settled, by the precedence in [Held and multi-leg runs](#held-and-multi-leg-runs); every other row is settled as before, and a row whose run never launched still fails (grilling 2026-11-29).
@@ -364,7 +375,7 @@ On a host where no run has installed the plugin yet, `login --build-output … -
 Times are entered in the host's local time: `14:00` (its next occurrence), `Fri 09:00`, `2026-11-20 09:00`, or an offset, `+3h` or `1d`, counted from now, or for an end from the start; none may lie more than 365 days ahead.
 SilverquiLLM runs a completed Karn build by itself; the vendored v4 and v5 construct definition schemas are the only thing it takes from Karn, and no Ozolith package is involved.
 [Operator instructions](../KARN-BENCHMARKING.md) show explicit builds, direct runs, batches, and recovery.
-[Run Monitoring](RUN-MONITORING.md) defines `top`, the monitor over live runs, the queue, Login Pools, and history, read-only except for the slot keys of its LOGINS pane and its capacity view, which also keep GPU Slots' Cooldown Schedules.
+[Run Monitoring](RUN-MONITORING.md) defines `top`, the monitor over live runs, the queue, Login Pools, and history, read-only except for the slot keys of its LOGINS pane and its capacity view, which also keep GPU Slots' Cooldown Schedules, and for its own Monitor Snapshot and Monitor Cache.
 
 Every Karn command resolves five host locations the same way: its flag, else its environment variable, else the host configuration file `~/.config/silverquillm/config.toml` (grilling 2026-10-07).
 

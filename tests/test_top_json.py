@@ -68,6 +68,41 @@ def test_the_document_carries_each_runs_stage_reasons_and_batch():
     assert all(run["batch"] is None for run in unbatched)
 
 
+def test_capacity_shows_the_cap_and_the_live_runs_a_batch_started():
+    snapshot = FakeMonitor().snapshot()
+    first = snapshot.running[0].run.run_id
+    queued = [replace(snapshot.queued[0], run_ids=("r0", first)), *snapshot.queued[1:]]
+    assert _document(replace(snapshot, queued=queued))["capacity"] == {
+        "max_live_runs": None,
+        "batch_live": 1,
+    }
+    capped = replace(snapshot, queued=queued, max_live_runs=4)
+    assert _document(capped)["capacity"]["max_live_runs"] == 4
+
+
+def test_the_monitor_reads_max_live_runs_from_the_host_configuration_on_every_snapshot(tmp_path):
+    from .test_top_gpu_slots import READING, monitor
+
+    view = monitor(tmp_path, "max_live_runs = 2\n", lambda: READING)
+    config = tmp_path / "config" / "silverquillm" / "config.toml"
+    try:
+        assert snapshot_document(view.snapshot())["capacity"]["max_live_runs"] == 2
+        config.write_text("max_live_runs = 5\n")
+        assert snapshot_document(view.snapshot())["capacity"]["max_live_runs"] == 5
+        config.write_text("max_live_runs = 'many'\n")
+        broken = snapshot_document(view.snapshot())
+        assert broken["capacity"]["max_live_runs"] is None
+        assert "max_live_runs" in broken["errors"]["config"]
+        config.write_text("")
+        assert snapshot_document(view.snapshot())["capacity"]["max_live_runs"] is None
+        config.write_text("max_live_runs = 3\n")
+        repaired = snapshot_document(view.snapshot())
+        assert repaired["capacity"]["max_live_runs"] == 3
+        assert repaired["errors"]["config"] is None
+    finally:
+        view.close()
+
+
 def test_the_queue_lists_every_batch_in_queue_order_with_its_unstarted_entries():
     document = _document(FakeMonitor().snapshot())
     assert [batch["batch"] for batch in document["queue"]] == [

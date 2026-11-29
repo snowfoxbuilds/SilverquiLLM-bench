@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import multiprocessing
 import os
 import signal
+import subprocess
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,6 +19,7 @@ import pytest
 from silverquillm.karn.batching import KarnScheduler, read_state
 from silverquillm.karn.cooldowns import add_cooldown, cooldown, end_in_force_after
 from silverquillm.karn.definition import KarnError, canonical
+from silverquillm.karn.execution import host_max_live_runs
 from silverquillm.karn.interruption import terminate_as_interrupt
 from silverquillm.karn.login_pool import LoginPool, LoginPoolBusyError
 from silverquillm.karn.model_server import (
@@ -27,6 +30,7 @@ from silverquillm.karn.model_server import (
     gpu_slots,
 )
 from silverquillm.karn.scheduler_worker import SpawnWorker, owner_alive, process_identity
+from silverquillm.monitor.containers import run_containers
 from silverquillm.queue_state import SchedulerLock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,6 +59,16 @@ def _wait_file(path, timeout=15):
     while not path.exists():
         if time.monotonic() > until:
             raise AssertionError(f"timed out waiting for {path}")
+        time.sleep(0.01)
+
+
+def _wait_for_poll(state, mode, timeout=15):
+    """Wait until the scheduler has read the containers while they were in ``mode``."""
+    until = time.monotonic() + timeout
+    polls = state / "containers.polls"
+    while not polls.exists() or mode not in polls.read_text().split():
+        if time.monotonic() > until:
+            raise AssertionError(f"timed out waiting for a poll that read containers {mode}")
         time.sleep(0.01)
 
 
@@ -138,6 +152,11 @@ def _complete_after_release(**kwargs):
 
 def _scheduler_process(directory, state):
     extra = {"model_server_host": ModelServerHost()} if (state / "unpinned-host").exists() else {}
+    if (state / "real-host-config").exists():
+        extra["live_run_cap"] = host_max_live_runs
+    if (state / "production-host-wiring").exists():
+        # The production wiring: the scheduler reads the model-server host from the real file.
+        extra["model_server_host"] = None
     runner = make_scheduler(directory, state, slot_poll_seconds=0.1, **extra)
     if (state / "fail-saves").exists():
         save = runner._save
@@ -154,8 +173,88 @@ def _scheduler_process(directory, state):
         _publish(state / "count", str(count))
     except KeyboardInterrupt:
         (state / "interrupted").touch()
-    except OSError as error:
+    except (KarnError, OSError) as error:
         _publish(state / "error", str(error))
+
+
+def _cap_from_file(state):
+    """The test's max_live_runs: a number in ``max-live-runs``, ``invalid`` for an unreadable
+    host configuration, or no file for no cap. Read on every pass, as the host config is."""
+    path = state / "max-live-runs"
+    if not path.exists():
+        return None
+    text = path.read_text().strip()
+    if text == "invalid":
+        raise KarnError("host_config_invalid")
+    return int(text)
+
+
+def _container(run_id, *, running=True):
+    """One ``docker container inspect`` row of a run container, as the monitor's tests record it."""
+    return {
+        "Name": "/sq-run-" + run_id,
+        "Config": {"Labels": {"org.silverquillm.run": run_id}},
+        "State": {
+            "Running": running,
+            "StartedAt": "2026-10-07T11:00:30.5Z",
+            "FinishedAt": "0001-01-01T00:00:00Z",
+        },
+        "Mounts": [{"Destination": "/workspace", "Source": f"/runs/{run_id}/workspace"}],
+    }
+
+
+def _proxy(run_id):
+    """The run's proxy carries the run label too, and is not a run."""
+    return {
+        "Name": "/sq-proxy-" + run_id,
+        "Config": {"Labels": {"org.silverquillm.run": run_id}},
+        "State": {"Running": True},
+    }
+
+
+def _docker_listing(rows, *, calls=None, ps_code=0, inspect=None):
+    """A faked ``docker`` runner answering ``ps -q --no-trunc`` with one id per line and
+    ``container inspect`` with the JSON rows, whatever the arguments ask for."""
+
+    def docker(arguments):
+        if calls is not None:
+            calls.append(arguments)
+        if isinstance(rows, Exception):
+            raise rows
+        if arguments[0] == "ps":
+            ids = "".join(f"{index:064x}\n" for index in range(len(rows)))
+            return SimpleNamespace(stdout=ids.encode(), returncode=ps_code)
+        body = json.dumps(rows).encode() if inspect is None else inspect
+        return SimpleNamespace(stdout=body, returncode=0)
+
+    return docker
+
+
+def _container_reader(rows, **options):
+    return functools.partial(run_containers, _docker_listing(rows, **options), running_only=True)
+
+
+def _containers_from_file(state):
+    """The test's run containers: a number in ``containers`` for that many running ones (each
+    with its proxy), else ``down``, ``timeout`` or no file for none. Every call is logged, and
+    the mode each call read is appended to ``containers.polls``."""
+    path = state / "containers"
+    mode = path.read_text().strip() if path.exists() else "0"
+    calls = []
+    if mode == "down":
+        rows = FileNotFoundError("docker")
+    elif mode == "timeout":
+        rows = subprocess.TimeoutExpired("docker", 5)
+    else:
+        ids = [f"{number:032x}" for number in range(int(mode))]
+        rows = [row for run_id in ids for row in (_container(run_id), _proxy(run_id))]
+    result = _container_reader(rows, calls=calls)()
+    log = state / "docker.calls"
+    with log.open("a") as handle:
+        handle.writelines(" ".join(call) + "\n" for call in calls)
+    with (state / "containers.polls").open("a") as handle:
+        handle.write(mode + "\n")
+    return result
 
 
 def make_scheduler(directory, state, **extra):
@@ -172,6 +271,8 @@ def make_scheduler(directory, state, **extra):
                 gpu_slots=GPU_SLOTS, anthropic_concurrency=RELAY_SLOTS
             ),
             "gpu_reader": _no_gpus,
+            "live_run_cap": functools.partial(_cap_from_file, state),
+            "container_reader": functools.partial(_containers_from_file, state),
             **extra,
         },
     )
@@ -879,3 +980,334 @@ def test_anthropic_entries_fill_each_relay_slot_beside_an_unpooled_run(tmp_path)
     relay = [row for row in rows if "relay_slot" in row]
     assert sorted(row["relay_slot"] for row in relay) == [0, 0, 1]
     assert all(row["login"] is None and "gpu_slot" not in row for row in relay)
+
+
+def test_max_live_runs_holds_every_batch_until_a_live_run_finishes(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    _enroll(state, 1, CODEX)
+    _publish(state / "max-live-runs", "1")
+    _batch(directory, ["one", "two"])
+    _batch(directory, ["other"], CODEX, batch="b")
+    with _running(directory, state):
+        _wait_file(state / "one.started")
+        time.sleep(0.6)
+        # Free slots in both pools, but no later entry or Batch is even tried.
+        assert not (state / "two.attempts").exists()
+        assert not (state / "other.attempts").exists()
+        (state / "one.release").touch()
+        _wait_file(state / "two.started")
+        time.sleep(0.6)
+        assert not (state / "other.attempts").exists()
+        (state / "two.release").touch()
+        _wait_file(state / "other.started")
+        (state / "other.release").touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "3"
+
+
+def test_running_containers_beyond_the_schedulers_own_runs_hold_every_batch(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    _publish(state / "max-live-runs", "2")
+    _batch(directory, ["one"])
+    with _running(directory, state):
+        _wait_file(state / "one.started")
+        # A login is free and the scheduler's own set is one, but two containers run besides:
+        # direct runs, runs whose worker died, or another scheduler's.
+        _publish(state / "containers", "2")
+        _batch(directory, ["two"], batch="b")
+        time.sleep(0.6)
+        assert not (state / "two.attempts").exists()
+        # One external container leaves the host exactly at the cap of two live runs.
+        _publish(state / "containers", "1")
+        _wait_for_poll(state, "1")
+        time.sleep(0.6)
+        assert not (state / "two.attempts").exists()
+        assert not (state / "two.started").exists()
+        _publish(state / "containers", "0")
+        _wait_file(state / "two.started")
+        # The first run was held the whole time, never failed or finished to make room.
+        assert not (state / "one.released").exists()
+        assert [row["status"] for row in read_state(directory / "state/a.json", "a")["runs"]] == [
+            "running"
+        ]
+        (state / "one.release").touch()
+        (state / "two.release").touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "2"
+    for batch in ("a", "b"):
+        rows = read_state(directory / f"state/{batch}.json", batch)["runs"]
+        assert [(row["status"], row.get("error")) for row in rows] == [("done", None)]
+    assert (
+        "ps -q --no-trunc --filter label=org.silverquillm.run"
+        in (state / "docker.calls").read_text()
+    )
+
+
+def test_the_cap_alone_never_asks_docker(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    _publish(state / "containers", "9")
+    _batch(directory, ["one", "two"])
+    with _running(directory, state):
+        _wait_file(state / "one.started")
+        _wait_file(state / "two.started")
+        (state / "one.release").touch()
+        (state / "two.release").touch()
+        _wait_file(state / "count")
+    assert not (state / "docker.calls").exists()
+
+
+@pytest.mark.parametrize(
+    ("containers", "own", "cap", "under"),
+    [
+        (3, 1, 4, False),
+        (3, 1, 5, True),
+        (1, 3, 4, False),
+        (1, 3, 5, True),
+        (2, 2, 2, False),
+        (0, 0, 1, True),
+    ],
+)
+def test_the_cap_counts_the_schedulers_runs_and_the_containers_apart(
+    tmp_path, containers, own, cap, under
+):
+    # The containers' ids and the scheduler's own never coincide here, so the two add up.
+    rows = [_container(f"{number:032x}") for number in range(containers)]
+    rows.append(_container("f" * 32, running=False))
+    rows.append(_proxy("a" * 32))
+    scheduler = make_scheduler(
+        tmp_path / "batches",
+        tmp_path / "state",
+        live_run_cap=lambda: cap,
+        container_reader=_container_reader(rows),
+    )
+    assert scheduler._under_live_run_cap({f"own-{number}" for number in range(own)}) is under
+
+
+@pytest.mark.parametrize(
+    ("own", "containers", "cap", "under"),
+    [
+        # An own run that also has its container is one run.
+        ({"a" * 32}, ["a" * 32], 2, True),
+        ({"a" * 32}, ["a" * 32], 1, False),
+        ({"a" * 32, "b" * 32}, ["a" * 32, "b" * 32], 3, True),
+        ({"a" * 32, "b" * 32}, ["a" * 32, "b" * 32], 2, False),
+        # An own run still staging has no container and counts beside an external one.
+        ({"a" * 32}, ["b" * 32], 2, False),
+        ({"a" * 32}, ["b" * 32], 3, True),
+        # Own runs, some with a container, plus an external one.
+        ({"a" * 32, "b" * 32}, ["b" * 32, "c" * 32], 3, False),
+        ({"a" * 32, "b" * 32}, ["b" * 32, "c" * 32], 4, True),
+    ],
+)
+def test_the_cap_counts_each_live_run_once_by_run_id(tmp_path, own, containers, cap, under):
+    rows = [row for run_id in containers for row in (_container(run_id), _proxy(run_id))]
+    scheduler = make_scheduler(
+        tmp_path / "batches",
+        tmp_path / "state",
+        live_run_cap=lambda: cap,
+        container_reader=_container_reader(rows),
+    )
+    assert scheduler._under_live_run_cap(own) is under
+
+
+def test_an_external_run_is_not_hidden_by_an_own_run_that_has_no_container(tmp_path):
+    # Cap 2: the scheduler's run is staging (no container) beside one external run's container,
+    # so two runs are live and a third must wait.
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 3)
+    _publish(state / "max-live-runs", "2")
+    _publish(state / "containers", "1")
+    _batch(directory, ["one", "two"])
+    with _running(directory, state):
+        _wait_file(state / "one.started")
+        time.sleep(0.6)
+        assert not (state / "two.attempts").exists()
+        _publish(state / "containers", "0")
+        _wait_file(state / "two.started")
+        (state / "one.release").touch()
+        (state / "two.release").touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "2"
+
+
+@pytest.mark.parametrize(
+    "listing",
+    [
+        {"rows": FileNotFoundError("docker")},
+        {"rows": subprocess.TimeoutExpired("docker", 5)},
+        {"rows": [], "ps_code": 1},
+        {"rows": [_container("a" * 32)], "inspect": b"not json"},
+        {"rows": RuntimeError("boom")},
+    ],
+)
+def test_unreadable_docker_falls_back_to_the_schedulers_count_and_logs_once(
+    tmp_path, caplog, listing
+):
+    scheduler = make_scheduler(
+        tmp_path / "batches",
+        tmp_path / "state",
+        live_run_cap=lambda: 2,
+        container_reader=_container_reader(**listing),
+    )
+    with caplog.at_level("INFO", logger="silverquillm.karn.batching"):
+        assert scheduler._under_live_run_cap({"own-0"}) is True
+        assert scheduler._under_live_run_cap({"own-0"}) is True
+        assert scheduler._under_live_run_cap({"own-0", "own-1"}) is False
+    unreadable = [r for r in caplog.records if "containers unreadable" in r.getMessage()]
+    assert len(unreadable) == 1
+    assert scheduler.dispatch_blocked is None
+
+
+def test_docker_readable_again_is_logged_once_and_counts_the_containers(tmp_path, caplog):
+    readings = [
+        _container_reader(FileNotFoundError("docker")),
+        _container_reader([_container("a" * 32), _container("b" * 32)]),
+        _container_reader([_container("a" * 32), _container("b" * 32)]),
+    ]
+    scheduler = make_scheduler(
+        tmp_path / "batches",
+        tmp_path / "state",
+        live_run_cap=lambda: 2,
+        container_reader=lambda: readings.pop(0)(),
+    )
+    with caplog.at_level("INFO", logger="silverquillm.karn.batching"):
+        assert [scheduler._under_live_run_cap(set()) for _ in range(3)] == [True, False, False]
+    messages = [r.getMessage() for r in caplog.records if "containers" in r.getMessage()]
+    assert len(messages) == 2
+    assert "unreadable" in messages[0]
+    assert "readable again" in messages[1]
+
+
+def test_without_a_cap_docker_is_never_called(tmp_path):
+    calls = []
+    scheduler = make_scheduler(
+        tmp_path / "batches",
+        tmp_path / "state",
+        live_run_cap=lambda: None,
+        container_reader=_container_reader([_container("a" * 32)], calls=calls),
+    )
+    assert scheduler._under_live_run_cap({f"own-{n}" for n in range(50)}) is True
+    assert calls == []
+
+
+def test_raising_max_live_runs_takes_effect_without_a_restart(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 3)
+    _publish(state / "max-live-runs", "1")
+    _batch(directory, ["one", "two", "three"])
+    with _running(directory, state):
+        _wait_file(state / "one.started")
+        time.sleep(0.6)
+        assert not (state / "two.attempts").exists()
+        _publish(state / "max-live-runs", "3")
+        _wait_file(state / "two.started")
+        _wait_file(state / "three.started")
+        assert not (state / "one.finished").exists()
+        _publish(state / "max-live-runs", "1")
+        time.sleep(0.6)
+        # Lowering the cap below the live count stops nothing.
+        assert not any((state / f"{name}.finished").exists() for name in ("one", "two", "three"))
+        for name in ("one", "two", "three"):
+            (state / f"{name}.release").touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "3"
+
+
+def test_an_unreadable_max_live_runs_starts_nothing_and_fails_once(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    _publish(state / "max-live-runs", "invalid")
+    _batch(directory, ["one", "two"])
+    # Like a damaged ledger, an idle pass that may start nothing fails, so --once is not green.
+    with _running(directory, state):
+        _wait_file(state / "error")
+    assert "max_live_runs unreadable (host_config_invalid)" in (state / "error").read_text()
+    assert not (state / "count").exists()
+    assert not (state / "one.attempts").exists()
+    (state / "error").unlink()
+    (state / "max-live-runs").unlink()
+    with _running(directory, state):
+        _wait_file(state / "one.started")
+        _wait_file(state / "two.started")
+        (state / "one.release").touch()
+        (state / "two.release").touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "2"
+
+
+def test_a_mistyped_host_config_interrupts_no_live_run_and_fixing_it_resumes(tmp_path, monkeypatch):
+    config = tmp_path / "config" / "silverquillm" / "config.toml"
+    config.parent.mkdir(parents=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    good = "max_live_runs = 2\n"
+    config.write_text(good)
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 3)
+    (state / "real-host-config").touch()
+    _batch(directory, ["one", "two", "three"])
+    with _running(directory, state) as process:
+        _wait_file(state / "one.started")
+        _wait_file(state / "two.started")
+        # `~name` has no home directory: Path.expanduser raises RuntimeError.
+        config.write_text(good + 'runs_dir = "~raw-bench-results/runs"\n')
+        (state / "one.release").touch()
+        _wait_file(state / "one.finished")
+        time.sleep(0.6)
+        assert process.is_alive()
+        assert not (state / "interrupted").exists()
+        assert not (state / "two.finished").exists()
+        # The finished run's slot is free, yet nothing starts while the file is unreadable.
+        assert not (state / "three.attempts").exists()
+        config.write_text(good)
+        _wait_file(state / "three.started")
+        (state / "two.release").touch()
+        (state / "three.release").touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "3"
+    assert not (state / "interrupted").exists()
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        "max_live_runs = " + "[" * 3000 + "]" * 3000 + "\n",
+        'max_live_runs = 2\n[model_server]\ngpu_slots = ["' + "1" * 5000 + '"]\n',
+    ],
+    ids=["deep_nesting", "huge_gpu_index"],
+)
+def test_a_config_that_breaks_the_parser_interrupts_no_live_run_in_the_production_wiring(
+    tmp_path, monkeypatch, broken
+):
+    config = tmp_path / "config" / "silverquillm" / "config.toml"
+    config.parent.mkdir(parents=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    good = "max_live_runs = 2\n"
+    config.write_text(good)
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 3)
+    (state / "real-host-config").touch()
+    (state / "production-host-wiring").touch()
+    _batch(directory, ["one", "two", "three"])
+    with _running(directory, state) as process:
+        _wait_file(state / "one.started")
+        _wait_file(state / "two.started")
+        config.write_text(broken)
+        (state / "one.release").touch()
+        _wait_file(state / "one.finished")
+        time.sleep(0.6)
+        # The loop goes on: nothing is interrupted or failed, and nothing new starts.
+        assert process.is_alive()
+        assert not (state / "interrupted").exists()
+        assert not (state / "error").exists()
+        assert not (state / "two.finished").exists()
+        assert not (state / "three.attempts").exists()
+        config.write_text(good)
+        _wait_file(state / "three.started")
+        (state / "two.release").touch()
+        (state / "three.release").touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "3"
+    assert not (state / "interrupted").exists()

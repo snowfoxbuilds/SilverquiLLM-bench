@@ -166,6 +166,9 @@ class MonitorSnapshot:
     """This host's GPU Slots, empty on a host with no local model server."""
     orphaned_gpu_schedules: list[OrphanedSchedule] = field(default_factory=list)
     """Cooldown Schedules of GPU Slot values ``gpu_slots`` no longer lists."""
+    max_live_runs: int | None = None
+    """The host configuration's cap on live scheduler runs, as read for this snapshot; None
+    for no cap, and also when the file cannot be read (``config_error`` then says so)."""
 
 
 @dataclass
@@ -219,13 +222,15 @@ class Monitor:
             self.config = HostConfig(path=config_path(self.environ), loaded=False)
         self.locations = self._resolve()
         self.host_label = _local_host_label(self.environ, self.hostname, self.config)
+        self._records = RecordCache()
         self.history_store = HistoryStore(
-            self.locations["results_repo"].path, self.locations["bench_root"].path
+            self.locations["results_repo"].path,
+            self.locations["bench_root"].path,
+            on_read=self._prime_record,
         )
         self._history: list[RunSummary] = []
         self._history_at = float("-inf")
         self._live: dict[str, _Live] = {}
-        self._records = RecordCache()
         self._codex_readings: dict[str, tuple[float, UsageReading | None]] = {}
         self._observed: dict[tuple[str, str], UsageReading] = {}
         self._repo = RepoFreshness(None, None)
@@ -248,6 +253,12 @@ class Monitor:
 
     def path(self, key: str) -> Path | None:
         return self.locations[key].path
+
+    def _prime_record(self, directory, identity, manifest, scores, summary: RunSummary) -> None:
+        # This host's records are judged for spend (``accountable``) and for its run
+        # directories' finality, so judge them from the documents history already read.
+        if self.host_label is not None and summary.host_label == self.host_label:
+            self._records.prime_published(directory, identity, manifest, scores)
 
     def history(self, *, refresh: bool = False) -> list[RunSummary]:
         """Every record in the Results Repo clone, newest first; re-read at most every 10 s."""
@@ -440,6 +451,10 @@ class Monitor:
         )
 
     def snapshot(self) -> MonitorSnapshot:
+        # First, and before any sample of the host: a cold scan takes long, and a run launched
+        # during it must be sampled with its container and lock, not found on disk without them.
+        # Its reads also judge this host's published records.
+        history = self.history()
         now = self.clock()
         containers, docker_error = self.docker()
         held = held_locks(self.proc_locks)
@@ -453,11 +468,11 @@ class Monitor:
             cache=self._records,
         )
         self._track(runs)
-        history = self.history()
         views = [self._view(run, history, now) for run in runs]
         queued = queued_batches(self.path("batches_dir"))
         dispatch = dispatch_mode(self.path("batches_dir"))
         ledger, ledger_error = ledger_status(self.path("batches_dir"))
+        max_live_runs, cap_error = self._max_live_runs()
         recent = now - FINISHED_WINDOW
         counts = Counts(
             queued=sum(
@@ -473,7 +488,7 @@ class Monitor:
             taken_at=now,
             locations=self.locations,
             config_file=self.config.path,
-            config_error=self._config_error,
+            config_error=self._config_error or cap_error,
             docker_error=docker_error,
             running=views,
             queued=queued,
@@ -491,7 +506,16 @@ class Monitor:
             orphaned_gpu_schedules=orphaned_gpu_schedules(
                 self.path("state_root"), self.config.gpu_slots, now=now
             ),
+            max_live_runs=max_live_runs,
         )
+
+    def _max_live_runs(self) -> tuple[int | None, str | None]:
+        """The cap read from the host configuration afresh, so a snapshot's cap is never older
+        than its ``taken_at``; an unreadable file is no cap and a config error message."""
+        try:
+            return load_host_config(environ=self.environ).max_live_runs, None
+        except CONFIG_ERRORS as error:
+            return None, _config_message(error)
 
     def _read_gpus(self) -> GpuReading:
         if self.gpu_reader is not None:

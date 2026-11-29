@@ -70,6 +70,22 @@ def test_locations_expand_home_and_resolve_relative_to_the_file(tmp_path):
         ('[monitor]\ncolour = "x"\n', "unknown key(s) monitor.colour"),
         ("[monitor]\ntheme = 1\n", "monitor.theme must be a non-empty string"),
         ("results_repo = \n", "config.toml:"),
+        (
+            'runs_dir = "~raw-bench-results/runs"\n',
+            "config.toml: runs_dir '~raw-bench-results/runs'",
+        ),
+        (
+            '[model_server]\nmodels_dir = "~nobody-here/models"\n',
+            "config.toml: model_server.models_dir '~nobody-here/models'",
+        ),
+        (
+            '[model_server.llama_cpp]\nb12182 = "~nobody-here/llama"\n',
+            "config.toml: model_server.llama_cpp.b12182",
+        ),
+        ("max_live_runs = 0\n", "max_live_runs must be a positive integer"),
+        ("max_live_runs = true\n", "max_live_runs must be a positive integer"),
+        ('max_live_runs = "4"\n', "max_live_runs must be a positive integer"),
+        ("max_live_runs = 2.0\n", "max_live_runs must be a positive integer"),
     ],
 )
 def test_a_malformed_file_is_refused_with_its_path(tmp_path, text, message):
@@ -215,3 +231,40 @@ def test_a_minimal_config_round_trips_any_path(tmp_path):
     path = tmp_path / "config.toml"
     assert hc.write_minimal_config(path, repo, tmp_path)
     assert hc.load_host_config(path).locations["results_repo"] == repo.resolve()
+
+
+def test_max_live_runs_is_read_and_absent_means_no_cap(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("max_live_runs = 3\n")
+    assert hc.load_host_config(path).max_live_runs == 3
+    assert hc.load_host_config(tmp_path / "absent.toml").max_live_runs is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "max_live_runs = " + "[" * 3000 + "]" * 3000 + "\n",
+        "x = " + "{a=" * 3000 + "1" + "}" * 3000 + "\n",
+        '[model_server]\ngpu_slots = ["' + "1" * 5000 + '"]\n',
+    ],
+    ids=["deep_array", "deep_inline_table", "huge_gpu_index"],
+)
+def test_any_failure_reading_the_config_is_a_host_config_error_naming_the_file(tmp_path, text):
+    # Callers catch only HostConfigError (via KarnError); anything else escaping a scheduler
+    # pass would interrupt every live run.
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(hc.HostConfigError, match=str(path)):
+        hc.load_host_config(path)
+
+
+def test_a_huge_gpu_slots_entry_names_its_key_and_a_keyless_failure_keeps_the_error_type(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[model_server]\ngpu_slots = ["' + "1" * 5000 + '"]\n')
+    with pytest.raises(hc.HostConfigError, match=r"model_server\.gpu_slots") as named:
+        hc.load_host_config(path)
+    assert str(path) in str(named.value) and "limit" in str(named.value)
+    path.write_text("max_live_runs = " + "[" * 3000 + "]" * 3000 + "\n")
+    with pytest.raises(hc.HostConfigError, match="RecursionError") as keyless:
+        hc.load_host_config(path)
+    assert str(path) in str(keyless.value) and "model_server" not in str(keyless.value)

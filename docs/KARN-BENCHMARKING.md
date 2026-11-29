@@ -27,6 +27,8 @@ batches_dir = "~/raw-bench-results/batches"
 runs_dir = "~/raw-bench-results/runs"
 host_label = "dota-pc"                        # else SILVERQUILLM_HOST_LABEL, else the hostname
 # state_root = "~/.local/state/silverquillm"   # the default
+# monitor_snapshot = "~/raw-bench-results/status/top.json"  # an open `top` keeps the `top --json` document here (mode 0644 less umask; a chmod you give it is kept)
+# max_live_runs = 6                           # cap on the host's live runs; unset: no cap
 ```
 
 ## Build and enroll
@@ -233,7 +235,7 @@ A Claude run's `usage_wrap_up` measurement counts the usage-limit messages Claud
 `cost_breakdown` beside it tallies tokens and USD by type: uncached input, cache reads, cache writes, 1-hour cache writes (Anthropic prices them above the 5-minute ones), and output.
 Every cost is a standard-tier equivalent, whatever tier served the request: each priced request carries `rate_basis: "standard"`, Claude requests keep their transcript `speed` and `service_tier`, and Codex requests keep `requested_service_tier`, the tier Codex put in its request (`mixed` when a thread used several). Codex never reports the tier the server applied.
 Agent turns count model responses plus tool calls; missing measurements remain null with an explanation.
-Turns, usage, and cost are complete only for a Codex version whose journal and telemetry were qualified against scripted ground truth (0.153.4, 0.157.1 and 0.159.0); qualify another offline, without credentials, with `silverquillm qualify codex-telemetry --image IMAGE --native-version VERSION --output DIR`.
+Any Codex version counts: a run is never marked partial for its version, only `native_version_unknown` when no stream names one. Qualification is an optional offline check of a new version's journal and telemetry against scripted ground truth, without credentials: `silverquillm qualify codex-telemetry --image IMAGE --native-version VERSION --output DIR`; 0.153.4, 0.157.1 and 0.159.0 have committed proofs. Records written before 2026-11-29 carry `native_version_not_qualified` for other versions.
 Claude Code runs are read from its session transcripts, subagents included, with the OTel stream as a cross-check; a compaction's own request appears only in OTel.
 Each OTel request is reconciled with its transcript response on uncached, cache-read, cache-write, and output tokens and on the model; a disagreement or a missing field keeps the transcript's values and marks the measurements partial (`otel_usage_conflicts_with_native`, `otel_model_conflicts_with_native`, or a `…_comparison_unavailable` reason); two transcript responses claiming one request id are flagged `native_request_identity_reused`, and repeated OTel reports of one request count once, flagged `otel_request_observations_conflict` if they disagree in tokens, model, speed, query source, or cost.
 Any Claude Code version counts: a run is never marked partial for its version, only `native_version_unknown` when no stream names one. Qualification is an optional check of a new version; 2.1.284 (smoke run 93ffaa74 on `bare-claude-haiku`) and 2.1.293 (fra-hard-v2 run 713711cb on `bare-claude-haiku55-medium`) have committed proofs.
@@ -282,6 +284,7 @@ The flag is needed only the first time a scheduler serves a directory (with no l
 Subsequent invocations resume from the recorded cursor; omit the acknowledgement flag.
 Keep backups and drafts of batch files outside the batch directory: every `*.toml` file in it is a submission, and a renamed file is a new batch.
 The scheduler automatically fills every free eligible Login Pool slot, including multiple runs from the same batch, with no concurrency flag.
+The host configuration's `max_live_runs` caps the host's live runs across every pool, counting each live run once, whether the scheduler's own live runs or a run container running on the host shows it (so a direct `silverquillm run`, a run whose worker died and another scheduler's runs count too; when Docker cannot be read, the scheduler's own count stands and the scheduler logs it): while they reach it no entry starts, in any Batch, and the scheduler rereads it every pass, so editing it needs no restart; lowering it never stops a run, and a configuration it cannot read starts nothing until it is fixed.
 It starts entries in file order and rereads later entries before starting them. Among batches whose next entry can claim a slot, queue order takes priority: the order the scheduler first recorded each batch, not the file names.
 A batch whose next unstarted entry cannot claim a slot stays pending while other batches can start; later entries in that same batch wait their turn.
 Released slots can take another entry while an earlier run is still grading, so runs can finish out of order.

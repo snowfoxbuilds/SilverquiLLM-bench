@@ -6,7 +6,6 @@ Textual is the optional ``monitor`` extra, so nothing here imports it until the 
 from __future__ import annotations
 
 import importlib.util
-import json
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -51,6 +50,7 @@ def launch(
         print(INSTALL_HINT, file=stderr)
         return 1
     from silverquillm.monitor import Monitor
+    from silverquillm.monitor.snapshot_file import SnapshotWriter
 
     from .app import build_app
     from .theme import theme_named
@@ -59,7 +59,15 @@ def launch(
     app = None
     try:
         look, notice = theme_named(monitor.config.theme, no_flair=no_flair)
-        app = build_app(monitor, look, interval=interval, notice=notice, driver_class=_driver())
+        target = monitor.config.monitor_snapshot
+        app = build_app(
+            monitor,
+            look,
+            interval=interval,
+            notice=notice,
+            driver_class=_driver(),
+            snapshot_writer=SnapshotWriter(target) if target is not None else None,
+        )
         app.run(mouse=mouse)
     finally:
         # The app closes the monitor once its last worker is done, never under one.
@@ -75,7 +83,7 @@ def print_snapshot(
 ) -> int:
     """Write one snapshot of what the monitor shows as JSON; needs no terminal or extra."""
     from silverquillm.monitor import Monitor
-    from silverquillm.monitor.headless import snapshot_document
+    from silverquillm.monitor.headless import snapshot_text
 
     stdout = stdout or sys.stdout
     monitor = Monitor(
@@ -83,9 +91,8 @@ def print_snapshot(
         **{"follow_output": False, "sample_usage": True, **monitor_options},
     )
     try:
-        document = snapshot_document(monitor.snapshot())
+        text = snapshot_text(monitor.snapshot())
     finally:
         monitor.close()
-    json.dump(document, stdout, indent=2)
-    stdout.write("\n")
+    stdout.write(text)
     return 0

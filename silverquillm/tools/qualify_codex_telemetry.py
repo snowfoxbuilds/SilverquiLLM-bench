@@ -231,7 +231,7 @@ class ProviderServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
-def qualify_one(scenario: str, output: Path) -> dict:
+def qualify_one(scenario: str, output: Path, native_version: str) -> dict:
     output.mkdir(parents=True, exist_ok=True)
     with CodexTelemetryCollector(output) as collector:
         provider = ScriptedProvider(scenario, collector)
@@ -357,7 +357,6 @@ def qualify_one(scenario: str, output: Path) -> dict:
                     else "completed"
                     if process.returncode == 0
                     else "failed",
-                    native_version="0.153.4",
                 )
                 stream_types = Counter()
                 for line in stdout.splitlines():
@@ -371,6 +370,8 @@ def qualify_one(scenario: str, output: Path) -> dict:
                     errors.append("response_accounting_does_not_match_scripted_provider")
                 if result["agent_turns"]["tool_calls"]["value"] != expected_tools:
                     errors.append("tool_accounting_does_not_match_scripted_provider")
+                if result["coverage"]["native_versions"] != [native_version]:
+                    errors.append("native_version_does_not_match_binary_under_test")
                 if scenario == "export_retry" and provider.exports < 2:
                     errors.append("export_retry_not_observed")
                 if scenario != "killed_response":
@@ -459,7 +460,10 @@ def main(argv: list[str] | None = None):
     ).stdout.strip()
     if native != "codex-cli " + args.native_version:
         raise RuntimeError("qualification requires codex-cli " + args.native_version)
-    results = [qualify_one(scenario, args.output / scenario) for scenario in scenarios]
+    results = [
+        qualify_one(scenario, args.output / scenario, args.native_version)
+        for scenario in scenarios
+    ]
     proof = {
         "binary": native,
         "network": "none; loopback-only scripted Responses and OTLP",

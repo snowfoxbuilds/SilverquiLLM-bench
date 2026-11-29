@@ -4,7 +4,7 @@ Last updated: 2026-11-29
 
 # Run Monitoring
 
-`silverquillm top` is a terminal monitor over this host's live Benchmark Runs, the batch queue, the Login Pools, and the Results Repo's history; the only things it changes are the Login Pools' slots and the GPU Slots' Cooldown Schedules, when the operator asks.
+`silverquillm top` is a terminal monitor over this host's live Benchmark Runs, the batch queue, the Login Pools, and the Results Repo's history; the only things it changes are the Login Pools' slots and the GPU Slots' Cooldown Schedules, when the operator asks, and, on its own, its Monitor Snapshot and Monitor Cache.
 
 ## Context
 
@@ -23,6 +23,7 @@ Without a terminal, `top` draws nothing and points to `top --json`.
 `silverquillm top --json` prints one snapshot of what the dashboard shows as a JSON document and exits; it needs no terminal and no `monitor` extra, so an operating agent without a TTY sees the same facts (grilling 2026-10-14, #225).
 It is built from the same poll as the dashboard, so its stages follow [Run stages](#run-stages) exactly, and it is read-only like the monitor.
 The document (`schema_version` 1) has the host label, each resolved location and its source, the configuration, Docker and exclusion errors, the dispatch mode, the queue ledger's status (`none`, `ok` or `damaged`, with the error), and the dashboard counts.
+`capacity` has the host configuration's `max_live_runs`, re-read on every snapshot so it is never older than `taken_at` (null for no cap, and for a configuration that cannot be read, which `errors.config` then reports) and `batch_live`, the live runs the monitor attributes to a Batch, which can differ from the scheduler's own count for the cap (for example while a worker is probing, or when a worker has died) (grilling 2026-11-29).
 `runs` lists every live run with its stage and needs-recover reasons, in the target design a Held Run's cause, reset time and remaining budget (`held`) and the number of Run Legs it has run, the Batch and entry that started it, benchmark, construct, Candidate Hash, model and effort, Login Profile, budget, start time and elapsed container time, its container, run directory, estimate, and Run Cost with its source (`run_cost_usd`, `run_cost_source`: `reported` or `estimated`, provisional until `cost_recorded`).
 `queue` lists every Batch in queue order with its status, the run ids it has started and its unstarted entries; the status uses `queue ls`'s strings (`pending`, `running`, `done`, `missing_state`, `ledger_damaged`, `unsupported_legacy_batch`, `error`) (grilling 2026-10-14).
 `logins` lists every Login Profile with one state word (`pending`, `blocked`, `unknown`, `busy`, `cooldown` or `free`, most blocking first), the pending run, its Login Block's reason and run, its Cooldown Schedule (`cooldowns`: each Cooldown's start, end, scope, source, set time and note; the state is `cooldown` only while one for every run is in force), its Usage Limit (`usage_limit`: `weekly_percent`, `fable_percent`, each null when unset), the run holding it, its Estimated Weekly Usage, and its Fable limit (`fable_usage_percent`, `fable_usage_estimated`, `fable_resets_at`, null until a reading of it has been seen) whatever model it runs.
@@ -32,11 +33,28 @@ A run's Batch and entry come from the retained Batch state files (`state/<batch>
 Since it follows no log, the one-shot snapshot reads each running Claude container's recent log once, `docker logs --timestamps --tail` without `--follow`, through the same line and usage parsers a followed log uses, so the live weekly reading the dashboard would show feeds the same [Estimated Weekly Usage](#estimated-weekly-usage); the read is bounded in time (5 s) and bytes (8 MiB), its `docker logs` is always ended, and only the parsed reading is kept, never a log line (grilling 2026-10-15).
 When Docker cannot be read or the log holds no valid reading, the estimate rests on the records, as the dashboard's would without a reading.
 `queue ls --json` keeps its own row shape for scripts that read the queue alone.
+
+While the dashboard is open, it also writes that document to a **Monitor Snapshot** file, so a reader on another host, such as the operator's web dashboard, sees this host without running anything here (grilling 2026-11-29).
+The path is the host configuration's `monitor_snapshot` (unset writes nothing), on the host's own disk: readers elsewhere reach it through the host, and the shared backup mount is never used for it.
+It is written from the poll the dashboard already takes, at most every 10 s, by writing a sibling file and renaming it over the old one, so a reader never sees a partial document.
+A new file is created with mode 0644 less the process umask, and a refresh gives the replacement the mode the file already has, so an operator's `chmod` stays.
+A write that fails never stops the poll: the dashboard shows a row directly below its top bar, "snapshot write failed:" then the reason and the path (which may wrap), until a later write succeeds.
+The document is the one `top --json` prints, built from the dashboard's own poll: its live weekly readings come from the followed logs rather than a one-shot read.
+Nothing writes the file while no dashboard is open, so it ages; a reader judges it by `taken_at`, and the runbook treats one older than 5 minutes as "no live monitor on this host".
+A failed write (the mount is gone, the disk is full) shows once in the dashboard's error line and never stops polling.
+
+A cold `top --json` reuses the **Monitor Cache**, so it costs what a warm poll does and several callers on one host never multiply the work (grilling 2026-11-29, #259).
+The cache holds what the poll derives from files: validated retained and published records, the Results Repo history and its grades and Net Card Scores, and the weekly-usage accounting's inputs (timestamped usage readings and spend, never a computed percentage, which each poll derives from its own time and the configured rate, so a reset shows even when no file changed); each entry is keyed by its files' identity (inode, modification time, size), the bench's code and schema version, and for a Net Card Score the scoring data's state, so a call stats every file and re-reads only those that changed.
+What only the moment can say is read fresh on every call: Docker, the lock table, Login Profiles, GPU Slots, and a running Claude container's recent log.
+The cache lives under the state root; one process writes it at a time, and a writer that cannot take the lock reads the cache and leaves it as it is.
+Opening the dashboard rebuilds the cache from nothing, as `top --json --rebuild-cache` does, so a stale entry never outlives a restart: the rebuild writes a new generation and swaps it in whole, other callers keep the old one until then, and the dashboard shows a loading state meanwhile.
+The dashboard shows a loading state until its first snapshot arrives; when a poll fails, it shows the failure and its message in a visible error row, keeps the last good view and keeps polling, and clears the row on the next successful poll (#259).
+A cold `top --json` on a host with about 1,300 run directories and 3,000 published records takes under 5 seconds, and its document equals the one a rebuild would give.
 The operator procedure that uses this document is in the Results Repo runbook (`runbook/monitoring-and-recovery.md`, snowfoxbuilds/bench-results#20).
 
-The monitor is read-only except for the Login Pools' slots and the GPU Slots' Cooldown Schedules (grilling 2026-10-07, 2026-11-04, 2026-11-18).
+The monitor is read-only except for the Login Pools' slots, the GPU Slots' Cooldown Schedules, its Monitor Snapshot and its Monitor Cache (grilling 2026-10-07, 2026-11-04, 2026-11-18, 2026-11-29).
 It never stops or recovers a run except to settle a slot's pending login before signing that slot in, edits a Batch, or fetches or pulls the Results Repo, and it takes no lock a runner or the scheduler takes except a slot's own, the way `silverquillm login` does.
-Every write is one the operator asks for with a key in the LOGINS pane or the [capacity view](#capacity-view) and goes through the same code as the matching `silverquillm login` or `silverquillm gpu` subcommand, only for an enrolled Login Profile or a GPU Slot:
+Besides its Monitor Snapshot and Monitor Cache, which it writes on its own, every write is one the operator asks for with a key in the LOGINS pane or the [capacity view](#capacity-view) and goes through the same code as the matching `silverquillm login` or `silverquillm gpu` subcommand, only for an enrolled Login Profile or a GPU Slot:
 
 - adding, changing or removing a Cooldown (2026-10-08; schedule grilling 2026-11-18), which touches nothing else of the slot (not its stored login, its lock, or a run holding it);
 - setting or clearing a Login Profile's Usage Limit, which checks the limit at once ([Karn Benchmark Contract](KARN-BENCHMARK-CONTRACT.md#subscription-authentication)) (grilling 2026-11-18);
@@ -63,6 +81,7 @@ The configuration file also carries the monitor's own settings (grilling 2026-10
 | `[usage_rates] codex` | `5` | Run Cost in USD that counts as 1% of a Codex Login Profile's weekly allowance |
 | `[usage_rates] claude` | `25` | Run Cost in USD that counts as 1% of a Claude Login Profile's weekly allowance |
 | `[monitor] theme` | the built-in theme | Theme name, see Look and feel |
+| `monitor_snapshot` | unset, no file | Where an open dashboard keeps its Monitor Snapshot, see Command and scope; a relative path resolves from the file's directory |
 
 A provider is named by its login plugin: `karn-codex-login` is `codex`, `karn-claude-login` is `claude`.
 

@@ -15,7 +15,7 @@ Each run records the native CLI's own figure as its Reported Cost, per request a
 A run's Run Cost, the figure the bench shows and sums, is its Reported Cost whenever that is at least as complete as its Estimated Cost, and its Estimated Cost otherwise.
 The Reported Cost takes the run's observation reasons, but none of the price table's (amended 2026-11-04, #254); a Reported Cost that differs from a complete Estimated Cost stays as complete as it was and adds the warning `reported_cost_disagrees_with_estimate`.
 Only a valid figure from the CLI is a Reported Cost: a run whose requests all lack one has none, never a zero.
-Codex reports no cost, so a Codex run's Run Cost is its Estimated Cost.
+Codex reports no cost, so a Codex run's Run Cost is its Estimated Cost, which counts for any Codex version: it is partial only for what the run's own telemetry shows (amended 2026-11-29, #305).
 
 ## Consequences
 
@@ -33,8 +33,10 @@ Codex reports no cost, so a Codex run's Run Cost is its Estimated Cost.
 ## Amendments
 
 - **2026-11-04 (#254)**: Claude Code versions are no longer qualified before their measurements count, so version qualification no longer guards the Reported Cost; the operator chose to run the newest Claude Code without first qualifying each version (#253).
+- **2026-11-29 (#305)**: Codex versions are no longer qualified before their measurements count either, so a Codex run's Estimated Cost is complete on any version its telemetry names. The operator runs each new Codex release in the CLI degradation check without waiting for a qualification commit; `qualify codex-telemetry` stays an optional offline check of a new version, which now also checks that the telemetry names the version under test.
 
 ## Relevant PRs
 
 - #254 — stopped gating Claude measurements on qualified Claude Code versions
+- #305 — stopped gating Codex measurements on qualified Codex versions
 - #251 — superseded by ADR-023, which records the Run Cost and checks it request by request

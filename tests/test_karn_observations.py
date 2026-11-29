@@ -10,7 +10,6 @@ from decimal import Decimal
 import pytest
 
 from silverquillm.karn.observations import (
-    QUALIFIED_CODEX_VERSIONS,
     CodexTelemetryCollector,
     normalize_otlp,
     normalize_rollout,
@@ -200,6 +199,25 @@ def test_codex_reports_no_cost_so_its_cost_is_the_estimate():
     assert result["cost_verification"] is None
 
 
+@pytest.mark.parametrize("version", ["0.153.4", "0.172.0"])
+def test_any_codex_version_counts_and_none_is_unknown(version):
+    events, _ = normalize_rollout(
+        [line.replace('"0.153.4"', f'"{version}"') for line in journal()]
+    )
+    result = summarize_events(events, exit_kind="completed")
+    assert result["coverage"]["native_versions"] == [version]
+    assert result["estimated_cost"]["completeness"] == "complete"
+    assert result["estimated_cost"]["reasons"] == []
+
+    unnamed, _ = normalize_rollout(
+        [line.replace(', "cli_version": "0.153.4"', "") for line in journal()]
+    )
+    result = summarize_events(unnamed, exit_kind="completed")
+    assert result["coverage"]["native_versions"] == []
+    assert "native_version_unknown" in result["estimated_cost"]["reasons"]
+    assert "native_version_not_qualified" not in result["estimated_cost"]["reasons"]
+
+
 def test_interrupted_model_response_retains_lower_bound_and_missing_usage():
     events, _ = normalize_rollout(journal(response=None, closed=False))
     events += normalize_otlp(otlp())
@@ -326,6 +344,22 @@ def test_gpt61_sol_halves_the_cached_input_rate_of_gpt6_sol():
     assert price("gpt-6-sol", 200000) == Decimal("0.23")
     # Above 272K input tokens: 2x input and cache rates, 1.5x output.
     assert price("gpt-6.1-sol", 300000) == Decimal("0.835")
+
+
+def test_gpt62_and_gpt61_terra_are_priced_from_their_model_pages():
+    def price(model, input_tokens):
+        request = {"response_id": "r", "model": model, "usage": usage(input_tokens, 100000, 1000)}
+        return Decimal(price_requests([request])[0]["usd"])
+
+    # Per MTok, input / cached input / output: Astra 6.2 $8 / $0.40 / $40,
+    # Sol 6.2 $2 / $0.10 / $10, Terra 6.1 $1 / $0.05 / $5.
+    assert price("gpt-6.2-astra", 200000) == Decimal("0.88")
+    assert price("gpt-6.2-sol", 200000) == Decimal("0.22")
+    assert price("gpt-6.1-terra", 200000) == Decimal("0.11")
+    # Above 272K input tokens: 2x input and cache rates, 1.5x output, for the whole request.
+    assert price("gpt-6.2-astra", 300000) == Decimal("3.34")
+    assert price("gpt-6.2-sol", 300000) == Decimal("0.835")
+    assert price("gpt-6.1-terra", 300000) == Decimal("0.4175")
 
 
 def test_published_gpt54_session_context_rule_is_recorded_and_applied():
@@ -507,7 +541,7 @@ def test_replay_actual_pinned_binary_qualification_matches_scripted_ground_truth
 
     fixture = Path(__file__).parent / "fixtures" / fixture_name
     proof = json.loads((fixture / "qualification.json").read_text())
-    assert proof["native_binary"].removeprefix("codex-cli ") in QUALIFIED_CODEX_VERSIONS
+    version = proof["native_binary"].removeprefix("codex-cli ")
     expected = proof["scenarios"][scenario]
     raw = (fixture / (scenario + ".jsonl")).read_bytes()
     assert hashlib.sha256(raw).hexdigest() == expected["events_sha256"]
@@ -518,6 +552,7 @@ def test_replay_actual_pinned_binary_qualification_matches_scripted_ground_truth
     assert result["agent_turns"]["tool_calls"]["value"] == expected["scripted_tool_calls"]
     assert result["usage"] == expected["usage"]
     assert result["estimated_cost"] == expected["estimated_cost"]
+    assert result["coverage"]["native_versions"] == [version]
     for event in events:
         assert not (
             {"prompt", "arguments", "output", "user.email", "authorization"}

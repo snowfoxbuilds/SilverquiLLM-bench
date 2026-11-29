@@ -32,10 +32,16 @@ class RunContainer:
 Runner = Callable[[list[str]], subprocess.CompletedProcess]
 
 
-def _docker(arguments: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["docker", *arguments], capture_output=True, timeout=DOCKER_TIMEOUT, check=False
-    )
+def docker_runner(timeout: float) -> Runner:
+    def run(arguments: list[str]) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["docker", *arguments], capture_output=True, timeout=timeout, check=False
+        )
+
+    return run
+
+
+_docker = docker_runner(DOCKER_TIMEOUT)
 
 
 def _container(row: dict) -> RunContainer | None:
@@ -61,10 +67,24 @@ def _container(row: dict) -> RunContainer | None:
     )
 
 
-def run_containers(docker: Runner = _docker) -> tuple[list[RunContainer], str | None]:
-    """Every container a Karn run launched here, and why the list is unavailable if it is."""
+def run_containers(
+    docker: Runner = _docker, *, running_only: bool = False
+) -> tuple[list[RunContainer], str | None]:
+    """Every container a Karn run launched here, and why the list is unavailable if it is.
+
+    ``running_only`` lists what ``docker ps`` lists, without the stopped ones.
+    """
     try:
-        listed = docker(["ps", "-a", "-q", "--no-trunc", "--filter", "label=" + RUN_LABEL])
+        listed = docker(
+            [
+                "ps",
+                *([] if running_only else ["-a"]),
+                "-q",
+                "--no-trunc",
+                "--filter",
+                "label=" + RUN_LABEL,
+            ]
+        )
         if listed.returncode:
             return [], "docker_unavailable"
         ids = listed.stdout.decode(errors="replace").split()

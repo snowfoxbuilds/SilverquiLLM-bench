@@ -75,6 +75,8 @@ class Fetch:
 class Polled:
     snapshot: MonitorSnapshot
     runs: list[RunSummary]
+    snapshot_error: str | None = None
+    """Why the Monitor Snapshot file could not be written, while it cannot."""
 
 
 @dataclass(frozen=True)
@@ -103,9 +105,10 @@ def _tag(style: str, text: str) -> str:
 
 
 class MonitorApp(App):
-    """Every monitor call runs in a worker, and nothing here locks; the only writes are
-    those the operator asks for from the LOGINS pane and the capacity view: Cooldowns, Usage
-    Limits, and slots signed in or removed (RUN-MONITORING.md, Command and scope)."""
+    """Every monitor call runs in a worker, and nothing here locks; the only writes are the
+    Monitor Snapshot file, when the host configures one, and those the operator asks for from
+    the LOGINS pane and the capacity view: Cooldowns, Usage Limits, and slots signed in or
+    removed (RUN-MONITORING.md, Command and scope)."""
 
     ENABLE_COMMAND_PALETTE = False
     # The LOGINS pools come first on screen, but the running runs are what opens on start.
@@ -131,6 +134,7 @@ class MonitorApp(App):
         notice: str | None = None,
         clock=lambda: datetime.now(UTC),
         driver_class=None,
+        snapshot_writer=None,
     ) -> None:
         super().__init__(driver_class=driver_class, ansi_color=look.name == "plain")
         self.monitor = monitor
@@ -138,6 +142,8 @@ class MonitorApp(App):
         self.interval = interval
         self.notice = notice
         self.clock = clock
+        self.snapshot_writer = snapshot_writer
+        self.snapshot_error: str | None = None
         self.snapshot: MonitorSnapshot | None = None
         self.runs: list[RunSummary] = []
         # Serialises monitor calls between the poll and details workers.
@@ -157,6 +163,7 @@ class MonitorApp(App):
 
     def compose(self) -> ComposeResult:
         yield Static(id="topbar")
+        yield Static(id="snapshot-error")
         with ContentSwitcher(initial="dashboard", id="switcher"):
             yield DashboardView(self.look)
             yield HistoryView(self.look)
@@ -256,6 +263,7 @@ class MonitorApp(App):
             return
         result = message.result
         if isinstance(result, Polled):
+            self.snapshot_error = result.snapshot_error
             self._apply(result.snapshot, result.runs)
         elif isinstance(result, Fetched):
             self._fetched(result)
@@ -281,7 +289,9 @@ class MonitorApp(App):
                 return None
             snapshot = self.monitor.snapshot()
             runs = self.monitor.history()
-        return Polled(snapshot, runs)
+        # Written here, off the UI thread, from the poll the dashboard is about to draw.
+        writer = self.snapshot_writer
+        return Polled(snapshot, runs, writer.offer(snapshot) if writer is not None else None)
 
     def _apply(self, snapshot: MonitorSnapshot, runs: list[RunSummary]) -> None:
         self.snapshot, self.runs = snapshot, runs
@@ -464,6 +474,14 @@ class MonitorApp(App):
         if self.notice:
             parts.append("  " + _tag(look.style("warn"), escape(self.notice)))
         self.query_one("#topbar", Static).update("".join(parts))
+        failure = self.query_one("#snapshot-error", Static)
+        failure.display = bool(self.snapshot_error)
+        if self.snapshot_error:
+            failure.update(
+                _tag(look.style("bad", bold=True), "snapshot write failed:")
+                + " "
+                + _tag(look.style("bad"), escape(self.snapshot_error))
+            )
         profiles = isinstance(self.focused, PoolPanel)
         hints = {
             "dashboard": "↑↓ slot · ←→ pool · t cooldown +1h · c end now · a add · R re-enroll · D remove"
