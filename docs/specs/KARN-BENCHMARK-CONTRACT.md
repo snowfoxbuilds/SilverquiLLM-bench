@@ -193,6 +193,7 @@ Codex's existing opt-in telemetry is an implementation path to qualify without c
 Claude Code mirrors it (grilling 2026-09-28): the session transcript under its config directory is the durable source that recovery also reads, and its OpenTelemetry request and tool events cross-check it.
 A request the two streams report differently, in shared token counts or model, keeps the transcript's values and leaves the measurements partial; OTel supplies usage only for a request the transcript never records, such as a compaction's.
 The transcript's format is internal to Claude Code, but no Claude Code version is required: a run's measurements are partial only for what its own streams show, and qualifying a version from a real run is an optional check.
+No Codex version is required either (grilling 2026-11-29): a Codex run's measurements are partial only for what its own telemetry shows, never for its version, and `qualify codex-telemetry`, which checks a version's capture against scripted ground truth offline, is an optional check the operator runs on each new version's image.
 
 Each record also keeps the newest subscription usage reading the run observed for its Login Profile: the provider's weekly-window utilization percentage, the window length, its reset time, and when the reading was observed (grilling 2026-10-07).
 Claude reports it in `rate_limit_event` stdout lines (the `seven_day` window); a Claude record also keeps, under `fable`, the newest reading of the Fable limit (the `seven_day_overage_included` window), in the same shape, when the run observed one (#264).
@@ -251,6 +252,11 @@ An entry is recorded as started only once its worker holds a Login Profile. When
 A model-server candidate is bounded by the host's GPU Slots, or to one at a time on a host without them, instead ([Local Model Server](LOCAL-MODEL-SERVER.md)), and the scheduler defers it, in queue order, until one frees (grilling 2026-11-16).
 An Anthropic-engine candidate is bounded by the host's relay slots, `anthropic_concurrency` of them, and deferred the same way (#291).
 Other candidates without a login plugin have no pool to bound concurrency, so the scheduler runs at most one of them at a time.
+A host may also cap its live runs in total, across every pool, with the host configuration's `max_live_runs` (grilling 2026-11-29).
+The scheduler reads it on every pass, so a change takes effect without a restart.
+While the host's live runs reach it, no entry starts, and lowering it below the live count never stops a run.
+Unset, the pools alone bound concurrency.
+It exists so several studies can share a host without exhausting its CPU, memory or disk.
 With `--once`, the scheduler fills currently eligible slots and drains its own workers, continuing to dispatch as slots become available. It returns when no workers of its own remain and no queued entry is currently eligible; it does not wait for externally busy slots, cooldown expiry, or future `not_before` times. Continuous serving retries deferred entries on later passes.
 On restart, recovery checks every running state row; a row still owned by a live worker is deferred without interrupting that worker. Other eligible work may proceed.
 Ctrl-C, SIGTERM, and SIGHUP stop new dispatch, interrupt the scheduler's own workers, and drain their cleanup and state updates before releasing the exclusive queue lock.

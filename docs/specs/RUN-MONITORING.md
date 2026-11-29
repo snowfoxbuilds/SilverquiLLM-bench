@@ -32,9 +32,23 @@ A run's Batch and entry come from the retained Batch state files (`state/<batch>
 Since it follows no log, the one-shot snapshot reads each running Claude container's recent log once, `docker logs --timestamps --tail` without `--follow`, through the same line and usage parsers a followed log uses, so the live weekly reading the dashboard would show feeds the same [Estimated Weekly Usage](#estimated-weekly-usage); the read is bounded in time (5 s) and bytes (8 MiB), its `docker logs` is always ended, and only the parsed reading is kept, never a log line (grilling 2026-10-15).
 When Docker cannot be read or the log holds no valid reading, the estimate rests on the records, as the dashboard's would without a reading.
 `queue ls --json` keeps its own row shape for scripts that read the queue alone.
+
+While the dashboard is open, it also writes that document to a **Monitor Snapshot** file, so a reader on another host, such as the operator's web dashboard, sees this host without running anything here (grilling 2026-11-29).
+The path is the host configuration's `monitor_snapshot` (unset writes nothing), on the host's own disk: readers elsewhere reach it through the host, and the shared backup mount is never used for it.
+It is written from the poll the dashboard already takes, at most every 10 s, by writing a sibling file and renaming it over the old one, so a reader never sees a partial document.
+The document is the one `top --json` prints, built from the dashboard's own poll: its live weekly readings come from the followed logs rather than a one-shot read.
+Nothing writes the file while no dashboard is open, so it ages; a reader judges it by `taken_at`, and the runbook treats one older than 5 minutes as "no live monitor on this host".
+A failed write (the mount is gone, the disk is full) shows once in the dashboard's error line and never stops polling.
+
+A cold `top --json` reuses the **Monitor Cache**, so it costs what a warm poll does and several callers on one host never multiply the work (grilling 2026-11-29, #259).
+The cache holds what the poll derives from files: validated retained and published records, the Results Repo history and its grades and Net Card Scores, and the weekly-usage accounting; each entry is keyed by its files' identity (inode, modification time, size), the bench's code and schema version, and for a Net Card Score the scoring data's state, so a call stats every file and re-reads only those that changed.
+What only the moment can say is read fresh on every call: Docker, the lock table, Login Profiles, GPU Slots, and a running Claude container's recent log.
+The cache lives under the state root; one process writes it at a time, and a writer that cannot take the lock reads the cache and leaves it as it is.
+Opening the dashboard rebuilds the cache from nothing, as `top --json --rebuild-cache` does, so a stale entry never outlives a restart: the rebuild writes a new generation and swaps it in whole, other callers keep the old one until then, and the dashboard shows a loading state meanwhile.
+A cold `top --json` on a host with about 1,300 run directories and 3,000 published records takes under 5 seconds, and its document equals the one a rebuild would give.
 The operator procedure that uses this document is in the Results Repo runbook (`runbook/monitoring-and-recovery.md`, snowfoxbuilds/bench-results#20).
 
-The monitor is read-only except for the Login Pools' slots and the GPU Slots' Cooldown Schedules (grilling 2026-10-07, 2026-11-04, 2026-11-18).
+The monitor is read-only except for the Login Pools' slots, the GPU Slots' Cooldown Schedules, its Monitor Snapshot and its Monitor Cache (grilling 2026-10-07, 2026-11-04, 2026-11-18, 2026-11-29).
 It never stops or recovers a run except to settle a slot's pending login before signing that slot in, edits a Batch, or fetches or pulls the Results Repo, and it takes no lock a runner or the scheduler takes except a slot's own, the way `silverquillm login` does.
 Every write is one the operator asks for with a key in the LOGINS pane or the [capacity view](#capacity-view) and goes through the same code as the matching `silverquillm login` or `silverquillm gpu` subcommand, only for an enrolled Login Profile or a GPU Slot:
 
