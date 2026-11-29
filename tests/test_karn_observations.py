@@ -346,6 +346,22 @@ def test_gpt61_sol_halves_the_cached_input_rate_of_gpt6_sol():
     assert price("gpt-6.1-sol", 300000) == Decimal("0.835")
 
 
+def test_gpt62_and_gpt61_terra_are_priced_from_their_model_pages():
+    def price(model, input_tokens):
+        request = {"response_id": "r", "model": model, "usage": usage(input_tokens, 100000, 1000)}
+        return Decimal(price_requests([request])[0]["usd"])
+
+    # Per MTok, input / cached input / output: Astra 6.2 $8 / $0.40 / $40,
+    # Sol 6.2 $2 / $0.10 / $10, Terra 6.1 $1 / $0.05 / $5.
+    assert price("gpt-6.2-astra", 200000) == Decimal("0.88")
+    assert price("gpt-6.2-sol", 200000) == Decimal("0.22")
+    assert price("gpt-6.1-terra", 200000) == Decimal("0.11")
+    # Above 272K input tokens: 2x input and cache rates, 1.5x output, for the whole request.
+    assert price("gpt-6.2-astra", 300000) == Decimal("3.34")
+    assert price("gpt-6.2-sol", 300000) == Decimal("0.835")
+    assert price("gpt-6.1-terra", 300000) == Decimal("0.4175")
+
+
 def test_published_gpt54_session_context_rule_is_recorded_and_applied():
     rows = price_requests(
         [

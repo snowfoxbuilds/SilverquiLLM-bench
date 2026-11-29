@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from decimal import Decimal
 from typing import Any
 
-PRICE_TABLE_VERSION = "openai-anthropic-standard-2026-11-04-v6"
+PRICE_TABLE_VERSION = "openai-anthropic-standard-2026-11-29-v7"
 PRICING_SOURCE = "https://developers.openai.com/api/docs/pricing"
 ANTHROPIC_PRICING_SOURCE = "https://platform.claude.com/docs/en/about-claude/pricing"
 # The per-type rows of a request's cost breakdown, in the order they are reported.
@@ -57,6 +57,30 @@ MODEL_PRICES = {
         source="https://developers.openai.com/api/docs/models/gpt-6.1-sol",
     ),
     "gpt-6-luna": ModelPrice(".1", ".01", ".5", ".125", 272000),
+    "gpt-6.2-astra": ModelPrice(
+        "8",
+        ".4",
+        "40",
+        "10",
+        272000,
+        source="https://developers.openai.com/api/docs/models/gpt-6.2-astra",
+    ),
+    "gpt-6.2-sol": ModelPrice(
+        "2",
+        ".1",
+        "10",
+        "2.5",
+        272000,
+        source="https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+    ),
+    "gpt-6.1-terra": ModelPrice(
+        "1",
+        ".05",
+        "5",
+        "1.25",
+        272000,
+        source="https://developers.openai.com/api/docs/models/gpt-6.1-terra",
+    ),
     "gpt-5.4": ModelPrice(
         "2.5",
         ".25",
