@@ -16,6 +16,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from silverquillm.karn.benchmark import BENCHMARK_ID
 from silverquillm.karn.exclusions import ExclusionError, load_exclusions
 from silverquillm.karn.records import InvalidRunRecordError, KarnRunRecord
 from silverquillm.net_card_score import (
@@ -460,7 +461,8 @@ class HistoryStore:
         """The current scoring data of a record's benchmark, re-read only when its files
         change, keyed by their file states."""
         benchmark = summary.benchmark if summary is not None else None
-        if self.bench_root is None or benchmark is None:
+        if self.bench_root is None or not _benchmark_id(benchmark):
+            # An id that is no single directory name never builds a path: no score.
             return None, None
         cached = self._scoring.get(benchmark)
         if cached is not None and benchmark in self._scoring_checked:
@@ -489,6 +491,9 @@ class HistoryStore:
             cached = (state, data)
             self._scoring[benchmark] = cached
         return cached
+
+    def _scoring_failed_for(self, summary: RunSummary | None) -> bool:
+        return summary is not None and summary.benchmark in self._scoring_failed
 
     def _summary(self, key: tuple, manifest: Path, scores: Path, run_dir: Path) -> tuple:
         """The record's entry, whether its reads were settled, and whether its benchmark's
@@ -528,6 +533,15 @@ class HistoryStore:
                 # A summary derived while its scoring data failed to load is derived again
                 # once the data loads.
                 stale = cached[1] != state or (run_dir in self._volatile and data is not None)
+                if not stale and data is None and self._scoring_failed_for(cached[2]):
+                    # Its scoring data failed to load this pass, with every file unchanged:
+                    # show no score, as a store reading it now would, keep that for this
+                    # process only, and derive the score again once the data loads.
+                    if cached[2].net_card is not None:
+                        cached = (cached[0], cached[1], replace(cached[2], net_card=None))
+                        self._cache[run_dir] = cached
+                        self.changed = True
+                    self._volatile.add(run_dir)
             if stale:
                 cached, settled, failed = self._summary(key, manifest, scores, run_dir)
                 if not settled:
@@ -558,6 +572,13 @@ class HistoryStore:
             ),
             reverse=True,
         )
+
+
+def _benchmark_id(value: Any) -> bool:
+    """A record's benchmark as the benchmark loader accepts it: one directory name."""
+    return (
+        isinstance(value, str) and len(value) <= 128 and BENCHMARK_ID.fullmatch(value) is not None
+    )
 
 
 def _digest(value: tuple) -> int:

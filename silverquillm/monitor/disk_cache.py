@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from silverquillm import _code_version as _package
+from silverquillm.karn.benchmark import BENCHMARK_ID
 
 from ._read import count, instant, number, timestamp_ms
 from .candidates import CandidateDisplay
@@ -41,7 +42,7 @@ from .history import FABLE, WEEKLY, RunSummary, Score, UsageReading
 from .history import _decimal as record_decimal
 from .live import CANDIDATE_HASH, RUN_ID
 
-FORMAT = 3
+FORMAT = 4
 CACHE_FILE = "monitor-cache.json"
 LOCK_FILE = "monitor-cache.lock"
 TEMP_PREFIX = ".monitor-cache-"
@@ -103,6 +104,10 @@ the cap): the file may well be good, so it is never replaced on that account."""
 CORRUPT = "corrupt"
 """A load that failed on the file itself: special, linked, oversized, foreign or corrupt."""
 
+UNREADABLE = object()
+"""``current_generation`` when the file is there but its header could not be read for a
+moment: unlike an absent or foreign file, it may hold a generation that must not be lost."""
+
 
 class MonitorCache:
     """One state root's cache file and its writer lock."""
@@ -118,6 +123,9 @@ class MonitorCache:
         self.load_failure: str | None = None
         """Why the last ``load`` found no usable generation: ``TRANSIENT``, ``CORRUPT`` or
         None (there was none, or it loaded)."""
+        self.corrupt_generation: str | None = None
+        """The generation a ``CORRUPT`` load's header named, None when the header itself was
+        unusable: a writer replaces that file only while it still holds that generation."""
 
     @property
     def path(self) -> Path:
@@ -132,6 +140,7 @@ class MonitorCache:
         there but unusable sets ``error`` until the next save replaces it, and
         ``load_failure`` to ``TRANSIENT`` or ``CORRUPT``."""
         self.load_failure = None
+        self.corrupt_generation = None
         try:
             directory = self._open_directory(create=False)
         except _Linked as linked:
@@ -175,22 +184,29 @@ class MonitorCache:
         except Exception:  # noqa: BLE001
             self.error = "monitor cache unreadable (corrupt payload), rebuilding"
             self.load_failure = CORRUPT
+            self.corrupt_generation = header["generation"]
             return None
 
     def current_generation(self, directory: int | None = None) -> str | None:
-        """The generation on disk, from the file's header line alone."""
+        """The generation on disk, from the file's header line alone; None when there is no
+        file this code can use (absent, special, foreign or corrupt), ``UNREADABLE`` when one
+        is there but could not be read for a moment."""
         try:
             owned = directory is None
             if owned:
                 directory = self._open_directory(create=False)
-        except OSError:
+        except (FileNotFoundError, _Missing):
             return None
+        except OSError:
+            return UNREADABLE
         try:
             descriptor = os.open(
                 CACHE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
             )
-        except OSError:
+        except FileNotFoundError:
             return None
+        except OSError as error:
+            return None if error.errno == errno.ELOOP else UNREADABLE
         finally:
             if owned:
                 os.close(directory)
@@ -199,7 +215,7 @@ class MonitorCache:
                 return None
             line = os.read(descriptor, MAX_HEADER_BYTES).split(b"\n", 1)[0]
         except OSError:
-            return None
+            return UNREADABLE
         finally:
             os.close(descriptor)
         try:
@@ -248,9 +264,18 @@ class MonitorCache:
                         f"monitor cache not written: {self.lock_path} is held by another writer"
                     )
                     return "busy"
-                if not force and self.current_generation(directory) not in (None, expected):
-                    self.error = None
-                    return "adopt"
+                if not force:
+                    current = self.current_generation(directory)
+                    if current is UNREADABLE:
+                        # Something is there that could not be read for a moment: it may be
+                        # another writer's rebuild, so it is kept and tried again later.
+                        self.error = (
+                            "monitor cache not written: its file could not be read; trying again"
+                        )
+                        return "busy"
+                    if current not in (None, expected):
+                        self.error = None
+                        return "adopt"
                 header = {"format": FORMAT, "version": code_version(), "generation": generation}
                 data = _dumps(header) + b"\n" + _dumps(_encode_payload(payload))
                 if len(data) > MAX_CACHE_BYTES:
@@ -303,7 +328,10 @@ class MonitorCache:
                 except FileNotFoundError:
                     if not create:
                         raise
-                    os.mkdir(part, 0o700, dir_fd=current)
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=current)
+                    except FileExistsError:
+                        pass  # another caller made it meanwhile: open it as it is
                     following = os.open(
                         part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current
                     )
@@ -623,6 +651,15 @@ def _path(value: Any) -> Path:
     return Path(text)
 
 
+def _benchmark(value: Any) -> str:
+    """A benchmark id as the benchmark loader accepts it: one directory name, never a path,
+    since the scoring reader builds paths from it."""
+    text = _str(value)
+    if len(text) > 128 or not BENCHMARK_ID.fullmatch(text):
+        raise Invalid("benchmark")
+    return text
+
+
 def _datetime(value: Any) -> datetime:
     """An aware UTC time from year 2000 on, as the record path's ``instant`` gives it."""
     decoded = instant(value)
@@ -785,7 +822,7 @@ _SUMMARY_FIELDS: dict[str, Callable[[Any], Any]] = {
     "run_id": _str,
     "candidate_hash": _str,
     "schema_version": _optional(_int),
-    "benchmark": _optional(_str),
+    "benchmark": _optional(lambda value: _benchmark(value)),
     "run_date": _optional(_datetime),
     "status": _optional(_str),
     "started_at": _optional(_datetime),

@@ -974,7 +974,9 @@ def test_a_newer_generation_that_fails_to_read_is_never_overwritten(tmp_path, mo
     original, failed = disk_cache._read_regular_at, []
 
     def flaky(directory, name, limit):
-        if not failed:
+        # Both reads of the newer generation in this poll fail: the one an open dashboard
+        # makes to follow it, and the one its save makes to adopt it.
+        if len(failed) < 2:
             failed.append(name)
             raise OSError(errno.EIO, "Input/output error")
         return original(directory, name, limit)
@@ -982,7 +984,7 @@ def test_a_newer_generation_that_fails_to_read_is_never_overwritten(tmp_path, mo
     monkeypatch.setattr(disk_cache, "_read_regular_at", flaky)
     long_lived.history(refresh=True)
     long_lived.snapshot()
-    assert failed, "the adoption read failed once"
+    assert len(failed) == 2, "the adoption reads failed"
     assert MonitorCache(cache).current_generation() == rebuilt, "the rebuild stays on disk"
     assert "could not be read" in long_lived.cache_error
     long_lived.history(refresh=True)
@@ -1110,3 +1112,197 @@ def test_the_payload_is_encoded_only_by_the_writer_that_will_write_it(tmp_path, 
         os.close(descriptor)
     _snapshot(host, cache)
     assert encoded == [1]
+
+
+def test_a_location_through_a_link_and_dotdot_is_the_one_the_filesystem_names(
+    tmp_path, monkeypatch
+):
+    host = Host(tmp_path)
+    publish(host.repo, "r1")
+    (tmp_path / "other" / "child").mkdir(parents=True)
+    (tmp_path / "other" / "state").mkdir()
+    (tmp_path / "pointer").symlink_to(tmp_path / "other" / "child")
+    monkeypatch.chdir(tmp_path)
+    monitor = Monitor(
+        given={"runs_dir": host.runs, "results_repo": host.repo, "state_root": "pointer/../state"},
+        environ=host.environ,
+        docker=lambda: ([], None),
+        proc_locks=host.locks,
+        clock=lambda: host.now,
+        follow_output=False,
+        persist_cache=True,
+    )
+    try:
+        snapshot = monitor.snapshot()
+    finally:
+        monitor.close()
+    target = tmp_path / "other" / "state"
+    assert monitor.path("state_root") == target
+    assert snapshot.locations["state_root"].path == target, "what the dashboard acts on"
+    assert (target / "cache" / "monitor" / CACHE_FILE).is_file()
+    assert not (host.state / "cache").exists(), "the lexical reading's directory is untouched"
+
+
+def test_a_header_that_fails_to_read_is_never_overwritten(tmp_path, monkeypatch):
+    cache = MonitorCache(tmp_path / "cache")
+    assert cache.save({}, "first", expected=None, force=True) == "written"
+    real_read, failed = os.read, []
+
+    def flaky(descriptor, size):
+        if not failed:
+            failed.append(descriptor)
+            raise OSError(errno.EIO, "Input/output error")
+        return real_read(descriptor, size)
+
+    monkeypatch.setattr(os, "read", flaky)
+    outcome = cache.save({}, "older", expected="stale", force=False)
+    monkeypatch.setattr(os, "read", real_read)
+    assert failed, "the header read under the lock failed once"
+    assert outcome == "busy" and "could not be read" in cache.error
+    assert MonitorCache(tmp_path / "cache").current_generation() == "first"
+
+
+def test_a_corrupt_file_replaced_by_a_rebuild_meanwhile_is_not_overwritten(tmp_path, monkeypatch):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    writer = _monitor(host, cache)
+    writer.snapshot()
+    header, _payload = _cached_document(cache)
+    (cache / CACHE_FILE).write_bytes(
+        json.dumps({**header, "generation": "corrupt"}).encode() + b"\n{not json"
+    )
+    publish(host.repo, "r2")
+    original, rebuilt = MonitorCache.load, []
+
+    def load_then_rebuild(self):
+        loaded = original(self)
+        if loaded is None and self.load_failure == disk_cache.CORRUPT and not rebuilt:
+            _snapshot(host, cache, rebuild_cache=True)  # a third caller repairs it meanwhile
+            rebuilt.append(MonitorCache(cache).current_generation())
+        return loaded
+
+    monkeypatch.setattr(MonitorCache, "load", load_then_rebuild)
+    writer.history(refresh=True)
+    writer.snapshot()
+    writer.close()
+    assert rebuilt and rebuilt[0] not in (None, "corrupt")
+    assert MonitorCache(cache).current_generation() == rebuilt[0], "the rebuild stays"
+
+
+def test_an_idle_dashboard_adopts_a_generation_another_caller_wrote(tmp_path):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    dashboard = _monitor(host, cache)
+    dashboard.snapshot()
+    assert [run.host_label for run in dashboard.history()] == ["host-a"]
+    header, payload = _cached_document(cache)
+    [entry] = [e for e in payload["history"] if e[3] is not None]
+    entry[3]["host_label"] = "host-z"
+    _write_document(cache, {**header, "generation": "repaired"}, payload)
+    dashboard.snapshot()  # nothing of its own to save
+    labels = [run.host_label for run in dashboard.history()]
+    dashboard.close()
+    assert labels == ["host-z"], "the open dashboard follows the newer generation"
+
+
+def test_a_record_that_becomes_unreadable_is_not_served_from_the_cache(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root reads a file whatever its mode")
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    published = publish(host.repo, "r1")
+    retained = retain(make_run(host.runs, "r2") / "run-record.json", "r2")
+    _snapshot(host, cache)
+    for path in (published / "manifest.json", retained):
+        path.chmod(0)
+    try:
+        _, warm = _snapshot(host, cache)
+        _, fresh = _snapshot(host, tmp_path / "fresh-cache")
+    finally:
+        for path in (published / "manifest.json", retained):
+            path.chmod(0o644)
+    assert warm.counts.finished_total == fresh.counts.finished_total == 0
+    assert [v.run.reasons for v in warm.running] == [v.run.reasons for v in fresh.running]
+    assert [v.run.reasons for v in warm.running] == [("unreadable_record",)]
+
+
+def test_an_adopted_score_is_cleared_while_its_scoring_data_fails(tmp_path, monkeypatch):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    bench = _scoring_checkout(tmp_path)
+    failing = [False]
+
+    def scoring_data(root, benchmark):
+        if failing[0]:
+            raise OSError(errno.EIO, "Input/output error")
+        return object()
+
+    monkeypatch.setattr(history, "benchmark_scoring_data", scoring_data)
+    monkeypatch.setattr(history, "record_grade", lambda manifest, scores: {})
+    monkeypatch.setattr(
+        history, "derive", lambda grade, data: {"available": False, "reason": "derived"}
+    )
+
+    def net_cards():
+        monitor = _scoring_monitor(host, bench, cache)
+        try:
+            monitor.snapshot()
+            return [run.net_card for run in monitor.history()]
+        finally:
+            monitor.close()
+
+    assert net_cards() == [{"available": False, "reason": "derived"}]
+    failing[0] = True
+    assert net_cards() == [None], "as a fresh store reading it now shows it"
+    _, payload = _cached_document(cache)
+    kept = [e[3]["net_card"] for e in payload["history"] if e[3] is not None]
+    assert {"available": False, "reason": "derived"} not in kept, "the old score is not kept"
+    failing[0] = False
+    assert net_cards() == [{"available": False, "reason": "derived"}]
+
+
+@pytest.mark.parametrize("benchmark", ["hob\u0000medium", "/etc", "../escape"])
+def test_a_benchmark_that_is_no_directory_name_never_stops_the_poll(
+    tmp_path, monkeypatch, benchmark
+):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    run_dir = publish(host.repo, "r1")
+    bench = _scoring_checkout(tmp_path)
+    monkeypatch.setattr(history, "benchmark_scoring_data", lambda root, benchmark: object())
+    monkeypatch.setattr(history, "record_grade", lambda manifest, scores: {})
+    monkeypatch.setattr(
+        history, "derive", lambda grade, data: {"available": False, "reason": "derived"}
+    )
+    monitor = _scoring_monitor(host, bench, cache)
+    monitor.snapshot()
+    monitor.close()
+    header, payload = _cached_document(cache)
+    crafted = [entry for entry in payload["history"] if entry[3] is not None]
+    assert crafted, "a scored entry was kept"
+    for entry in crafted:
+        entry[3]["benchmark"] = benchmark
+    _write_document(cache, header, payload)
+    assert MonitorCache(cache).load().payload["history"] == {}, "the crafted entry is dropped"
+    manifest = run_dir / "manifest.json"
+    manifest.write_text(manifest.read_text().replace('"hob-medium"', json.dumps(benchmark)))
+    fresh = _scoring_monitor(host, bench, tmp_path / "fresh-cache")
+    try:
+        fresh.snapshot()
+        assert [run.net_card for run in fresh.history()] in ([], [None]), "no score for it"
+    finally:
+        fresh.close()
+
+
+def test_a_cache_directory_another_caller_creates_meanwhile_is_opened(tmp_path, monkeypatch):
+    root = tmp_path / "state"
+    root.mkdir()
+    cache = MonitorCache(root / "cache" / "monitor", root=root)
+    real_mkdir = os.mkdir
+
+    def interleaved(path, mode=0o777, *, dir_fd=None):
+        real_mkdir(path, mode, dir_fd=dir_fd)  # the other caller wins the race
+        raise FileExistsError(errno.EEXIST, "File exists", path)
+
+    monkeypatch.setattr(os, "mkdir", interleaved)
+    assert cache.save({}, "first", expected=None, force=True, wait=5) == "written"
+    monkeypatch.setattr(os, "mkdir", real_mkdir)
+    assert cache.current_generation() == "first"

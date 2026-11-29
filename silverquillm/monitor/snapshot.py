@@ -35,7 +35,7 @@ from silverquillm.karn.provenance import host_label as resolve_host_label
 from .containers import RUN_CONTAINER_PREFIX, RunContainer, run_containers
 from .costs import ProvisionalCost
 from .details import RecordDetail, WorkspaceView, record_detail, workspace_view
-from .disk_cache import CORRUPT, MonitorCache, new_generation
+from .disk_cache import CORRUPT, UNREADABLE, MonitorCache, new_generation
 from .estimates import WEEK, WeeklyUsage, estimated_percent
 from .gpus import GpuSlotStatus, OrphanedSchedule, gpu_slot_statuses, orphaned_gpu_schedules
 from .history import (
@@ -180,6 +180,23 @@ class _Live:
     follower: LogFollower | None = None
 
 
+def _filesystem_path(path: Path) -> Path:
+    """``path`` made absolute against the working directory without collapsing ``..``
+    lexically: ``a/../b`` is ``b`` beside wherever ``a`` really is, as the filesystem, and so
+    every later open, resolves it."""
+    absolute = os.path.join(os.getcwd(), path)
+    if ".." in Path(absolute).parts:
+        return Path(os.path.realpath(absolute))
+    return Path(os.path.normpath(absolute))
+
+
+def _anchored(location: ResolvedLocation) -> ResolvedLocation:
+    """A location whose path is the one the monitor polls, caches under and acts on."""
+    if location.path is None:
+        return location
+    return replace(location, path=_filesystem_path(Path(location.path)))
+
+
 def _local_host_label(environ, hostname, config) -> str | None:
     """This host's label as run provenance records it; None when it is invalid."""
     try:
@@ -231,7 +248,7 @@ class Monitor:
             # A broken file is reported in every snapshot, never fatal to the monitor.
             self._config_error = _config_message(error)
             self.config = HostConfig(path=config_path(self.environ), loaded=False)
-        self.locations = self._resolve()
+        self.locations = {key: _anchored(location) for key, location in self._resolve().items()}
         self.host_label = _local_host_label(self.environ, self.hostname, self.config)
         self._records = RecordCache()
         self.history_store = HistoryStore(
@@ -255,7 +272,7 @@ class Monitor:
     def _open_cache(self) -> None:
         state_root = self.path("state_root")
         if self.cache_dir is not None:
-            self._disk = MonitorCache(Path(os.path.abspath(self.cache_dir)))
+            self._disk = MonitorCache(_filesystem_path(Path(self.cache_dir)))
         elif state_root is not None:
             self._disk = MonitorCache(state_root / "cache" / "monitor", root=state_root)
         else:
@@ -304,7 +321,16 @@ class Monitor:
                         "trying again"
                     )
                     return
-                outcome = disk.save(payload, generation, expected=None, force=True)
+                # Replace the corrupt file only while it still holds the generation this
+                # writer found corrupt: a rebuild another writer swapped in meanwhile wins.
+                outcome = disk.save(
+                    payload, generation, expected=disk.corrupt_generation, force=False
+                )
+                if outcome == "adopt":
+                    loaded = disk.load()
+                    if loaded is not None:
+                        self._adopt(loaded)
+                    return
         except Exception as error:  # noqa: BLE001 -- the cache never fails a poll
             disk.error = f"monitor cache not written: {error}"
             return
@@ -343,12 +369,26 @@ class Monitor:
         return locations
 
     def path(self, key: str) -> Path | None:
-        """A location as an absolute path. Every path the monitor keys records by, keeps in
-        the Monitor Cache or reports a record at is built from these, so a relative flag or
-        environment variable names the same files, and reuses the same cache, as an
-        absolute one."""
-        path = self.locations[key].path
-        return None if path is None else Path(os.path.abspath(path))
+        """A location as the absolute path of what the filesystem names (``_anchored``).
+        Every path the monitor polls, keys records by, keeps in the Monitor Cache or acts on
+        is this one, and the snapshot reports it, so a relative flag or environment variable
+        names the same files, and reuses the same cache, as an absolute one."""
+        return self.locations[key].path
+
+    def _follow_rebuild(self) -> None:
+        """Adopt a generation another caller wrote since this monitor last read or wrote
+        the cache, so an operator's ``--rebuild-cache`` reaches an open dashboard even while
+        it has nothing of its own to save. Costs one header read per poll."""
+        disk = self._disk
+        if disk is None or self._force_save:
+            return
+        current = disk.current_generation()
+        if current is None or current is UNREADABLE or current == self._generation:
+            return
+        loaded = disk.load()
+        if loaded is not None:
+            self._adopt(loaded)
+            self._history_at = float("-inf")  # read history through the adopted entries now
 
     def _prime_record(self, directory, identity, manifest, scores, summary: RunSummary) -> None:
         # This host's records are judged for spend (``accountable``) and for its run
@@ -550,6 +590,7 @@ class Monitor:
         # First, and before any sample of the host: a cold scan takes long, and a run launched
         # during it must be sampled with its container and lock, not found on disk without them.
         # Its reads also judge this host's published records.
+        self._follow_rebuild()
         history = self.history()
         now = self.clock()
         containers, docker_error = self.docker()

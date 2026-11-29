@@ -39,8 +39,12 @@ class Benchmark:
         }
 
 
+BENCHMARK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+"""A benchmark id: one directory name under ``benchmarks/``, never a path."""
+
+
 def load_benchmark(bench_root: Path, benchmark_id: str) -> Benchmark:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", benchmark_id):
+    if not isinstance(benchmark_id, str) or not BENCHMARK_ID.fullmatch(benchmark_id):
         raise KarnError("invalid_benchmark_id")
     root = Path(bench_root).resolve() / "benchmarks" / benchmark_id
     try:
