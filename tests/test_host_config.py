@@ -238,3 +238,21 @@ def test_max_live_runs_is_read_and_absent_means_no_cap(tmp_path):
     path.write_text("max_live_runs = 3\n")
     assert hc.load_host_config(path).max_live_runs == 3
     assert hc.load_host_config(tmp_path / "absent.toml").max_live_runs is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "max_live_runs = " + "[" * 3000 + "]" * 3000 + "\n",
+        "x = " + "{a=" * 3000 + "1" + "}" * 3000 + "\n",
+        '[model_server]\ngpu_slots = ["' + "1" * 5000 + '"]\n',
+    ],
+    ids=["deep_array", "deep_inline_table", "huge_gpu_index"],
+)
+def test_any_failure_reading_the_config_is_a_host_config_error_naming_the_file(tmp_path, text):
+    # Callers catch only HostConfigError (via KarnError); anything else escaping a scheduler
+    # pass would interrupt every live run.
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(hc.HostConfigError, match=str(path)):
+        hc.load_host_config(path)

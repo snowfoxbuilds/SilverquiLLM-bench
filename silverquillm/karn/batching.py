@@ -621,11 +621,15 @@ class KarnScheduler:
                 logging.getLogger(__name__).info("dispatch running")
         return control["mode"] == "running"
 
-    def _host_live_runs(self, own: int) -> int:
-        """The larger of the scheduler's own live runs and the host's running run containers.
+    def _host_live_runs(self, own: set[str]) -> int:
+        """The runs live on the host, each counted once: the scheduler's own, and every running
+        run container.
 
-        The containers cover direct runs, runs whose worker died and another scheduler's. When
-        Docker cannot be read, the scheduler's own count stands; each change is logged once.
+        A scheduler's run has no container while it stages, starts a model server, harvests or
+        grades, so its own set is not a subset of the containers' (nor the reverse): the count
+        is the union by run id. The containers cover direct runs, runs whose worker died and
+        another scheduler's. When Docker cannot be read, the scheduler's own runs stand; each
+        change is logged once.
         """
         try:
             containers, problem = self.container_reader()
@@ -642,14 +646,14 @@ class KarnScheduler:
                     problem,
                 )
         if problem is not None:
-            return own
-        return max(own, sum(1 for container in containers if container.running))
+            return len(own)
+        return len(own | {container.run_id for container in containers if container.running})
 
-    def _under_live_run_cap(self, live: int) -> bool:
-        """Whether one more run may start beside ``live``; each change is logged once.
+    def _under_live_run_cap(self, live: set[str]) -> bool:
+        """Whether one more run may start beside the ``live`` run ids; each change is logged once.
 
-        The cap counts ``live`` or, when more are running, the host's run containers; with no
-        cap, Docker is not asked. An unreadable host configuration starts nothing, as a damaged
+        The cap counts ``live`` together with the host's running run containers, each run once;
+        with no cap, Docker is not asked. An unreadable host configuration starts nothing, as a damaged
         control file pauses, and blocks dispatch so ``--once`` fails. Any ``Exception`` counts
         as unreadable: one that escaped the scheduling loop would interrupt every live run.
         """
@@ -846,8 +850,8 @@ class KarnScheduler:
             return name != other and order[0] == name
 
         def live_runs():
-            """Every run this host's scheduler has live: its own workers, and launched rows
-            whose worker, from an earlier scheduler, is still alive."""
+            """The ids of every run this host's scheduler has live: its own workers, and
+            launched rows whose worker, from an earlier scheduler, is still alive."""
             ids = set(active)
             ids.update(
                 row["run_id"]
@@ -855,7 +859,7 @@ class KarnScheduler:
                 for row in state["runs"]
                 if row["status"] == "running" and owner_alive(row.get("worker"))
             )
-            return len(ids)
+            return ids
 
         def unpooled_live():
             return any(

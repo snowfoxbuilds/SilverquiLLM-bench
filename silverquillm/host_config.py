@@ -111,7 +111,12 @@ def config_path(environ: Mapping[str, str] | None = None) -> Path:
 def load_host_config(
     path: Path | None = None, environ: Mapping[str, str] | None = None
 ) -> HostConfig:
-    """Read the configuration file; a missing file yields the defaults."""
+    """Read the configuration file; a missing file yields the defaults.
+
+    Whatever else reading or parsing the file raises (``RecursionError`` from deep nesting, a
+    ``ValueError`` from an absurd number) is a ``HostConfigError`` naming the file: callers
+    catch only that, and one escaping a scheduler pass would interrupt every live run.
+    """
     if path is None:
         try:
             path = config_path(environ)
@@ -124,6 +129,17 @@ def load_host_config(
         return HostConfig(path=path, loaded=False)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise HostConfigError(f"{path}: {error}") from None
+    except Exception as error:  # noqa: BLE001 - see the docstring
+        raise HostConfigError(f"{path}: {type(error).__name__}: {error}") from None
+    try:
+        return _host_config(path, document)
+    except HostConfigError:
+        raise
+    except Exception as error:  # noqa: BLE001 - see the docstring
+        raise HostConfigError(f"{path}: {type(error).__name__}: {error}") from None
+
+
+def _host_config(path: Path, document: dict) -> HostConfig:
     unknown = sorted(
         set(document)
         - set(LOCATIONS)
