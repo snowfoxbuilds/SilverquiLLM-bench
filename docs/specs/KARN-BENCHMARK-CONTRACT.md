@@ -1,5 +1,5 @@
 Status: DRAFT
-Last updated: 2026-11-16
+Last updated: 2026-11-29
 
 # Karn Benchmark Contract
 
@@ -117,6 +117,7 @@ A profile is enrolled through a fresh login session, so it holds its own session
 A login is never copied between profiles either, because refresh tokens rotate on use and a copy would invalidate its original (grilling 2026-09-28).
 A profile records the plugin it was enrolled through and serves only that plugin's pool; a login from before pools joins one only by an explicit operator step that checks its stored login has that plugin's shape (grilling 2026-09-28).
 Each run starts with fresh native state; only authentication persists between runs.
+In the target design that holds for every Run Leg: a later leg of a Multi-leg Run continues from the session directory its own run keeps, never from a profile's native state ([Held and multi-leg runs](#held-and-multi-leg-runs); grilling 2026-11-29).
 At most one runner on the host may use a login at a time because concurrent token refresh can invalidate the shared authentication (grilling 2026-09-26).
 Use the existing local login binding and a host-local exclusive runner lock per profile, shared by direct runs, scheduler execution, and enrollment.
 Exclusive ownership covers authentication preparation, execution, and final authentication harvest; recovery confirms that a prior runner's container has stopped before reusing its login.
@@ -128,8 +129,8 @@ Each profile has a Cooldown Schedule of Cooldowns, each a window from a start to
 An operator writes one for a set time, such as when a subscription nears its weekly limit or to keep it free for other use on a known day.
 A profile with a Cooldown in force for a run counts as busy for it: a run passes over it and, with no other profile free, waits rather than refusing.
 A Cooldown gates only the launch of a run, checked when the run takes a profile: a run already holding the profile keeps it to its end, whatever the window or its budget, since a budget does not say when a run will actually finish (grilling 2026-11-18).
-A Cooldown records its start and end, its scope (every run, or Fable runs only, `claude-fable-*`, which leaves the profile free for other models), its source (`operator` or `usage-limit`), when it was set and an optional note; the run's model is passed to acquisition to apply the scope.
-The schedule is a host-local file beside the profile's stored login (`cooldowns.json`, its times in UTC), written atomically only by `silverquillm login cooldown` or the cooldown keys of [Run Monitoring](RUN-MONITORING.md), through the same code, and by a Usage Limit; it never touches the stored login, the profile's lock, or a run, an expired Cooldown is dropped at the next write, and an unreadable schedule is no Cooldown, so nothing has to remove it.
+A Cooldown records its start and end, its scope (every run, or Fable runs only, `claude-fable-*`, which leaves the profile free for other models), its source (`operator` or `usage-limit`, and in the target design `provider-limit`), when it was set and an optional note; the run's model is passed to acquisition to apply the scope.
+The schedule is a host-local file beside the profile's stored login (`cooldowns.json`, its times in UTC), written atomically only by `silverquillm login cooldown` or the cooldown keys of [Run Monitoring](RUN-MONITORING.md), through the same code, by a Usage Limit, and in the target design by a Provider Limit Stop; it never touches the stored login, the profile's lock, or a run, an expired Cooldown is dropped at the next write, and an unreadable schedule is no Cooldown, so nothing has to remove it.
 A schedule holds at most 256 Cooldowns in 64 KiB, the most its reader reads: a write that would go beyond either once expired Cooldowns are dropped is refused (`cooldown_schedule_full`) before anything is written, leaving the schedule, and any older single-cooldown file, as they were.
 A profile still holding the older single-cooldown file (`cooldown.json`) has it converted once into an operator Cooldown starting at its `set_at`, and the old file removed, so a hold set before the schedule existed is never silently lost (grilling 2026-11-18).
 
@@ -143,6 +144,16 @@ At or above the Fable ceiling, it writes one scoped to Fable runs until the Fabl
 A check finding a `usage-limit` Cooldown of the same scope already in force writes nothing.
 The limit gates only new runs: a run that starts below it may finish well past it, and the operator sets the ceiling with that headroom in mind; the usage of the subscription outside the bench appears only through the readings later runs bring.
 The operator may delete a `usage-limit` Cooldown like any other; the next run's release checks again.
+In the target design a Provider Limit Stop, which only a resumable run can have, writes a Cooldown too, since the provider has just refused the profile ([Held and multi-leg runs](#held-and-multi-leg-runs); grilling 2026-11-29).
+It is a `provider-limit` Cooldown on every run of the whole profile, written before the stopped run releases the profile, so no run launches on that profile until the reset the stop reported.
+Every `provider-limit` Cooldown starts at the leg's recorded stop and ends no later than seven days after it, the provider's longest window, whichever source supplied its end (#309).
+A reported reset is used when it lies after the stop and within that bound; a stop that reports none, or one outside it, takes the weekly window's next reset from the profile's newest reading, or seven days with no reading at all, and an end from either source that lies beyond the bound is cut to it.
+A `usage-limit` Cooldown keeps its own rule.
+The Cooldown names the run and Run Leg whose stop wrote it, so settling the same stop again, after a crash or a retry, writes nothing; a recovery that settles the stop later anchors to the same recorded stop, never to the time it runs, and writes nothing for a window that has already ended.
+A `provider-limit` Cooldown already in force that ends no earlier is left as it is, and the operator may delete one like any other.
+The implementation is accepted against three stops: one reporting a reset inside the bound, whose Cooldown ends at that reset; one reporting no reset, or an invalid one, on a profile whose newest reading resets thirty days ahead, whose Cooldown ends seven days after the stop; and one whose settlement is retried after its window expired, which writes no new window.
+The stop is the candidate's own report in its result document, the same evidence a Login Block already rests on: the login plugin shows `relogin needed` for a result document whose failure code is `authentication`, and that blocks the profile with no end time.
+A `provider-limit` Cooldown is the weaker action: it is bounded, carries its own source, is removable, and only a run that opted in can cause it.
 A profile whose login plugin reports after a run that its login needs signing in again (`relogin needed`, an expired or revoked login) is put under a Login Block, so a dead login stops failing run after run (grilling 2026-11-04).
 A blocked profile counts as busy the way one with a Cooldown in force does, so with no other profile free a run waits rather than refusing, but the block has no end time: only a successful re-enrollment of that profile or `silverquillm login unblock` lifts it.
 A run checks for the block again once it holds a profile, and a re-enrollment lifts it before releasing the profile, so a block written as a run releases the profile is never missed, and a sign-in never lifts a block written after it.
@@ -158,6 +169,11 @@ The default safety ceiling is 24 hours and can be changed explicitly for a run.
 Builds, login enrollment, host staging, and post-run grading are outside that budget.
 A definition timeout shorter than the requested Benchmark Run budget is refused before launch; the operator selects an explicit compatible definition.
 The host enforces the requested run deadline when the definition permits a longer run.
+
+In the target design ([Held and multi-leg runs](#held-and-multi-leg-runs)) the budget counts running time, across every Run Leg of a run; a run executed in one go has one leg, so nothing changes for it (grilling 2026-11-29).
+Each leg's time from its container start to its stop is kept in the run directory as the leg ends, a later leg gets what remains, and the gap between legs is recorded and never charged.
+A leg whose stop no runner observed is charged to its container's recorded stop, or failing that to the newest observation the run retained.
+A Held Run with no budget left cannot be resumed and is settled.
 
 Wall-clock observations support deadline enforcement and diagnosis, but are secondary comparison metrics (grilling 2026-09-26).
 Run Cost and Agent Turns are primary efficiency measurements and are recorded rather than used as stopping limits in the first integration (grilling 2026-09-26).
@@ -209,6 +225,11 @@ Only those fields are kept, and a run that observed no valid weekly window recor
 | A malformed window (a non-integer length, an out-of-range percentage, or an unreadable reset time) | That window is ignored, and the reading is missing unless another window qualifies |
 
 Claude's stdout carries no time of its own, so a Claude reading's observation time is recorded as unknown; the run's container stop bounds it.
+In the target design a Multi-leg Run keeps all of this per Run Leg, because its legs may use different Login Profiles ([Held and multi-leg runs](#held-and-multi-leg-runs); #309).
+Before a leg releases its profile it freezes, in its own directory, its request costs, its usage readings and their observation times; each leg's stop bounds its own Claude readings.
+The Usage Limit check and the monitor's Estimated Weekly Usage charge each leg's observations to that leg's profile, while the run is held, during a later leg, and from the final record, counting each request once across the run directory's copy and the published one.
+A record without `legs` is read as before.
+The implementation is accepted against a run whose two legs use different profiles, with distinct readings and costs, through a hold, a process restart and the final publication: each profile is charged its own leg's observations at every one of those points.
 The reading feeds the operator's Estimated Weekly Usage in [Run Monitoring](RUN-MONITORING.md) and is not an efficiency measurement.
 
 ### Outcomes and retained evidence
@@ -223,6 +244,8 @@ Retain the final Workspace and existing Output Snapshot/fallback provenance so a
 | Candidate exits nonzero after starting work | Exit status, available diagnostics, partial implementation and grading, and available usage |
 | Authentication, launch, or host failure | Known failure stage and diagnostics, plus any implementation, grading, or usage obtained |
 | Operator interruption | Explicit interruption reason and the available implementation, grading, and usage |
+| Target design: Provider Limit Stop, or an interruption of a started workload, in a Resumable Run | Nothing is graded or recorded yet: the run is a Held Run until the operator resumes or settles it ([Held and multi-leg runs](#held-and-multi-leg-runs)) |
+| Target design: a Held Run the operator settles, or a launched leg that reports its session cannot be continued | The `interrupted` outcome with the last leg's cause, and the available implementation, grading, and usage |
 
 An unknown failure cause remains unknown instead of receiving a guessed attribution.
 If grading could not run, record why; an absent evaluation is different from an evaluated implementation scoring zero.
@@ -231,6 +254,79 @@ Incomplete cost or turn measurements are labeled as such alongside the available
 No eligible/ineligible decision is required to retain or analyze these observations.
 A missing result file after a forced stop does not prevent partial grading.
 The stock entrypoint's result file is runtime evidence, not required model-authored PR metadata, and remains available to authentication exit hooks before cleanup.
+
+### Held and multi-leg runs
+
+This section is target design: none of its commands, flags, Batch keys, record fields or Cooldown sources exists until the implementation ships, and [the operating guide](../KARN-BENCHMARKING.md) describes only what runs today (#309).
+
+Resuming a run is best-effort and opt-in (grilling 2026-11-29).
+A run that was not launched as resumable behaves exactly as it did before resuming existed: its native CLI meets a usage limit as it always has, an interruption is recorded at once, recovery settles it, and nothing in this section applies to it.
+Nothing promises that a Resumable Run resumes: the operator may settle it, its session may not load, and whether each native CLI continues from a bound session directory is not yet qualified against a real run.
+
+A run is a Resumable Run when its Batch sets `resumable = true`, a key of the whole Batch like `not_before` and false when absent, or when a direct `silverquillm run` passes `--resumable`.
+The run input records the choice, so recovery reads it from the run and never from a Batch file that may be gone.
+For a Resumable Run the host starts the candidate with the Construct Contract's resume facility on and binds a session directory from the run directory into the container, where Karn's runtime files keep the native CLI's session files.
+The bench copies nothing into or out of a Login Profile's native state, and every leg gets a fresh CLI home, as every run does.
+
+A Resumable Run that a cause outside the candidate cuts short can be continued, and stays one Benchmark Run with one Run Record.
+Each stretch of a run's execution, from a container's start to that container's ending, is a Run Leg, and a run with more than one is a Multi-leg Run.
+
+Two endings of a started workload hold a Resumable Run:
+
+| Ending | How the host sees it |
+| --- | --- |
+| Provider Limit Stop | The candidate's result document reports a usage-limit ending, with the limit's reset time when the native CLI gave one |
+| Interruption | A signal interrupted the runner, the operator's own included, or recovery finds a run whose runner or host died |
+
+Karn's Construct Contract owns the usage-limit ending, and produces it only when the host turned resume on: its runtime files then end the CLI at the first request the subscription's limit rejects.
+A run that is not resumable therefore never has a Provider Limit Stop, and a usage limit ends it, and is recorded, as before.
+A profile whose login must be signed in again still fails its run and is put under a Login Block.
+Every other ending is the candidate's result and is final: a completed run, the budget deadline, and any other nonzero exit, the model's own output-token limit included.
+A run that never launched fails as before.
+
+A Resumable Run with one of those endings becomes a Held Run in place of being graded and published.
+The host confirms that the workload stopped, settles the login, writes the profile's Cooldown after a Provider Limit Stop, releases its Login Profile, and writes the hold (`held.json` in the run directory): its cause, when the leg ended, the budget used, and the reset time when one is known.
+A Held Run holds no profile and no container, keeps its Workspace, snapshots, session directory and legs in its run directory, and has no record.
+`queue ls` and [Run Monitoring](RUN-MONITORING.md) list it with its cause and reset time for as long as it is held; no scheduler pass, recovery or timer resumes, settles or expires it.
+
+Only the operator ends a hold, in one of two ways:
+
+- `silverquillm resume RUN_ID` starts the next Run Leg. It takes a Login Profile of the run's Login Pool the way a new run does, considering only the profile the run last used unless `--login SLOT` names another, and waiting out a Cooldown in force on it as a new run would. It launches the same candidate, definition and Workspace with resume on and the same session directory bound, so a leg on another profile needs nothing restored. Karn's runtime files continue the native session from that directory and tell the agent that it was interrupted from outside and that a tool call in flight did not finish; the bench adds no prompt text of its own. It refuses a run that is not held, one with no budget left, one whose candidate image is no longer present, and one whose session directory holds nothing. A refused resume starts no container, makes no leg and no record, spends no budget, and leaves the run held.
+- `silverquillm recover RUN_ID --settle` settles it: the partial work is graded and the record published with the `interrupted` outcome and the last leg's cause, as recovery settles an interrupted run. Without `--settle`, `recover` refuses a Held Run and names both commands, so a habitual recovery never ends a run that could continue.
+
+Recovery of a Resumable Run, the scheduler's or `silverquillm recover RUN_ID`, decides from the workload's actual ending, never from the absence of a record (#309).
+Each leg writes durable evidence of its start when its container starts, and of its ending once the workload has stopped, before any grading.
+A container Docker started before its runner could write that marker still started: the owned container's own recorded start is start evidence too (#309).
+Under the run lock, recovery takes the first of these that applies:
+
+| What recovery finds | What it does |
+| --- | --- |
+| A retained record | Finishes its publication and settlement as recovery does today; the run is never held, and no workload runs again |
+| A leg whose ending evidence, or whose confirmed stopped container, shows a final ending: completed, the budget deadline, or its own failure | Settles the run for that ending, grading once; the runner died after the workload, so nothing can be resumed |
+| A leg with start evidence whose workload was interrupted, or whose ending evidence is a Provider Limit Stop | Confirms the workload stopped and holds the run; `--settle` settles it at once |
+| No start evidence for the leg, and either no owned container or one Docker confirms was created and never started | The leg never launched: it is no execution and no Run Leg, and charges no budget. Recovery removes the run's owned container and resources and settles its pending login; a cleanup that is itself interrupted is finished by the next recovery, to the same result. A first leg fails as a run that never launched does today; a later leg leaves the run held as it was |
+| A container or evidence state that cannot be verified | Decides nothing: the run stays recoverable, and a later recovery tries again |
+
+The implementation is accepted against a runner killed at these points, on a first leg and on a later one: before the container is created; after it is created and before Docker starts it, with the cleanup interrupted once and retried; after Docker started it and before the runner wrote its start marker, which is an execution; during execution; during grading after a final exit; and on a retry after the record was retained.
+On a run that is not resumable, `recover` does what it always did, and `--settle` changes nothing.
+
+Any candidate's run may be resumable, and the host checks nothing about the candidate when a Batch opts in: a Construct Definition declares no session facility, so an image that cannot continue is found out only when it is resumed.
+A Resumable Run whose image predates Karn's resume facility, or whose adapter keeps no session, is still held on an interruption.
+It wrote nothing into the bound session directory, and neither did a run interrupted before its CLI wrote anything, so the host tells both before any container starts: `resume` refuses a Held Run whose session directory holds nothing (#309).
+The run stays held, with no leg, no record and its budget untouched, however often the resume is repeated, and the refusal names `silverquillm recover RUN_ID --settle`, which alone ends it; no leg ever starts the task over on a used Workspace.
+Only a candidate with a subscription login can end at a Provider Limit Stop; a candidate with no login plugin has no Login Profile, its legs name none, and `--login` does not apply to it.
+A held entry never stops its Batch, which continues to its other entries, resumable or not.
+
+A continuation that does launch and then reports that its session could not be continued is a different case: that leg ends the run, which settles as `interrupted` with its partial work graded; nothing runs the task again from the start, because a fresh execution is another Benchmark Run.
+The implementation is accepted against both: a Held Run with an empty session directory whose resume is refused twice, its row still `held` and no record after each, and which one `recover --settle` then publishes as exactly one record; and a resume whose leg launches and reports its session unreadable, whose row takes `interrupted` and which publishes one record listing that leg.
+A leg that ends in one of the two ways above holds the run again, and nothing but its budget limits how many legs a run has.
+
+Each leg has its own directory under the run directory (`leg-N/`) holding its telemetry sink, container logs and host result, so no leg writes into another's evidence.
+The Workspace, the snapshot stream and the session directory continue across legs, and the snapshot ledger marks where each leg starts.
+The run's native sessions are read for its measurements from the session directory, where a run that is not resumable has them harvested from its profile's native state as before.
+The record is written once, when the last leg ends or the run is settled, and lists the legs in `legs`: for each, its start and stop, the cause of its ending, the gap before it, its Login Profile when the candidate has one, the native CLI version, and its Run Cost and Agent Turns with their completeness.
+The run's measurements are the legs' taken together, with each request and tool call counted once.
+A leg that starts after the provider's prompt cache expired sends the session again as input; that cost is real, counts in the Run Cost, and stays visible in the leg that paid it.
 
 ### hob-medium workstream
 
@@ -244,7 +340,7 @@ The workstream also covers the CLI and batch paths that retain those observation
 
 ### Operator entrypoints and records
 
-`silverquillm run` and `silverquillm scheduler` share the same staging, execution, observation, harvesting, and grading lifecycle, and `silverquillm recover` settles an interrupted run from its retained evidence without rerunning work.
+`silverquillm run` and `silverquillm scheduler` share the same staging, execution, observation, harvesting, and grading lifecycle, and `silverquillm recover` settles an interrupted run from its retained evidence without rerunning work; the target design adds `silverquillm resume` for a Held Run ([Held and multi-leg runs](#held-and-multi-leg-runs)).
 The scheduler dispatches concurrently into every free eligible Login Profile, with no fixed worker limit. Busy, unusable, or cooling-down profiles (a Cooldown in force) cannot increase available capacity; pending profiles retain the settlement requirements above.
 Batches take priority in queue order among those whose next unstarted entry can start: a later Batch's entries follow an earlier one's. Queue order is the order in which the scheduler first recorded each Batch in its batch directory's queue ledger (`queue.json`), whatever the file names; Batches recorded together, and those present when a ledger is first created, are ordered by name (grilling 2026-10-13). Entries within a Batch start in file order: a blocked unstarted entry defers later entries in that Batch, but not another Batch with available capacity. Multiple entries of one Batch may run concurrently and finish out of order.
 A running scheduler picks up a Batch file added to its directory without a restart. A valid Batch the ledger has never recorded is new: the scheduler writes its empty state and records it, in that order. A Batch the ledger already records but whose state file is missing has lost its state, and is refused until the operator restores the state or acknowledges a restart from entry zero with `--replay-without-state`. An acknowledgement is consumed by the one start it allows, and by any usable state the scheduler adopts for that Batch, whether written automatically for a new Batch or restored: a Batch whose state is lost again needs a new one. Without a ledger, nothing tells a new Batch from a lost one, so the first ledger records every stateless Batch present as needing that acknowledgement; a damaged ledger, or a ledger or Batch state the scheduler cannot write (including the acknowledgement of a replayed start, which is retried before anything else is admitted), stops all new dispatch until it is repaired, removed or made writable, while runs already in flight finish. The scheduler reports every such stop on every pass; the queue views show `ledger_damaged` only for damage visible in `queue.json` itself, since they never write and cannot see a failed write (grilling 2026-10-13). The scheduler warns, in serve mode too, about every Batch it skips and why, including a new file in an unsupported format, which stays unrecorded until it is a valid Batch. A renamed Batch file is a new Batch, and every `*.toml` file in the directory is a submission (grilling 2026-10-13).
@@ -260,11 +356,15 @@ Docker is asked only while a cap is set, with a timeout of a few seconds; when i
 While they reach it, no entry starts in any Batch, so queue order is kept, and lowering it below the live count never stops a run.
 A host configuration the scheduler cannot read starts nothing until it is fixed, as a damaged control file pauses dispatch.
 Unset, the pools alone bound concurrency.
+The cap governs the scheduler's launches only: a direct `silverquillm run` counts toward it but is never refused by it, so a direct launch that races a scheduler pass can exceed the cap until a run ends.
 It exists so several studies can share a host without exhausting its CPU, memory or disk.
 With `--once`, the scheduler fills currently eligible slots and drains its own workers, continuing to dispatch as slots become available. It returns when no workers of its own remain and no queued entry is currently eligible; it does not wait for externally busy slots, cooldown expiry, or future `not_before` times. Continuous serving retries deferred entries on later passes.
 On restart, recovery checks every running state row; a row still owned by a live worker is deferred without interrupting that worker. Other eligible work may proceed.
+In the target design a row whose Resumable Run's workload was interrupted is held, with its login settled, by the precedence in [Held and multi-leg runs](#held-and-multi-leg-runs); every other row is settled as before, and a row whose run never launched still fails (grilling 2026-11-29).
 Ctrl-C, SIGTERM, and SIGHUP stop new dispatch, interrupt the scheduler's own workers, and drain their cleanup and state updates before releasing the exclusive queue lock.
 A worker reporting an interrupt, or a run ending `interrupted`, is treated the same way and stops the whole scheduler: a service stop or terminal hangup reaches the workers and the scheduler in no fixed order, and no new run may start in between (grilling 2026-10-13).
+In the target design a Resumable Run interrupted this way is held; any other is recorded `interrupted` as before.
+There, a Provider Limit Stop is no interrupt: its run is held, its entry's row reads `held`, and the scheduler keeps dispatching; a held row takes the run's final status when the operator's resume or settlement ends the run (grilling 2026-11-29).
 Dispatch has three modes, set by the operator from any process and kept in the batch directory across restarts: running; paused, where no new run launches, runs in flight finish normally and the scheduler keeps serving recovery and pending publications; and draining, which is paused until no run of the scheduler's own is in flight, when the scheduler exits successfully and leaves dispatch paused. A run already past login selection when dispatch closes is refused at launch and its entry stays pending. A control setting that cannot be read counts as paused, never as running, and no fault in it ever interrupts a run in flight; every change of mode, the operator's and a finished drain's, is serialized and replaces the setting whole, so a drain's change to paused never overwrites an operator's later change and a failed change keeps the previous stopped mode. Pause and drain never interrupt a run; interruption is only by signal (grilling 2026-10-13).
 The `login` subcommands manage one provider's pool by name (`claude` or `codex`), naming a slot as `3` or `slot-3` (grilling 2026-11-04): `login ls` lists every profile and its state, `login add` signs a new slot in, `login refresh` signs an enrolled one in again, `login remove` deletes a slot and its stored login after a confirmation, refusing one in use, holding a pending login, or enrolled again under that name since it was confirmed, and `login unblock` lifts a Login Block without signing in.
 A slot is told apart from a later enrollment of its name by a random enrolment id written when the slot is created or adopted, never by its directory, whose inode a filesystem reuses; a slot whose `enrolment-id` file cannot be read refuses removal (`login_slot_identity_unavailable`) until the operator deletes that file, and the next confirmation writes a new one (#277).
@@ -275,7 +375,7 @@ On a host where no run has installed the plugin yet, `login --build-output … -
 Times are entered in the host's local time: `14:00` (its next occurrence), `Fri 09:00`, `2026-11-20 09:00`, or an offset, `+3h` or `1d`, counted from now, or for an end from the start; none may lie more than 365 days ahead.
 SilverquiLLM runs a completed Karn build by itself; the vendored v4 and v5 construct definition schemas are the only thing it takes from Karn, and no Ozolith package is involved.
 [Operator instructions](../KARN-BENCHMARKING.md) show explicit builds, direct runs, batches, and recovery.
-[Run Monitoring](RUN-MONITORING.md) defines `top`, the monitor over live runs, the queue, Login Pools, and history, read-only except for the slot keys of its LOGINS pane and its capacity view, which also keep GPU Slots' Cooldown Schedules.
+[Run Monitoring](RUN-MONITORING.md) defines `top`, the monitor over live runs, the queue, Login Pools, and history, read-only except for the slot keys of its LOGINS pane and its capacity view, which also keep GPU Slots' Cooldown Schedules, and for its own Monitor Snapshot and Monitor Cache.
 
 Every Karn command resolves five host locations the same way: its flag, else its environment variable, else the host configuration file `~/.config/silverquillm/config.toml` (grilling 2026-10-07).
 
@@ -298,6 +398,7 @@ New immutable Run Records use schema 3 and an identity scheme that names the def
 Schema 3 differs from the schema 2 records before it only in naming: its suites are `target`, `fdn` and `engine`, and it carries the `baseline_comparison` where schema 2 carried `combined_regression`; readers choose the keys by schema version.
 An identity whose scheme does not match its `definition_version` is invalid, and records of either scheme stay valid side by side.
 They retain the full selected definition, execution observations, the three graded suites' results, measurement completeness, and artifact pointers.
+In the target design a Resumable Run's record says so (`resumable`) and carries `legs`, both additions to schema 3; a record without them describes a run that was not resumable, executed in one go (grilling 2026-11-29).
 An unexecuted suite has null counts and pass rate with a reason.
 Coverage names tested and uncovered cards, so an incomplete FDN suite does not imply full FDN coverage.
 
@@ -324,6 +425,7 @@ An Exclusion, a write-once file under `exclusions/<candidate-hash>/<run-id>.json
 An analysis may also select runs by their recorded attributes under criteria it states and publishes with its own results, such as a subagent policy; that selection is the analysis's alone and is never an Exclusion, so analyses may decide differently about the same run while an excluded run stays out of all of them (grilling 2026-10-15, #230; the operator procedure is the Results Repo runbook).
 The run writer excludes a run when a rule fires on an observed fact (a host failure or zero agent turns); absent, empty or unknown measurements never exclude.
 Subagent use is a run attribute, not a rule: measurements record `subagent_threads` and, per subagent thread, the models observed on its requests and the reasoning-effort levels its own telemetry requested (`subagents`, with `requested_efforts` null when none was observed, as for every Claude subagent), so each analysis judges its own subagent policy. The rows are bounded (1,000 rows, 32 models each, with `subagents_truncated` counting the rest), and telemetry that cannot be read into rows leaves them out with `subagents_reason` rather than failing the run's collection; Codex names no parent thread, so its main thread is a best guess from timestamps the workload controls, which can mislabel only which thread is the subagent; an operator may still record `subagents_used` or `subagents_uncounted` by hand (grilling 2026-10-15, #230).
+In the target design being a Multi-leg Run is a run attribute in the same way: `legs` marks it, analyses count such runs by default and may select on it under criteria they state, and it is never an Exclusion (grilling 2026-11-29).
 An operator excludes anything a rule cannot see with `silverquillm results exclude`, a superseded run naming the record that replaces it, and `silverquillm results check` lists records a rule excludes without an Exclusion and Exclusions without a record.
 Tables list the excluded runs with their reasons beneath the included ones.
 
@@ -349,3 +451,4 @@ This consumer contract governs Karn v4 and v5 execution.
 | [ADR-022](../adr/ADR-022-pi-constructs-run-against-a-bench-started-local-model-server.md) | pi constructs run against a bench-started llama.cpp server, observed by a host-side relay |
 | [ADR-023](../adr/ADR-023-run-cost-is-the-reported-cost-checked-per-request.md) | A run's cost is its Reported Cost whenever the CLI gave one, checked request by request against the Estimated Cost |
 | [ADR-024](../tombstone/ADR-024-rename-login-cooldown-to-cooldown.md) | Rename record: Login Cooldown renamed Cooldown, one window of a Cooldown Schedule |
+| [ADR-025](../adr/ADR-025-a-resumed-karn-run-is-one-benchmark-run-made-of-run-legs.md) | Resuming is opt-in and best-effort: a Resumable Run that is cut short is held, and continues as one Benchmark Run made of Run Legs |
