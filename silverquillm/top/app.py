@@ -175,6 +175,7 @@ class MonitorApp(App):
 
     def compose(self) -> ComposeResult:
         yield Static(id="topbar")
+        yield Static(id="snapshot-error")
         with ContentSwitcher(initial="dashboard", id="switcher"):
             yield DashboardView(self.look)
             yield HistoryView(self.look)
@@ -496,13 +497,28 @@ class MonitorApp(App):
             parts.append("  " + _tag(muted, f"{look.glyph('loading')} building the monitor cache"))
         if self.notice:
             parts.append("  " + _tag(look.style("warn"), escape(self.notice)))
-        if self.snapshot_error:
-            parts.append("  " + _tag(look.style("bad"), escape(self.snapshot_error)))
-        if self.poll_error:
-            parts.append("  " + _tag(look.style("bad"), escape(f"poll failed: {self.poll_error}")))
-        if self.cache_error:
-            parts.append("  " + _tag(look.style("warn"), escape(self.cache_error)))
         self.query_one("#topbar", Static).update("".join(parts))
+        # Failures get their own row: the top bar is one line and cuts them off on a narrow terminal.
+        failures = [
+            (label, style, message)
+            for label, style, message in (
+                ("poll failed:", "bad", self.poll_error),
+                ("snapshot write failed:", "bad", self.snapshot_error),
+                ("monitor cache:", "warn", self.cache_error),
+            )
+            if message
+        ]
+        failure = self.query_one("#snapshot-error", Static)
+        failure.display = bool(failures)
+        if failures:
+            failure.update(
+                "\n".join(
+                    _tag(look.style(style, bold=True), label)
+                    + " "
+                    + _tag(look.style(style), escape(message))
+                    for label, style, message in failures
+                )
+            )
         profiles = isinstance(self.focused, PoolPanel)
         hints = {
             "dashboard": "↑↓ slot · ←→ pool · t cooldown +1h · c end now · a add · R re-enroll · D remove"

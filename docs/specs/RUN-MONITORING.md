@@ -37,6 +37,8 @@ When Docker cannot be read or the log holds no valid reading, the estimate rests
 While the dashboard is open, it also writes that document to a **Monitor Snapshot** file, so a reader on another host, such as the operator's web dashboard, sees this host without running anything here (grilling 2026-11-29).
 The path is the host configuration's `monitor_snapshot` (unset writes nothing), on the host's own disk: readers elsewhere reach it through the host, and the shared backup mount is never used for it.
 It is written from the poll the dashboard already takes, at most every 10 s, by writing a sibling file and renaming it over the old one, so a reader never sees a partial document.
+A new file is created with mode 0644 less the process umask, and a refresh gives the replacement the mode the file already has, so an operator's `chmod` stays.
+A write that fails never stops the poll: the dashboard shows a row directly below its top bar, "snapshot write failed:" then the reason and the path (which may wrap), until a later write succeeds.
 The document is the one `top --json` prints, built from the dashboard's own poll: its live weekly readings come from the followed logs rather than a one-shot read.
 Nothing writes the file while no dashboard is open, so it ages; a reader judges it by `taken_at`, and the runbook treats one older than 5 minutes as "no live monitor on this host".
 A failed write (the mount is gone, the disk is full) shows once in the dashboard's error line and never stops polling.

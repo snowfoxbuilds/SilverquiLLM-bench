@@ -274,12 +274,13 @@ async def test_a_failed_poll_shows_its_error_and_the_next_success_clears_it():
         app.poll()
         await _settle(app, pilot)
         assert app.poll_error == "record read failed"
-        assert "poll failed: record read failed" in str(app.query_one("#topbar").render())
+        row = app.query_one("#snapshot-error")
+        assert row.display and "poll failed: record read failed" in str(row.render())
         assert app.snapshot is not None, "the last good snapshot stays on screen"
         app.poll()
         await _settle(app, pilot)
         assert app.poll_error is None
-        assert "poll failed" not in str(app.query_one("#topbar").render())
+        assert not app.query_one("#snapshot-error").display
 
 
 @synchronous
@@ -497,7 +498,7 @@ def test_a_vanished_run_directory_takes_its_verdicts_out_of_the_cache(tmp_path):
 
 
 @synchronous
-async def test_the_top_bar_shows_why_the_cache_is_not_written_until_it_is():
+async def test_the_error_row_shows_why_the_cache_is_not_written_until_it_is():
     monitor = FakeMonitor()
     monitor.cache_error = (
         "monitor cache rebuild not written yet: /state/cache/monitor/monitor-cache.lock"
@@ -505,8 +506,9 @@ async def test_the_top_bar_shows_why_the_cache_is_not_written_until_it_is():
     app = _app(monitor)
     async with app.run_test(size=(200, 44)) as pilot:
         await _settle(app, pilot)
-        assert "monitor-cache.lock" in str(app.query_one("#topbar").render())
+        row = app.query_one("#snapshot-error")
+        assert row.display and "monitor-cache.lock" in str(row.render())
         monitor.cache_error = None
         app.poll()
         await _settle(app, pilot)
-        assert "monitor-cache.lock" not in str(app.query_one("#topbar").render())
+        assert not app.query_one("#snapshot-error").display
