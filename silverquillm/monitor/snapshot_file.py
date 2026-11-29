@@ -61,7 +61,11 @@ def _replace(path: Path, text: str) -> None:
     except FileNotFoundError:
         kept_mode = None
     temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    # The temporary file is never looser than the mode it ends with: a kept mode starts from
+    # 0o000 and is set before any content, and a new file takes 0o644 less the umask from the
+    # kernel, which is its final mode.
+    creation_mode = 0o644 if kept_mode is None else 0o000
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, creation_mode)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             if kept_mode is not None:

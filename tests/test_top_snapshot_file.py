@@ -88,6 +88,37 @@ def test_a_refresh_keeps_the_mode_the_operator_gave_the_file(tmp_path, umask):
     assert _mode(target) == 0o664
 
 
+def test_the_temporary_file_is_never_looser_than_the_mode_it_ends_with(
+    tmp_path, umask, monkeypatch
+):
+    umask(0o022)
+    target = tmp_path / "top.json"
+    target.write_text("old\n", encoding="utf-8")
+    target.chmod(0o600)
+    created: list[int] = []
+    real_open = os.open
+
+    def open_then_look(path, flags, mode=0o777, **kwargs):
+        descriptor = real_open(path, flags, mode, **kwargs)
+        if flags & os.O_EXCL:
+            created.append(stat.S_IMODE(os.fstat(descriptor).st_mode))
+        return descriptor
+
+    real_fsync = os.fsync
+    written: list[int] = []
+
+    def fsync_then_look(descriptor):
+        written.append(stat.S_IMODE(os.fstat(descriptor).st_mode))
+        real_fsync(descriptor)
+
+    monkeypatch.setattr(snapshot_file.os, "open", open_then_look)
+    monkeypatch.setattr(snapshot_file.os, "fsync", fsync_then_look)
+    assert SnapshotWriter(target).offer(FakeMonitor().snapshot()) is None
+    assert created == [0o000]
+    assert written == [0o600]
+    assert _mode(target) == 0o600
+
+
 def test_a_second_write_within_the_interval_is_skipped_and_the_next_one_lands(tmp_path):
     clock = Clock()
     target = tmp_path / "top.json"
