@@ -1,10 +1,10 @@
 Status: DRAFT
 
-Last updated: 2026-11-16
+Last updated: 2026-11-29
 
 # Run Monitoring
 
-`silverquillm top` is a terminal monitor over this host's live Benchmark Runs, the batch queue, the Login Pools, and the Results Repo's history; the only things it changes are the Login Pools' slots and the GPU Slots' Cooldown Schedules, when the operator asks.
+`silverquillm top` is a terminal monitor over this host's live Benchmark Runs, the batch queue, the Login Pools, and the Results Repo's history; the only things it changes are the Login Pools' slots and the GPU Slots' Cooldown Schedules, when the operator asks, and, on its own, its Monitor Snapshot and Monitor Cache.
 
 ## Context
 
@@ -24,7 +24,7 @@ Without a terminal, `top` draws nothing and points to `top --json`.
 It is built from the same poll as the dashboard, so its stages follow [Run stages](#run-stages) exactly, and it is read-only like the monitor.
 The document (`schema_version` 1) has the host label, each resolved location and its source, the configuration, Docker and exclusion errors, the dispatch mode, the queue ledger's status (`none`, `ok` or `damaged`, with the error), and the dashboard counts.
 `capacity` has the host configuration's `max_live_runs`, re-read on every snapshot so it is never older than `taken_at` (null for no cap, and for a configuration that cannot be read, which `errors.config` then reports) and `batch_live`, the live runs the monitor attributes to a Batch, which can differ from the scheduler's own count for the cap (for example while a worker is probing, or when a worker has died) (grilling 2026-11-29).
-`runs` lists every live run with its stage and needs-recover reasons, the Batch and entry that started it, benchmark, construct, Candidate Hash, model and effort, Login Profile, budget, start time and elapsed container time, its container, run directory, estimate, and Run Cost with its source (`run_cost_usd`, `run_cost_source`: `reported` or `estimated`, provisional until `cost_recorded`).
+`runs` lists every live run with its stage and needs-recover reasons, in the target design a Held Run's cause, reset time and remaining budget (`held`) and the number of Run Legs it has run, the Batch and entry that started it, benchmark, construct, Candidate Hash, model and effort, Login Profile, budget, start time and elapsed container time, its container, run directory, estimate, and Run Cost with its source (`run_cost_usd`, `run_cost_source`: `reported` or `estimated`, provisional until `cost_recorded`).
 `queue` lists every Batch in queue order with its status, the run ids it has started and its unstarted entries; the status uses `queue ls`'s strings (`pending`, `running`, `done`, `missing_state`, `ledger_damaged`, `unsupported_legacy_batch`, `error`) (grilling 2026-10-14).
 `logins` lists every Login Profile with one state word (`pending`, `blocked`, `unknown`, `busy`, `cooldown` or `free`, most blocking first), the pending run, its Login Block's reason and run, its Cooldown Schedule (`cooldowns`: each Cooldown's start, end, scope, source, set time and note; the state is `cooldown` only while one for every run is in force), its Usage Limit (`usage_limit`: `weekly_percent`, `fable_percent`, each null when unset), the run holding it, its Estimated Weekly Usage, and its Fable limit (`fable_usage_percent`, `fable_usage_estimated`, `fable_resets_at`, null until a reading of it has been seen) whatever model it runs.
 `gpu_slots` lists every GPU Slot with one state word (`held`, `unusable`, `busy`, `unknown` when the lock table cannot be read, or `free`, most blocking first), why no run can use it (`unusable`: the reason admission gives, `gpu_slot_unknown_gpu:…` or `model_server_lock_unusable: …`), why it is busy (`compute_process` or `memory_used`), its Cooldown Schedule (`cooldowns`, as for a Login Profile, each with `extend` when it is extended while used outside the bench and its `extensions`, and `cooldown_until` with the `cooldown_extensions` of the one in force that ends last; the state word `cooldown`, after `unusable`, while one is in force), the run holding it, and each of its GPUs' index, name, UUID and used and total memory from `nvidia-smi`, or null with `gpus_reason` when `nvidia-smi` cannot be read (grilling 2026-11-16).
@@ -37,21 +37,24 @@ When Docker cannot be read or the log holds no valid reading, the estimate rests
 While the dashboard is open, it also writes that document to a **Monitor Snapshot** file, so a reader on another host, such as the operator's web dashboard, sees this host without running anything here (grilling 2026-11-29).
 The path is the host configuration's `monitor_snapshot` (unset writes nothing), on the host's own disk: readers elsewhere reach it through the host, and the shared backup mount is never used for it.
 It is written from the poll the dashboard already takes, at most every 10 s, by writing a sibling file and renaming it over the old one, so a reader never sees a partial document.
+A new file is created with mode 0644 less the process umask, and a refresh gives the replacement the mode the file already has, so an operator's `chmod` stays.
+A write that fails never stops the poll: the dashboard shows a row directly below its top bar, "snapshot write failed:" then the reason and the path (which may wrap), until a later write succeeds.
 The document is the one `top --json` prints, built from the dashboard's own poll: its live weekly readings come from the followed logs rather than a one-shot read.
 Nothing writes the file while no dashboard is open, so it ages; a reader judges it by `taken_at`, and the runbook treats one older than 5 minutes as "no live monitor on this host".
 A failed write (the mount is gone, the disk is full) shows once in the dashboard's error line and never stops polling.
 
 A cold `top --json` reuses the **Monitor Cache**, so it costs what a warm poll does and several callers on one host never multiply the work (grilling 2026-11-29, #259).
-The cache holds what the poll derives from files: validated retained and published records, the Results Repo history and its grades and Net Card Scores, and the weekly-usage accounting; each entry is keyed by its files' identity (inode, modification time, size), the bench's code and schema version, and for a Net Card Score the scoring data's state, so a call stats every file and re-reads only those that changed.
+The cache holds what the poll derives from files: validated retained and published records, the Results Repo history and its grades and Net Card Scores, and the weekly-usage accounting's inputs (timestamped usage readings and spend, never a computed percentage, which each poll derives from its own time and the configured rate, so a reset shows even when no file changed); each entry is keyed by its files' identity (inode, modification time, size), the bench's code and schema version, and for a Net Card Score the scoring data's state, so a call stats every file and re-reads only those that changed.
 What only the moment can say is read fresh on every call: Docker, the lock table, Login Profiles, GPU Slots, and a running Claude container's recent log.
 The cache lives under the state root; one process writes it at a time, and a writer that cannot take the lock reads the cache and leaves it as it is.
 Opening the dashboard rebuilds the cache from nothing, as `top --json --rebuild-cache` does, so a stale entry never outlives a restart: the rebuild writes a new generation and swaps it in whole, other callers keep the old one until then, and the dashboard shows a loading state meanwhile.
+The dashboard shows a loading state until its first snapshot arrives; when a poll fails, it shows the failure and its message in a visible error row, keeps the last good view and keeps polling, and clears the row on the next successful poll (#259).
 A cold `top --json` on a host with about 1,300 run directories and 3,000 published records takes under 5 seconds, and its document equals the one a rebuild would give.
 The operator procedure that uses this document is in the Results Repo runbook (`runbook/monitoring-and-recovery.md`, snowfoxbuilds/bench-results#20).
 
 The monitor is read-only except for the Login Pools' slots, the GPU Slots' Cooldown Schedules, its Monitor Snapshot and its Monitor Cache (grilling 2026-10-07, 2026-11-04, 2026-11-18, 2026-11-29).
 It never stops or recovers a run except to settle a slot's pending login before signing that slot in, edits a Batch, or fetches or pulls the Results Repo, and it takes no lock a runner or the scheduler takes except a slot's own, the way `silverquillm login` does.
-Every write is one the operator asks for with a key in the LOGINS pane or the [capacity view](#capacity-view) and goes through the same code as the matching `silverquillm login` or `silverquillm gpu` subcommand, only for an enrolled Login Profile or a GPU Slot:
+Besides its Monitor Snapshot and Monitor Cache, which it writes on its own, every write is one the operator asks for with a key in the LOGINS pane or the [capacity view](#capacity-view) and goes through the same code as the matching `silverquillm login` or `silverquillm gpu` subcommand, only for an enrolled Login Profile or a GPU Slot:
 
 - adding, changing or removing a Cooldown (2026-10-08; schedule grilling 2026-11-18), which touches nothing else of the slot (not its stored login, its lock, or a run holding it);
 - setting or clearing a Login Profile's Usage Limit, which checks the limit at once ([Karn Benchmark Contract](KARN-BENCHMARK-CONTRACT.md#subscription-authentication)) (grilling 2026-11-18);
@@ -61,7 +64,7 @@ Every write is one the operator asks for with a key in the LOGINS pane or the [c
 A sign-in prints a long URL and reads a pasted code, so the monitor hands the terminal over for it: it suspends its own screen, runs the same enrollment as `silverquillm login refresh` in the plain terminal, waits for Enter so the outcome can be read, and then redraws (grilling 2026-11-04).
 Polling pauses while the terminal is handed over; runs and the scheduler carry on.
 A terminal the monitor cannot hand over to refuses the key and names the CLI command instead.
-Stopping a run, recovering, and editing the queue stay CLI and file operations.
+Stopping a run, recovering, resuming or settling a Held Run, and editing the queue stay CLI and file operations.
 
 Live views cover this host only: its Docker daemon, its run directory, its batch queue, and its Login Pools (grilling 2026-10-07).
 History comes from the local Results Repo clone as it stands; runs from other hosts appear once the clone is pulled and show their host label.
@@ -119,8 +122,9 @@ A stage comes from these observations, never from a record's existence alone:
 | Final record | A linked recovery, retained or published and named by `recovery-record.json`, or an original whose `execution.workspace_stopped` is true; an original with `workspace_stopped: false` is an unconfirmed observation and never final |
 | Publication | Whether each retained record is published: a record in the Results Repo under its Candidate Hash and run id whose own identity matches that location; unknown when no Results Repo is resolved |
 | Pending login | Whether a Login Profile's pending login journal names the run |
+| Hold (target design) | Whether the run directory has a readable hold (`held.json`), which names the cause, when the last Run Leg ended, the budget used, and the reset time when known |
 
-The first matching row decides the stage:
+The first matching row decides the stage; the Held stage, and everything on this page that names a Resumable Run, a Held Run, a Multi-leg Run or a `provider-limit` Cooldown, is target design until [Held and multi-leg runs](KARN-BENCHMARK-CONTRACT.md#held-and-multi-leg-runs) ships (#309):
 
 | Stage | Rule | Shown as |
 | --- | --- | --- |
@@ -130,6 +134,7 @@ The first matching row decides the stage:
 | Running | An owner holds the run, no record is retained, and its container is running | ▶ |
 | Grading | An owner holds the run, no record is retained, and its container has stopped or been removed | ⚖ |
 | Recording | An owner holds the run and a record is retained: the runner or a recovery is publishing, settling its login, or reconciling an unconfirmed stop | ✎ |
+| Held | No owner holds the run, no record is retained, no pending login journal names it, and its hold is present: a Held Run waiting for the operator to resume or settle it ([Karn Benchmark Contract](KARN-BENCHMARK-CONTRACT.md#held-and-multi-leg-runs); grilling 2026-11-29) | ⏸, with the cause and, for a Provider Limit Stop, the reset time |
 | Needs recover | No owner holds the run | red, top of the running pane |
 
 Ownership comes from the kernel's lock table, never from taking the lock: a probe that held the lock even briefly could make a starting recovery refuse the run.
@@ -141,7 +146,7 @@ A Needs recover row names every reason that applies, and whether the run's conta
 
 | Reason | Meaning | What `silverquillm recover` does |
 | --- | --- | --- |
-| No record | The runner died before retaining a record; a detached container may still be running with nothing to harvest it | Stops the workload on request, grades once, and publishes |
+| No record | The runner died before retaining a record; a detached container may still be running with nothing to harvest it | Stops the workload on request, grades once, and publishes; a Resumable Run whose workload was interrupted is held instead, its login settled, unless `--settle` is given, while one whose workload had already reached a final ending is settled for that ending (grilling 2026-11-29) |
 | Unconfirmed stop | The only record is an original with `workspace_stopped: false` and no linked recovery | Stops the workload, settles the login, grades once, and retains and publishes a linked recovery; the original stays unchanged |
 | Unpublished | A retained record, original or linked recovery, is missing from the Results Repo, though its scores may be final | Publishes the same retained record under the same id, without grading again |
 | Login settlement pending | A pending login journal still names the run, so its login harvest failed or was interrupted | Settles that login under the login lock, preserving the run's native sessions first |
@@ -165,6 +170,12 @@ These cases must hold:
 | A record retained with `workspace_stopped: false` | Needs recover (unconfirmed stop) until a linked recovery is retained and published, then Finished |
 | A record retained but not yet published | Needs recover (unpublished), even with final scores, until `recover` or a scheduler pass publishes it |
 | A failed login harvest after a published, stopped record | Needs recover (login settlement pending) until settlement succeeds, then Finished |
+| A Resumable Run whose runner died during execution, once recovered without `--settle` | Held, until the operator resumes it or settles it |
+| A Resumable Run whose runner died while grading a workload that had already ended | Needs recover (no record), then Finished with that ending; never Held |
+| A Resumable Run ended by a Provider Limit Stop | Held, with the reset time |
+| A Held Run whose resume is refused because its session directory holds nothing | Held, unchanged, however often it is tried, until `recover --settle` |
+| A resume whose leg launches and reports that its session cannot be continued | Finished, with the `interrupted` outcome |
+| A Resumable Run's container created and never started, its runner dead | Needs recover; recovery cleans up, and a first leg fails as never launched while a later one leaves the run Held |
 | A recovery in progress | Recording while it holds the run, then Finished, or Needs recover with whatever it left unfinished |
 | Only a published record, stopped or not | Finished, or Needs recover (unconfirmed stop) |
 | An empty or misfiled Results Repo directory | Needs recover (unreadable published record) |
@@ -222,6 +233,7 @@ A Needs recover or Unknown row shows whether its container is up or stopped, the
 Selecting a row opens its run details.
 
 **Estimated %** is the elapsed container time divided by the median container duration (`stopped_at` minus `started_at`) of completed, non-excluded runs of the same benchmark (grilling 2026-10-07).
+A Multi-leg Run's container duration, historical and live, is the sum of its Run Legs' durations, and the gap between legs is shown apart, never counted in it (#309).
 Those runs are the same Candidate Hash's when it has any, and otherwise the same Candidate display's.
 The figure stays at most 99% while the run is live and is blank when no such run exists.
 
@@ -249,6 +261,7 @@ A limit set from the monitor is checked by that estimator against what the monit
 A subscription usage reading is a provider's own report of the weekly window: a utilization percentage, a reset time, and when it was observed.
 Claude reports one in its `rate_limit_event` stdout lines (the `seven_day` window); Codex reports one in its rollout `rate_limits`, as whichever of its windows lasts 10080 minutes (see [Karn Benchmark Contract](KARN-BENCHMARK-CONTRACT.md#efficiency-measurements)).
 The monitor takes the newest reading for a Login Profile from its live run's output, else from the Run Records that name that Login Profile.
+A Multi-leg Run's readings and request costs count for the profile of the Run Leg that observed them, read from the leg's own frozen observations while the run is held or in a later leg and from the record's `legs` afterwards, each request once ([Karn Benchmark Contract](KARN-BENCHMARK-CONTRACT.md#efficiency-measurements); #309).
 A reading seen live is kept in memory for its Login Profile after its run ends, since the run's record may hold only an untimed copy of it; a newer reading replaces it, and it is dropped once it can no longer anchor a value.
 
 A reading speaks for its own weekly window, and for one window after that at most:
@@ -345,7 +358,7 @@ Selecting a row lists its Cooldown Schedule beneath the tables, soonest first: s
 A new GPU Slot Cooldown's form also offers to extend it while the slot's GPUs are used outside the bench, checked by default, and unchecked is `gpu cooldown --no-extend` ([Local Model Server](LOCAL-MODEL-SERVER.md#gpu-slots)).
 An edit replaces exactly the Cooldown it opened on, keeping its source, and is refused if that Cooldown has ended, been extended or gone meanwhile; an orphaned schedule takes no new Cooldown.
 An edit is the operator's override of a GPU Slot Cooldown's extension: the edited Cooldown keeps its count of extensions but is never extended again, and its form offers no choice; `x` removing one ends its extension with it (grilling 2026-11-19).
-`x` removes the selected Cooldown after a `y`/`n` confirmation, a `usage-limit` one included; `L` sets or clears the selected profile's weekly and Fable ceilings in a form, every ceiling left empty clearing the limit, and the check a new limit makes runs off the interface thread, since it reads the host's history, against the [estimate the view shows](#estimated-weekly-usage), and reports when it is done.
+`x` removes the selected Cooldown after a `y`/`n` confirmation, a `usage-limit` or `provider-limit` one included; `L` sets or clears the selected profile's weekly and Fable ceilings in a form, every ceiling left empty clearing the limit, and the check a new limit makes runs off the interface thread, since it reads the host's history, against the [estimate the view shows](#estimated-weekly-usage), and reports when it is done.
 Like every other key's write it waits for another writer of the schedule no longer than the keys' bound; a check that cannot complete leaves the limit saved, says so, and setting it again checks it (#298 review).
 `a`, `R` and `D` act as in the LOGINS pane, so all of a profile's management is in one place.
 Every write is one of the monitor's [writes](#command-and-scope), refreshes the view at once and says what it set.
@@ -404,4 +417,5 @@ Pass rates take a rarity colour: mythic from 90%, rare from 70%, uncommon from 4
 | [ADR-020](../adr/ADR-020-net-card-score-is-the-headline.md) | The Net Card Score is the headline score |
 | [ADR-022](../adr/ADR-022-pi-constructs-run-against-a-bench-started-local-model-server.md) | A model-server run claims one of the host's GPU Slots, shown beside the Login Pools |
 | [ADR-023](../adr/ADR-023-run-cost-is-the-reported-cost-checked-per-request.md) | The monitor shows and sums the Run Cost, recorded with its source: the Reported Cost whenever the CLI gave one |
+| [ADR-025](../adr/ADR-025-a-resumed-karn-run-is-one-benchmark-run-made-of-run-legs.md) | A Resumable Run that is cut short is a Held Run, shown until the operator resumes or settles it |
 | [ADR-024](../tombstone/ADR-024-rename-login-cooldown-to-cooldown.md) | Rename record: Login Cooldown renamed Cooldown, one window of a Cooldown Schedule |

@@ -163,6 +163,7 @@ class MonitorApp(App):
 
     def compose(self) -> ComposeResult:
         yield Static(id="topbar")
+        yield Static(id="snapshot-error")
         with ContentSwitcher(initial="dashboard", id="switcher"):
             yield DashboardView(self.look)
             yield HistoryView(self.look)
@@ -472,9 +473,15 @@ class MonitorApp(App):
         parts.append("  " + _tag(muted, f"refresh {self.interval:g}s · {clock}"))
         if self.notice:
             parts.append("  " + _tag(look.style("warn"), escape(self.notice)))
-        if self.snapshot_error:
-            parts.append("  " + _tag(look.style("bad"), escape(self.snapshot_error)))
         self.query_one("#topbar", Static).update("".join(parts))
+        failure = self.query_one("#snapshot-error", Static)
+        failure.display = bool(self.snapshot_error)
+        if self.snapshot_error:
+            failure.update(
+                _tag(look.style("bad", bold=True), "snapshot write failed:")
+                + " "
+                + _tag(look.style("bad"), escape(self.snapshot_error))
+            )
         profiles = isinstance(self.focused, PoolPanel)
         hints = {
             "dashboard": "↑↓ slot · ←→ pool · t cooldown +1h · c end now · a add · R re-enroll · D remove"
