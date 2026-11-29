@@ -146,8 +146,12 @@ The limit gates only new runs: a run that starts below it may finish well past i
 The operator may delete a `usage-limit` Cooldown like any other; the next run's release checks again.
 In the target design a Provider Limit Stop, which only a resumable run can have, writes a Cooldown too, since the provider has just refused the profile ([Held and multi-leg runs](#held-and-multi-leg-runs); grilling 2026-11-29).
 It is a `provider-limit` Cooldown on every run of the whole profile, written before the stopped run releases the profile, so no run launches on that profile until the reset the stop reported.
-A reported reset is used only when it lies in the future and within seven days of the stop, the provider's longest window; a stop that reports none, or one outside that bound, ends its Cooldown where a tripped Usage Limit's would: at the weekly window's next reset from the profile's newest reading, or after seven days with no reading at all (#309).
-The Cooldown names the run and Run Leg whose stop wrote it, so settling the same stop again, after a crash or a retry, writes nothing; a `provider-limit` Cooldown already in force that ends no earlier is left as it is, and the operator may delete one like any other.
+Every `provider-limit` Cooldown starts at the leg's recorded stop and ends no later than seven days after it, the provider's longest window, whichever source supplied its end (#309).
+A reported reset is used when it lies after the stop and within that bound; a stop that reports none, or one outside it, takes the weekly window's next reset from the profile's newest reading, or seven days with no reading at all, and an end from either source that lies beyond the bound is cut to it.
+A `usage-limit` Cooldown keeps its own rule.
+The Cooldown names the run and Run Leg whose stop wrote it, so settling the same stop again, after a crash or a retry, writes nothing; a recovery that settles the stop later anchors to the same recorded stop, never to the time it runs, and writes nothing for a window that has already ended.
+A `provider-limit` Cooldown already in force that ends no earlier is left as it is, and the operator may delete one like any other.
+The implementation is accepted against three stops: one reporting a reset inside the bound, whose Cooldown ends at that reset; one reporting no reset, or an invalid one, on a profile whose newest reading resets thirty days ahead, whose Cooldown ends seven days after the stop; and one whose settlement is retried after its window expired, which writes no new window.
 The stop is the candidate's own report in its result document, the same evidence a Login Block already rests on: the login plugin shows `relogin needed` for a result document whose failure code is `authentication`, and that blocks the profile with no end time.
 A `provider-limit` Cooldown is the weaker action: it is bounded, carries its own source, is removable, and only a run that opted in can cause it.
 A profile whose login plugin reports after a run that its login needs signing in again (`relogin needed`, an expired or revoked login) is put under a Login Block, so a dead login stops failing run after run (grilling 2026-11-04).
@@ -240,7 +244,7 @@ Retain the final Workspace and existing Output Snapshot/fallback provenance so a
 | Authentication, launch, or host failure | Known failure stage and diagnostics, plus any implementation, grading, or usage obtained |
 | Operator interruption | Explicit interruption reason and the available implementation, grading, and usage |
 | Target design: Provider Limit Stop, or an interruption of a started workload, in a Resumable Run | Nothing is graded or recorded yet: the run is a Held Run until the operator resumes or settles it ([Held and multi-leg runs](#held-and-multi-leg-runs)) |
-| Target design: a Held Run the operator settles, or a leg whose session cannot be continued | The `interrupted` outcome with the last leg's cause, and the available implementation, grading, and usage |
+| Target design: a Held Run the operator settles, or a launched leg that reports its session cannot be continued | The `interrupted` outcome with the last leg's cause, and the available implementation, grading, and usage |
 
 An unknown failure cause remains unknown instead of receiving a guessed attribution.
 If grading could not run, record why; an absent evaluation is different from an evaluated implementation scoring zero.
@@ -286,11 +290,12 @@ A Held Run holds no profile and no container, keeps its Workspace, snapshots, se
 
 Only the operator ends a hold, in one of two ways:
 
-- `silverquillm resume RUN_ID` starts the next Run Leg. It takes a Login Profile of the run's Login Pool the way a new run does, considering only the profile the run last used unless `--login SLOT` names another, and waiting out a Cooldown in force on it as a new run would. It launches the same candidate, definition and Workspace with resume on and the same session directory bound, so a leg on another profile needs nothing restored. Karn's runtime files continue the native session from that directory and tell the agent that it was interrupted from outside and that a tool call in flight did not finish; the bench adds no prompt text of its own. It refuses a run that is not held, one with no budget left, and one whose candidate image is no longer present.
+- `silverquillm resume RUN_ID` starts the next Run Leg. It takes a Login Profile of the run's Login Pool the way a new run does, considering only the profile the run last used unless `--login SLOT` names another, and waiting out a Cooldown in force on it as a new run would. It launches the same candidate, definition and Workspace with resume on and the same session directory bound, so a leg on another profile needs nothing restored. Karn's runtime files continue the native session from that directory and tell the agent that it was interrupted from outside and that a tool call in flight did not finish; the bench adds no prompt text of its own. It refuses a run that is not held, one with no budget left, one whose candidate image is no longer present, and one whose session directory holds nothing. A refused resume starts no container, makes no leg and no record, spends no budget, and leaves the run held.
 - `silverquillm recover RUN_ID --settle` settles it: the partial work is graded and the record published with the `interrupted` outcome and the last leg's cause, as recovery settles an interrupted run. Without `--settle`, `recover` refuses a Held Run and names both commands, so a habitual recovery never ends a run that could continue.
 
 Recovery of a Resumable Run, the scheduler's or `silverquillm recover RUN_ID`, decides from the workload's actual ending, never from the absence of a record (#309).
 Each leg writes durable evidence of its start when its container starts, and of its ending once the workload has stopped, before any grading.
+A container Docker started before its runner could write that marker still started: the owned container's own recorded start is start evidence too (#309).
 Under the run lock, recovery takes the first of these that applies:
 
 | What recovery finds | What it does |
@@ -298,18 +303,21 @@ Under the run lock, recovery takes the first of these that applies:
 | A retained record | Finishes its publication and settlement as recovery does today; the run is never held, and no workload runs again |
 | A leg whose ending evidence, or whose confirmed stopped container, shows a final ending: completed, the budget deadline, or its own failure | Settles the run for that ending, grading once; the runner died after the workload, so nothing can be resumed |
 | A leg with start evidence whose workload was interrupted, or whose ending evidence is a Provider Limit Stop | Confirms the workload stopped and holds the run; `--settle` settles it at once |
-| No start evidence for the leg and no container | The leg never launched: it is no execution and no Run Leg, and charges no budget. A first leg fails as a run that never launched does today; a later leg leaves the run held as it was |
+| No start evidence for the leg, and either no owned container or one Docker confirms was created and never started | The leg never launched: it is no execution and no Run Leg, and charges no budget. Recovery removes the run's owned container and resources and settles its pending login; a cleanup that is itself interrupted is finished by the next recovery, to the same result. A first leg fails as a run that never launched does today; a later leg leaves the run held as it was |
+| A container or evidence state that cannot be verified | Decides nothing: the run stays recoverable, and a later recovery tries again |
 
-The implementation is accepted against a runner killed at four points, on a first leg and on a later one: before the container starts; during execution; during grading after a final exit; and on a retry after the record was retained.
+The implementation is accepted against a runner killed at these points, on a first leg and on a later one: before the container is created; after it is created and before Docker starts it, with the cleanup interrupted once and retried; after Docker started it and before the runner wrote its start marker, which is an execution; during execution; during grading after a final exit; and on a retry after the record was retained.
 On a run that is not resumable, `recover` does what it always did, and `--settle` changes nothing.
 
 Any candidate's run may be resumable, and the host checks nothing about the candidate when a Batch opts in: a Construct Definition declares no session facility, so an image that cannot continue is found out only when it is resumed.
-The host finds it out before any container starts: an image with the facility writes its session into the bound directory from its first leg, so a Held Run whose session directory holds nothing is refused a resume and is the operator's to settle, and no leg ever starts the task over on a used Workspace (#309).
-A Resumable Run whose image predates Karn's resume facility, or whose adapter keeps no session, is still held on an interruption, and resuming it settles it as `interrupted` with its partial work graded.
+A Resumable Run whose image predates Karn's resume facility, or whose adapter keeps no session, is still held on an interruption.
+It wrote nothing into the bound session directory, and neither did a run interrupted before its CLI wrote anything, so the host tells both before any container starts: `resume` refuses a Held Run whose session directory holds nothing (#309).
+The run stays held, with no leg, no record and its budget untouched, however often the resume is repeated, and the refusal names `silverquillm recover RUN_ID --settle`, which alone ends it; no leg ever starts the task over on a used Workspace.
 Only a candidate with a subscription login can end at a Provider Limit Stop; a candidate with no login plugin has no Login Profile, its legs name none, and `--login` does not apply to it.
 A held entry never stops its Batch, which continues to its other entries, resumable or not.
 
-A leg whose session cannot be continued, for any reason, ends the run, which settles as `interrupted` with its partial work graded; nothing runs the task again from the start, because a fresh execution is another Benchmark Run.
+A continuation that does launch and then reports that its session could not be continued is a different case: that leg ends the run, which settles as `interrupted` with its partial work graded; nothing runs the task again from the start, because a fresh execution is another Benchmark Run.
+The implementation is accepted against both: a Held Run with an empty session directory whose resume is refused twice, its row still `held` and no record after each, and which one `recover --settle` then publishes as exactly one record; and a resume whose leg launches and reports its session unreadable, whose row takes `interrupted` and which publishes one record listing that leg.
 A leg that ends in one of the two ways above holds the run again, and nothing but its budget limits how many legs a run has.
 
 Each leg has its own directory under the run directory (`leg-N/`) holding its telemetry sink, container logs and host result, so no leg writes into another's evidence.

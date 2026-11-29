@@ -154,6 +154,9 @@ These cases must hold:
 | A Resumable Run whose runner died during execution, once recovered without `--settle` | Held, until the operator resumes it or settles it |
 | A Resumable Run whose runner died while grading a workload that had already ended | Needs recover (no record), then Finished with that ending; never Held |
 | A Resumable Run ended by a Provider Limit Stop | Held, with the reset time |
+| A Held Run whose resume is refused because its session directory holds nothing | Held, unchanged, however often it is tried, until `recover --settle` |
+| A resume whose leg launches and reports that its session cannot be continued | Finished, with the `interrupted` outcome |
+| A Resumable Run's container created and never started, its runner dead | Needs recover; recovery cleans up, and a first leg fails as never launched while a later one leaves the run Held |
 | A recovery in progress | Recording while it holds the run, then Finished, or Needs recover with whatever it left unfinished |
 | Only a published record, stopped or not | Finished, or Needs recover (unconfirmed stop) |
 | An empty or misfiled Results Repo directory | Needs recover (unreadable published record) |
