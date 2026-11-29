@@ -493,14 +493,18 @@ class MonitorApp(App):
         snapshot = self.snapshot
         clock = (snapshot.taken_at if snapshot else self.clock()).astimezone().strftime("%H:%M:%S")
         parts.append("  " + _tag(muted, f"refresh {self.interval:g}s · {clock}"))
-        if snapshot is None:
-            parts.append("  " + _tag(muted, f"{look.glyph('loading')} building the monitor cache"))
         if self.notice:
             parts.append("  " + _tag(look.style("warn"), escape(self.notice)))
         self.query_one("#topbar", Static).update("".join(parts))
-        # Failures get their own row: the top bar is one line and cuts them off on a narrow terminal.
-        failures = [
-            (label, style, message)
+        # The loading status and failures get their own row: the top bar is one line and cuts
+        # them off on a narrow terminal.
+        lines = []
+        if snapshot is None:
+            lines.append(_tag(muted, f"{look.glyph('loading')} building the monitor cache"))
+        lines += [
+            _tag(look.style(style, bold=True), label)
+            + " "
+            + _tag(look.style(style), escape(message))
             for label, style, message in (
                 ("poll failed:", "bad", self.poll_error),
                 ("snapshot write failed:", "bad", self.snapshot_error),
@@ -508,17 +512,10 @@ class MonitorApp(App):
             )
             if message
         ]
-        failure = self.query_one("#snapshot-error", Static)
-        failure.display = bool(failures)
-        if failures:
-            failure.update(
-                "\n".join(
-                    _tag(look.style(style, bold=True), label)
-                    + " "
-                    + _tag(look.style(style), escape(message))
-                    for label, style, message in failures
-                )
-            )
+        status = self.query_one("#snapshot-error", Static)
+        status.display = bool(lines)
+        if lines:
+            status.update("\n".join(lines))
         profiles = isinstance(self.focused, PoolPanel)
         hints = {
             "dashboard": "↑↓ slot · ←→ pool · t cooldown +1h · c end now · a add · R re-enroll · D remove"

@@ -110,19 +110,26 @@ def load_scoring_data(benchmark_root: Path, targets: Iterable[str]) -> ScoringDa
     )
 
 
-def benchmark_scoring_data(bench_root: Path, benchmark_id: str) -> ScoringData | None:
-    """``load_scoring_data`` for a benchmark of the bench checkout at ``bench_root``."""
+def benchmark_scoring_targets(bench_root: Path, benchmark_id: str) -> tuple[Path, tuple[str, ...]]:
+    """A benchmark's root and its target card ids, as the audited tests' directories name
+    them; raises when the benchmark cannot be loaded from the bench checkout."""
     from silverquillm.benchmark_targets import target_cards
     from silverquillm.evaluator import _target_card_id
     from silverquillm.karn.benchmark import load_benchmark
 
     benchmark = load_benchmark(bench_root, benchmark_id)
     audited = benchmark.root / "data/tests/audited"
-    targets = [
+    targets = tuple(
         _target_card_id(card_set, number, audited / card_set)
         for card_set, number in target_cards(benchmark.target_set, benchmark.cards)
-    ]
-    return load_scoring_data(benchmark.root, targets)
+    )
+    return benchmark.root, targets
+
+
+def benchmark_scoring_data(bench_root: Path, benchmark_id: str) -> ScoringData | None:
+    """``load_scoring_data`` for a benchmark of the bench checkout at ``bench_root``."""
+    root, targets = benchmark_scoring_targets(bench_root, benchmark_id)
+    return load_scoring_data(root, targets)
 
 
 def _mapping(value: Any, where: str) -> Mapping:
@@ -356,7 +363,11 @@ def derive(grade: Grade, data: ScoringData | None) -> dict:
         for test in defect.target_tests:
             # A defect hosted on a target is part of implementing the targets, so each
             # of its target-card tests counts toward the target doing most of the work.
-            card = attribution.card("target", test) if defect.host_card in targets else defect.host_card
+            card = (
+                attribution.card("target", test)
+                if defect.host_card in targets
+                else defect.host_card
+            )
             dependencies.setdefault(card, set()).add(("target", test))
         target_dependencies.update(defect.target_tests)
     left_out = sorted(f"{suite}:{test}" for suite, test in unrelated)

@@ -15,6 +15,7 @@ code, and a value of the wrong type or shape drops its entry instead of reaching
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -22,7 +23,6 @@ import os
 import re
 import stat
 import sys
-import tempfile
 import time
 import uuid
 from collections.abc import Callable
@@ -34,14 +34,14 @@ from pathlib import Path
 from typing import Any
 
 from silverquillm import _code_version as _package
-from silverquillm.karn.definition import read_regular
 
 from ._read import count, instant, number, timestamp_ms
 from .candidates import CandidateDisplay
 from .history import FABLE, WEEKLY, RunSummary, Score, UsageReading
 from .history import _decimal as record_decimal
+from .live import CANDIDATE_HASH, RUN_ID
 
-FORMAT = 2
+FORMAT = 3
 CACHE_FILE = "monitor-cache.json"
 LOCK_FILE = "monitor-cache.lock"
 TEMP_PREFIX = ".monitor-cache-"
@@ -97,6 +97,13 @@ class Loaded:
     payload: dict
 
 
+TRANSIENT = "transient"
+"""A load that failed for a moment (an I/O error on a regular, single-linked file within
+the cap): the file may well be good, so it is never replaced on that account."""
+CORRUPT = "corrupt"
+"""A load that failed on the file itself: special, linked, oversized, foreign or corrupt."""
+
+
 class MonitorCache:
     """One state root's cache file and its writer lock."""
 
@@ -108,6 +115,9 @@ class MonitorCache:
         self.error: str | None = None
         """Why the last save failed, or why the file on disk could not be used; None when
         neither."""
+        self.load_failure: str | None = None
+        """Why the last ``load`` found no usable generation: ``TRANSIENT``, ``CORRUPT`` or
+        None (there was none, or it loaded)."""
 
     @property
     def path(self) -> Path:
@@ -119,37 +129,71 @@ class MonitorCache:
 
     def load(self) -> Loaded | None:
         """The current generation, None when there is none this code can use. A file that is
-        there but unusable sets ``error`` until the next save replaces it."""
-        if not os.path.lexists(self.path):
-            return None
-        # Only a regular file, never followed through a link, opened without blocking: a
-        # FIFO, device or link at the path is an empty cache, never a hang.
+        there but unusable sets ``error`` until the next save replaces it, and
+        ``load_failure`` to ``TRANSIENT`` or ``CORRUPT``."""
+        self.load_failure = None
         try:
-            data = read_regular(self.path, limit=MAX_CACHE_BYTES)
-        except Exception as error:  # noqa: BLE001 -- special, oversized or unreadable
-            self.error = f"monitor cache unreadable ({error}), rebuilding"
+            directory = self._open_directory(create=False)
+        except _Linked as linked:
+            self.error = f"monitor cache unreadable ({linked}), not following it"
+            self.load_failure = CORRUPT
             return None
+        except (FileNotFoundError, _Missing):
+            return None
+        except OSError as error:
+            self.error = f"monitor cache unreadable ({error}), rebuilding"
+            self.load_failure = TRANSIENT
+            return None
+        try:
+            try:
+                data = _read_regular_at(directory, CACHE_FILE, MAX_CACHE_BYTES)
+            except FileNotFoundError:
+                return None
+            except _Refused as refused:
+                self.error = f"monitor cache unreadable ({refused}), rebuilding"
+                self.load_failure = CORRUPT
+                return None
+            except OSError as error:
+                self.error = f"monitor cache unreadable ({error}), rebuilding"
+                self.load_failure = TRANSIENT
+                return None
+        finally:
+            os.close(directory)
         try:
             first, _, rest = data.partition(b"\n")
             header = _header(_loads(first))
         except Exception:  # noqa: BLE001 -- a corrupt or foreign file is an empty cache
             self.error = "monitor cache unreadable (corrupt header), rebuilding"
+            self.load_failure = CORRUPT
             return None
         if header["version"] != code_version():
             self.error = "monitor cache unreadable (written by other code), rebuilding"
+            self.load_failure = CORRUPT
             return None
         try:
             return Loaded(header["generation"], _decode_payload(_loads(rest)))
         except Exception:  # noqa: BLE001
             self.error = "monitor cache unreadable (corrupt payload), rebuilding"
+            self.load_failure = CORRUPT
             return None
 
-    def current_generation(self) -> str | None:
+    def current_generation(self, directory: int | None = None) -> str | None:
         """The generation on disk, from the file's header line alone."""
         try:
-            descriptor = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            owned = directory is None
+            if owned:
+                directory = self._open_directory(create=False)
         except OSError:
             return None
+        try:
+            descriptor = os.open(
+                CACHE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+            )
+        except OSError:
+            return None
+        finally:
+            if owned:
+                os.close(directory)
         try:
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
                 return None
@@ -177,104 +221,184 @@ class MonitorCache:
         ``wait`` seconds.
 
         Without ``force``, a generation other than ``expected`` already on disk wins: the
-        caller adopts it instead (``adopt``). Returns ``written``, ``busy``, ``adopt``, or
-        ``stale_code`` when the package's files no longer match the code this process runs.
+        caller adopts it instead (``adopt``). Returns ``written``, ``busy``, ``adopt``,
+        ``too_large``, or ``stale_code`` when the package's files no longer match the code
+        this process runs. The payload is encoded only once this writer holds the lock and
+        knows it will write.
         """
         if code_changed():
             self.error = "monitor cache not written: the bench's code changed since this started"
             return "stale_code"
-        header = {"format": FORMAT, "version": code_version(), "generation": generation}
-        data = _dumps(header) + b"\n" + _dumps(_encode_payload(payload))
-        if len(data) > MAX_CACHE_BYTES:
-            # A file over the cap would never load; every later run would be cold unsaid.
-            self.error = (
-                f"monitor cache not written: {len(data) // (1024 * 1024)} MiB exceeds the "
-                f"{MAX_CACHE_BYTES // (1024 * 1024)} MiB cap"
-            )
-            return "too_large"
         try:
-            self._make_directory()
-            lock = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        except _Missing as missing:
-            self.error = f"monitor cache not written: {missing}"
-            return "busy"
+            directory = self._open_directory(create=True)
         except OSError as error:
             self.error = f"monitor cache not written: {error}"
             return "busy"
         try:
-            if not _lock(lock, wait):
-                self.error = (
-                    f"monitor cache not written: {self.lock_path} is held by another writer"
+            try:
+                lock = os.open(
+                    LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory
                 )
+            except OSError as error:
+                self.error = f"monitor cache not written: {error}"
                 return "busy"
-            if not force and self.current_generation() not in (None, expected):
+            try:
+                if not _lock(lock, wait):
+                    self.error = (
+                        f"monitor cache not written: {self.lock_path} is held by another writer"
+                    )
+                    return "busy"
+                if not force and self.current_generation(directory) not in (None, expected):
+                    self.error = None
+                    return "adopt"
+                header = {"format": FORMAT, "version": code_version(), "generation": generation}
+                data = _dumps(header) + b"\n" + _dumps(_encode_payload(payload))
+                if len(data) > MAX_CACHE_BYTES:
+                    # A file over the cap would never load; every later run would be cold unsaid.
+                    self.error = (
+                        f"monitor cache not written: {len(data) // (1024 * 1024)} MiB exceeds "
+                        f"the {MAX_CACHE_BYTES // (1024 * 1024)} MiB cap"
+                    )
+                    return "too_large"
+                _remove_stale_temporaries(directory)
+                _replace_at(directory, data)
                 self.error = None
-                return "adopt"
-            self._remove_stale_temporaries()
-            self._replace(data)
-            self.error = None
-            return "written"
-        except (OSError, ValueError) as error:
-            self.error = f"monitor cache not written: {error}"
-            return "busy"
+                return "written"
+            except (OSError, ValueError) as error:
+                self.error = f"monitor cache not written: {error}"
+                return "busy"
+            finally:
+                os.close(lock)
         finally:
-            os.close(lock)
+            os.close(directory)
 
-    def _make_directory(self) -> None:
-        """The cache directory, owner-only, made only under a state root that exists."""
+    def _open_directory(self, *, create: bool) -> int:
+        """A descriptor for the cache directory, reached without following any link below
+        the state root, made owner-only when ``create``, and never made above it: a mistyped
+        or unmounted state root is reported, and a linked cache directory is refused, so the
+        cache never reads, replaces or removes a file outside its own directory."""
         if self.root is not None:
-            if not self.root.is_dir():
-                raise _Missing(f"state_root {self.root} does not exist")
             try:
                 relative = self.directory.relative_to(self.root)
             except ValueError:
                 raise _Missing(f"{self.directory} is not under state_root {self.root}") from None
-            current = self.root
-            for part in relative.parts:
-                current = current / part
-                if not current.is_dir():
-                    current.mkdir(mode=0o700)
-            return
-        if not self.directory.is_dir():
-            if not self.directory.parent.is_dir():
-                raise _Missing(f"{self.directory.parent} does not exist")
-            self.directory.mkdir(mode=0o700)
-
-    def _replace(self, data: bytes) -> None:
-        fd, temporary = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=self.directory)
+            try:
+                current = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+            except FileNotFoundError:
+                raise _Missing(f"state_root {self.root} does not exist") from None
+            parts = relative.parts
+        else:
+            parent = self.directory.parent
+            try:
+                current = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            except FileNotFoundError:
+                raise _Missing(f"{parent} does not exist") from None
+            parts = (self.directory.name,)
         try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, self.path)
+            for part in parts:
+                try:
+                    following = os.open(
+                        part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current
+                    )
+                except FileNotFoundError:
+                    if not create:
+                        raise
+                    os.mkdir(part, 0o700, dir_fd=current)
+                    following = os.open(
+                        part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current
+                    )
+                except OSError as error:
+                    if error.errno in (errno.ELOOP, errno.ENOTDIR) and _is_link(current, part):
+                        raise _Linked(f"{part} under the state root is a link") from None
+                    raise
+                os.close(current)
+                current = following
+            return current
         except BaseException:
-            try:
-                os.unlink(temporary)
-            except OSError:
-                pass
+            os.close(current)
             raise
-
-    def _remove_stale_temporaries(self) -> None:
-        """Temporary files a killed writer left behind; called holding the lock."""
-        cutoff = time.time() - STALE_TEMP_SECONDS
-        try:
-            entries = list(os.scandir(self.directory))
-        except OSError:
-            return
-        for entry in entries:
-            if not entry.name.startswith(TEMP_PREFIX):
-                continue
-            try:
-                info = entry.stat(follow_symlinks=False)
-                if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
-                    os.unlink(entry.path)
-            except OSError:
-                continue
 
 
 class _Missing(OSError):
-    """Where the cache would go does not exist, and is not this cache's to make."""
+    """Where the cache would go does not exist or is a link, and is not this cache's to
+    make or follow."""
+
+
+class _Linked(_Missing):
+    """A component between the state root and the cache file is a link."""
+
+
+def _is_link(directory: int, name: str) -> bool:
+    try:
+        return stat.S_ISLNK(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
+class _Refused(OSError):
+    """The cache file itself is special, linked or over the cap."""
+
+
+def _read_regular_at(directory: int, name: str, limit: int) -> bytes:
+    """A regular, single-linked file in ``directory``, never followed through a link and
+    opened without blocking, so a FIFO or device at the path never hangs a read."""
+    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise _Refused(f"{name} is not a regular file")
+        if info.st_nlink != 1:
+            raise _Refused(f"{name} has another link")
+        if info.st_size > limit:
+            raise _Refused(f"{name} exceeds {limit // (1024 * 1024)} MiB")
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(descriptor, 1 << 20)
+            if not chunk:
+                return b"".join(chunks)
+            total += len(chunk)
+            if total > limit:
+                raise _Refused(f"{name} exceeds {limit // (1024 * 1024)} MiB")
+            chunks.append(chunk)
+    finally:
+        os.close(descriptor)
+
+
+def _replace_at(directory: int, data: bytes) -> None:
+    temporary = f"{TEMP_PREFIX}{uuid.uuid4().hex}.tmp"
+    descriptor = os.open(
+        temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, CACHE_FILE, src_dir_fd=directory, dst_dir_fd=directory)
+    except BaseException:
+        try:
+            os.unlink(temporary, dir_fd=directory)
+        except OSError:
+            pass
+        raise
+
+
+def _remove_stale_temporaries(directory: int) -> None:
+    """Temporary files a killed writer left behind; called holding the lock."""
+    cutoff = time.time() - STALE_TEMP_SECONDS
+    try:
+        names = [entry.name for entry in os.scandir(directory)]
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith(TEMP_PREFIX):
+            continue
+        try:
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
+                os.unlink(name, dir_fd=directory)
+        except OSError:
+            continue
 
 
 def _lock(fd: int, wait: float) -> bool:
@@ -360,13 +484,13 @@ def _decode_payload(value: Any) -> dict:
     records = value.get("records")
     records = records if isinstance(records, dict) else {}
     decoded: dict = {"records": {}, "history": {}}
-    for kind in ("retained", "published"):
+    for kind, verdict in (("retained", _retained_of), ("published", _published_of)):
         entries = {}
         for item in _list(records.get(kind)):
             try:
                 path, key, summary = _sized(item, 3)
                 path = _path(path)
-                entries[path] = (_key(key), _summary_of(path, summary))
+                entries[path] = (_key(key), verdict(path, summary))
             except Invalid:
                 continue
         decoded["records"][kind] = entries
@@ -385,12 +509,36 @@ def _decode_payload(value: Any) -> dict:
 
 
 def _summary_of(path: Path, value: Any) -> RunSummary | None:
-    """An entry's summary, which must describe the file or directory the entry is keyed by."""
+    """An entry's summary, which must describe the file or directory the entry is keyed by,
+    with identifiers a record could hold: they later name files and directories."""
     if value is None:
         return None
     summary = _summary(value)
     if summary.path != path:
         raise Invalid("summary path")
+    if not RUN_ID.fullmatch(summary.run_id) or not CANDIDATE_HASH.fullmatch(summary.candidate_hash):
+        raise Invalid("identifiers")
+    for linked in (summary.recovery_of, summary.execution_run_id):
+        if linked is not None and not RUN_ID.fullmatch(linked):
+            raise Invalid("identifiers")
+    return summary
+
+
+def _retained_of(path: Path, value: Any) -> RunSummary | None:
+    """A retained record's verdict, keyed by its ``run-record.json``."""
+    if path.name != "run-record.json":
+        raise Invalid("retained path")
+    return _summary_of(path, value)
+
+
+def _published_of(path: Path, value: Any) -> RunSummary | None:
+    """A published record's verdict, keyed by its ``results/<candidate-hash>/<run-id>``
+    directory: as the publication reader requires, its identity must be that directory's."""
+    summary = _summary_of(path, value)
+    if summary is not None and (
+        summary.run_id != path.name or summary.candidate_hash != path.parent.name
+    ):
+        raise Invalid("published identity")
     return summary
 
 

@@ -22,14 +22,16 @@ MAX_COUNT = 10**15
 MAX_TIMESTAMP_MS = 253_402_300_799_999
 
 
-def file_identity(path: Path) -> tuple[int, int, int] | None:
-    """A file's inode, modification time and size, never followed through a link; None when
-    it cannot be read. A record whose files keep their identity keeps its verdict."""
+def file_identity(path: Path) -> tuple[int, int, int, int] | None:
+    """A file's inode, modification time, size and link count, never followed through a
+    link; None when it cannot be read. A record whose files keep their identity keeps its
+    verdict. The link count is part of it because a file with a second link is refused by
+    ``read_regular``: a verdict judged while it had one link must not outlive a new link."""
     try:
         info = os.stat(path, follow_symlinks=False)
     except OSError:
         return None
-    return (info.st_ino, info.st_mtime_ns, info.st_size)
+    return (info.st_ino, info.st_mtime_ns, info.st_size, info.st_nlink)
 
 
 def read_json(path: Path, *, limit: int = MAX_DOCUMENT) -> Any:

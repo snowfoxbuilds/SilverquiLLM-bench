@@ -6,6 +6,7 @@ until its files change (RUN-MONITORING.md, What the monitor reads).
 
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 from collections.abc import Callable
@@ -21,6 +22,7 @@ from silverquillm.net_card_score import (
     SCORING_FILES,
     ScoringData,
     benchmark_scoring_data,
+    benchmark_scoring_targets,
     derive,
     record_grade,
 )
@@ -467,7 +469,15 @@ class HistoryStore:
             return self._scoring_failed[benchmark], None
         self._scoring_checked.add(benchmark)
         root = self.bench_root / "benchmarks" / benchmark
-        state = tuple(file_identity(root / name) for name in (*SCORING_FILES, "config.json"))
+        files = tuple(file_identity(root / name) for name in (*SCORING_FILES, "config.json"))
+        # A score also depends on what no stat'ed file shows: the target ids the audited
+        # tests' directories give, and whether the benchmark loads at all (its workspace
+        # there). Both go into the state, so a summary outlives neither.
+        try:
+            inputs: tuple = ("targets", *benchmark_scoring_targets(self.bench_root, benchmark)[1])
+        except Exception as error:  # noqa: BLE001 -- a broken checkout only hides the score.
+            inputs = ("unavailable", type(error).__name__)
+        state = (*files, _digest(inputs))
         if cached is None or cached[0] != state:
             try:
                 data = benchmark_scoring_data(self.bench_root, benchmark)
@@ -548,6 +558,12 @@ class HistoryStore:
             ),
             reverse=True,
         )
+
+
+def _digest(value: tuple) -> int:
+    """A short integer for a tuple of strings, so it can sit in a file-state key."""
+    text = "\0".join(str(item) for item in value)
+    return int.from_bytes(hashlib.sha256(text.encode()).digest()[:7], "big")
 
 
 def _with_exclusion(summary: RunSummary, reason: str | None) -> RunSummary:

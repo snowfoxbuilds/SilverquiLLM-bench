@@ -7,6 +7,7 @@ what changed. Live output is followed in the background per running run, so a vi
 
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 from collections import defaultdict
@@ -34,7 +35,7 @@ from silverquillm.karn.provenance import host_label as resolve_host_label
 from .containers import RUN_CONTAINER_PREFIX, RunContainer, run_containers
 from .costs import ProvisionalCost
 from .details import RecordDetail, WorkspaceView, record_detail, workspace_view
-from .disk_cache import MonitorCache, new_generation
+from .disk_cache import CORRUPT, MonitorCache, new_generation
 from .estimates import WEEK, WeeklyUsage, estimated_percent
 from .gpus import GpuSlotStatus, OrphanedSchedule, gpu_slot_statuses, orphaned_gpu_schedules
 from .history import (
@@ -234,8 +235,8 @@ class Monitor:
         self.host_label = _local_host_label(self.environ, self.hostname, self.config)
         self._records = RecordCache()
         self.history_store = HistoryStore(
-            self.locations["results_repo"].path,
-            self.locations["bench_root"].path,
+            self.path("results_repo"),
+            self.path("bench_root"),
             on_read=self._prime_record,
         )
         self._history: list[RunSummary] = []
@@ -254,7 +255,7 @@ class Monitor:
     def _open_cache(self) -> None:
         state_root = self.path("state_root")
         if self.cache_dir is not None:
-            self._disk = MonitorCache(self.cache_dir)
+            self._disk = MonitorCache(Path(os.path.abspath(self.cache_dir)))
         elif state_root is not None:
             self._disk = MonitorCache(state_root / "cache" / "monitor", root=state_root)
         else:
@@ -291,10 +292,17 @@ class Monitor:
             )
             if outcome == "adopt":
                 # A rebuild elsewhere replaced the generation: it wins over what this one
-                # kept, unless it cannot be read, when this one replaces it.
+                # kept. Only a file that is itself corrupt is replaced; one that failed to
+                # read for a moment stays, and this poll's work waits for a later save.
                 loaded = disk.load()
                 if loaded is not None:
                     self._adopt(loaded)
+                    return
+                if disk.load_failure != CORRUPT:
+                    disk.error = (
+                        "monitor cache not written: a newer generation could not be read; "
+                        "trying again"
+                    )
                     return
                 outcome = disk.save(payload, generation, expected=None, force=True)
         except Exception as error:  # noqa: BLE001 -- the cache never fails a poll
@@ -335,7 +343,12 @@ class Monitor:
         return locations
 
     def path(self, key: str) -> Path | None:
-        return self.locations[key].path
+        """A location as an absolute path. Every path the monitor keys records by, keeps in
+        the Monitor Cache or reports a record at is built from these, so a relative flag or
+        environment variable names the same files, and reuses the same cache, as an
+        absolute one."""
+        path = self.locations[key].path
+        return None if path is None else Path(os.path.abspath(path))
 
     def _prime_record(self, directory, identity, manifest, scores, summary: RunSummary) -> None:
         # This host's records are judged for spend (``accountable``) and for its run

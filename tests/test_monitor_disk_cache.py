@@ -6,9 +6,13 @@ nothing the moment decides, such as a weekly percentage, is ever kept.
 
 from __future__ import annotations
 
+import errno
 import fcntl
+import functools
+import html
 import json
 import os
+import re
 import time
 from datetime import timedelta
 from pathlib import Path
@@ -21,8 +25,40 @@ from silverquillm.net_card_score import SCORING_FILES
 
 from .test_monitor import make_run, publish, retain
 from .test_monitor_records import Host, at, claude_usage
-from .test_top import _app, _settle, synchronous
 from .top_fixtures import FakeMonitor
+
+
+def synchronous(test):
+    """The pilot tests of ``test_top``, run only where the monitor extra is installed, so
+    the headless cases here collect with the dev extra alone."""
+
+    @functools.wraps(test)
+    def run(*args, **kwargs):
+        pytest.importorskip("textual")
+        from .test_top import synchronous as pilot_test
+
+        return pilot_test(test)(*args, **kwargs)
+
+    return run
+
+
+async def _settle(app, pilot):
+    from .test_top import _settle as settle
+
+    await settle(app, pilot)
+
+
+def _app(monitor=None):
+    pytest.importorskip("textual")
+    from .test_top import _app as app
+
+    return app(monitor)
+
+
+def _screen(app) -> str:
+    """The text actually composited on the terminal, as a screenshot shows it."""
+    svg = app.export_screenshot()
+    return html.unescape(re.sub(r"<[^>]+>", "", svg)).replace("\xa0", " ")
 
 
 def _monitor(host: Host, cache: Path, **options) -> Monitor:
@@ -289,17 +325,19 @@ async def test_a_failed_poll_shows_its_error_and_the_next_success_clears_it():
 
 
 @synchronous
-async def test_the_top_bar_says_the_cache_is_building_until_the_first_snapshot():
+async def test_the_cache_building_status_is_on_screen_at_80_columns_until_the_first_snapshot():
     monitor = Failing()
     monitor.failures = 1
     app = _app(monitor)
-    async with app.run_test(size=(160, 44)) as pilot:
+    async with app.run_test(size=(80, 30)) as pilot:
         await _settle(app, pilot)
         assert app.snapshot is None
-        assert "building the monitor cache" in str(app.query_one("#topbar").render())
+        screen = _screen(app)
+        assert "building the monitor cache" in screen, "visible beside the first poll's failure"
+        assert "poll failed:" in screen and "record read failed" in screen
         app.poll()
         await _settle(app, pilot)
-        assert "building the monitor cache" not in str(app.query_one("#topbar").render())
+        assert "building the monitor cache" not in _screen(app)
 
 
 def _cached_document(cache: Path) -> tuple[dict, dict]:
@@ -834,3 +872,241 @@ def test_the_cache_directory_is_made_owner_only_under_the_state_root(tmp_path):
     for directory in (host.state / "cache", host.state / "cache" / "monitor"):
         assert directory.stat().st_mode & 0o077 == 0
     assert (host.state / "cache" / "monitor" / CACHE_FILE).is_file()
+
+
+# Second review of #312: each case below once let a warm cache disagree with a fresh one.
+
+
+def test_a_record_that_gains_a_hard_link_is_not_served_from_the_cache(tmp_path):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    published = publish(host.repo, "r1")
+    retained = retain(make_run(host.runs, "r2") / "run-record.json", "r2")
+    _snapshot(host, cache)
+    os.link(published / "manifest.json", tmp_path / "backup-manifest.json")
+    os.link(retained, tmp_path / "backup-run-record.json")
+    _, warm = _snapshot(host, cache)
+    _, fresh = _snapshot(host, tmp_path / "fresh-cache")
+    assert warm.counts.finished_total == fresh.counts.finished_total == 0
+    assert [v.run.reasons for v in warm.running] == [v.run.reasons for v in fresh.running]
+    assert [v.run.reasons for v in warm.running] == [("unreadable_record",)]
+
+
+def _published_entry(cache: Path) -> tuple[dict, dict, list]:
+    header, payload = _cached_document(cache)
+    [entry] = [e for e in payload["history"] if e[3] is not None]
+    path, key, _state, summary = entry
+    return header, payload, [path, key, summary]
+
+
+def test_a_published_verdict_must_carry_its_directorys_identity(tmp_path):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    _snapshot(host, cache)
+    header, payload, entry = _published_entry(cache)
+    payload["records"]["published"] = [entry]
+    _write_document(cache, header, payload)
+    assert list(MonitorCache(cache).load().payload["records"]["published"]) == [Path(entry[0])]
+    for field, value in (("run_id", "r2"), ("candidate_hash", "f" * 64)):
+        crafted = [entry[0], entry[1], {**entry[2], field: value}]
+        payload["records"]["published"] = [crafted]
+        _write_document(cache, header, payload)
+        assert MonitorCache(cache).load().payload["records"]["published"] == {}, field
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("run_id", "../escape"), ("candidate_hash", "not-a-hash"), ("recovery_of", "a/b")],
+)
+def test_a_retained_verdict_with_identifiers_no_record_holds_is_dropped(tmp_path, field, value):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    retain(make_run(host.runs, "r1") / "run-record.json", "r1")
+    _snapshot(host, cache)
+    header, payload = _cached_document(cache)
+    [entry] = payload["records"]["retained"]
+    assert MonitorCache(cache).load().payload["records"]["retained"]
+    entry[2][field] = value
+    _write_document(cache, header, payload)
+    assert MonitorCache(cache).load().payload["records"]["retained"] == {}
+
+
+def test_a_relative_results_repo_reuses_the_cache(tmp_path, reads, monkeypatch):
+    host = Host(tmp_path)
+    publish(host.repo, "r1")
+    monkeypatch.chdir(tmp_path)
+
+    def snapshot():
+        monitor = Monitor(
+            given={
+                "runs_dir": "runs",
+                "results_repo": "repo",
+                "state_root": host.state,
+                "bench_root": Path(__file__).resolve().parents[1],
+            },
+            environ=host.environ,
+            docker=lambda: ([], None),
+            proc_locks=host.locks,
+            clock=lambda: host.now,
+            follow_output=False,
+            persist_cache=True,
+            cache_dir=Path("cache"),
+        )
+        try:
+            return monitor.snapshot()
+        finally:
+            monitor.close()
+
+    first = snapshot()
+    reads.clear()
+    second = snapshot()
+    assert _record_reads(reads) == [], "the second call reads no record file again"
+    assert second.counts == first.counts and first.counts.finished_total == 1
+
+
+def test_a_newer_generation_that_fails_to_read_is_never_overwritten(tmp_path, monkeypatch):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    _snapshot(host, cache)
+    long_lived = _monitor(host, cache)
+    long_lived.snapshot()
+    _snapshot(host, cache, rebuild_cache=True)
+    rebuilt = MonitorCache(cache).current_generation()
+    publish(host.repo, "r2")
+    original, failed = disk_cache._read_regular_at, []
+
+    def flaky(directory, name, limit):
+        if not failed:
+            failed.append(name)
+            raise OSError(errno.EIO, "Input/output error")
+        return original(directory, name, limit)
+
+    monkeypatch.setattr(disk_cache, "_read_regular_at", flaky)
+    long_lived.history(refresh=True)
+    long_lived.snapshot()
+    assert failed, "the adoption read failed once"
+    assert MonitorCache(cache).current_generation() == rebuilt, "the rebuild stays on disk"
+    assert "could not be read" in long_lived.cache_error
+    long_lived.history(refresh=True)
+    long_lived.snapshot()
+    long_lived.close()
+    assert MonitorCache(cache).current_generation() == rebuilt
+    assert long_lived.cache_error is None
+
+
+def _scoring_monitor(host: Host, bench: Path, cache: Path) -> Monitor:
+    return Monitor(
+        given={
+            "runs_dir": host.runs,
+            "results_repo": host.repo,
+            "state_root": host.state,
+            "bench_root": bench,
+        },
+        environ=host.environ,
+        docker=lambda: ([], None),
+        proc_locks=host.locks,
+        clock=lambda: host.now,
+        follow_output=False,
+        persist_cache=True,
+        cache_dir=cache,
+    )
+
+
+def _scoring_checkout(tmp_path: Path) -> Path:
+    bench = tmp_path / "bench"
+    scoring = bench / "benchmarks" / "hob-medium"
+    scoring.mkdir(parents=True)
+    for name in (*SCORING_FILES, "config.json"):
+        (scoring / name).parent.mkdir(parents=True, exist_ok=True)
+        (scoring / name).write_text("{}")
+    return bench
+
+
+def test_a_net_card_score_follows_its_targets_and_its_benchmarks_availability(
+    tmp_path, monkeypatch
+):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    bench = _scoring_checkout(tmp_path)
+    targets, available, derived = ["fdn_142"], [True], []
+
+    def scoring_targets(root, benchmark):
+        if not available[0]:
+            raise FileNotFoundError("workspace")
+        return bench / "benchmarks" / benchmark, tuple(targets)
+
+    def scoring_data(root, benchmark):
+        return scoring_targets(root, benchmark)[1]
+
+    monkeypatch.setattr(history, "benchmark_scoring_targets", scoring_targets)
+    monkeypatch.setattr(history, "benchmark_scoring_data", scoring_data)
+    monkeypatch.setattr(history, "record_grade", lambda manifest, scores: {})
+    monkeypatch.setattr(
+        history,
+        "derive",
+        lambda grade, data: derived.append(data) or {"available": False, "reason": data[0]},
+    )
+
+    def net_cards():
+        monitor = _scoring_monitor(host, bench, cache)
+        try:
+            monitor.snapshot()
+            return [run.net_card for run in monitor.history()]
+        finally:
+            monitor.close()
+
+    assert net_cards() == [{"available": False, "reason": "fdn_142"}]
+    assert net_cards() == [{"available": False, "reason": "fdn_142"}] and len(derived) == 1
+    targets[0] = "fdn_0142"  # an audited card directory appeared, renaming the target
+    assert net_cards() == [{"available": False, "reason": "fdn_0142"}]
+    available[0] = False  # the checkout lost its workspace: a fresh store shows no score
+    assert net_cards() == [None]
+
+
+def test_the_cache_never_follows_a_link_out_of_the_state_root(tmp_path):
+    host = Host(tmp_path)
+    publish(host.repo, "r1")
+    outside = tmp_path / "outside"
+    (outside / "monitor").mkdir(parents=True)
+    stale = outside / "monitor" / f"{disk_cache.TEMP_PREFIX}old.tmp"
+    stale.write_text("kept")
+    os.utime(stale, (time.time() - 7200, time.time() - 7200))
+    (outside / "monitor" / CACHE_FILE).write_text("not ours")
+    (host.state / "cache").symlink_to(outside)
+    before = sorted((p.name, p.read_bytes()) for p in (outside / "monitor").iterdir())
+    monitor = Monitor(
+        given={"runs_dir": host.runs, "results_repo": host.repo, "state_root": host.state},
+        environ=host.environ,
+        docker=lambda: ([], None),
+        proc_locks=host.locks,
+        clock=lambda: host.now,
+        follow_output=False,
+        persist_cache=True,
+    )
+    try:
+        monitor.snapshot()
+        assert "link" in monitor.cache_error
+    finally:
+        monitor.close()
+    after = sorted((p.name, p.read_bytes()) for p in (outside / "monitor").iterdir())
+    assert after == before, "nothing outside the state root is written, replaced or removed"
+
+
+def test_the_payload_is_encoded_only_by_the_writer_that_will_write_it(tmp_path, monkeypatch):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    _snapshot(host, cache)
+    encoded = []
+    original = disk_cache._encode_payload
+    monkeypatch.setattr(
+        disk_cache, "_encode_payload", lambda payload: encoded.append(1) or original(payload)
+    )
+    publish(host.repo, "r2")
+    descriptor = os.open(cache / LOCK_FILE, os.O_RDWR)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        monitor, _ = _snapshot(host, cache)
+        assert "is held by another writer" in monitor.cache_error
+        assert encoded == [], "a writer that cannot take the lock encodes nothing"
+    finally:
+        os.close(descriptor)
+    _snapshot(host, cache)
+    assert encoded == [1]
