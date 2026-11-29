@@ -27,7 +27,7 @@ The `tests.py` files a coding agent writes during a Tested Mode run — one per 
 
 _Avoid_: "benchmark tests" (ambiguous — "benchmark" already names Run/Tier/Mode, and Audited Tests also serve the benchmark), "candidate tests" (reserve for promotion candidates mined from Agent Tests), "harvested tests" (Harvested Results is the post-harvest dataset; pre-harvest these are Agent Tests)
 
-**Agent Turn**
+**Agent Turn** *(run data)*
 
 One model response or one tool call made during a Benchmark Run, including descendant-agent work.
 The total combines both kinds of event; response and tool-call counts remain separately observable (grilling 2026-09-26).
@@ -214,7 +214,7 @@ _Avoid_: "regression" for the failure
 
 **Collection Window** *(operations)*
 
-The span of time, from its opening to its closing, in which a Campaign collects runs; a run on the Campaign's Settings Key belongs to it only when it started inside the window (grilling 2026-11-29).
+The span of time in which a Campaign collects runs, including its opening and excluding its closing; a run on the Campaign's Settings Key belongs to it only when its recorded execution start (else its run date) falls inside the window (grilling 2026-11-29).
 _Avoid_: "batch window"
 
 **Combined Regression** *(retired — grilling 2026-10-14)*
@@ -369,10 +369,12 @@ _Avoid_: "server slot" and "model-server slot" (llama-server's own `-np` slots a
 
 **Grade** *(run data)*
 
-The per-test outcomes of one Benchmark Run on one set of grading inputs; the Run Record holds the grade the bench made at the run's end, and a Regrade adds another (grilling 2026-11-29).
+The per-test outcomes of one Benchmark Run on one set of grading inputs (grilling 2026-11-29).
+The Run Record holds the Grade the bench made at the run's end, or none when grading failed; a Regrade adds another.
+A Campaign counts a run as graded only by the Grade in its own Run Record, so no Study's choice of grading inputs changes what a Campaign collects.
 _Avoid_: "score" for the outcomes (a score, such as the Net Card Score, is derived from a Grade)
 
-**Grader Container**
+**Grader Container** *(operations)*
 
 The network-less, bench-owned container in which every grading pass and engine-viability probe runs the candidate's code, so candidate code never executes on the benchmark host.
 It protects the host, not the integrity of the candidate's own score.
@@ -508,14 +510,14 @@ An unmodified Workspace scores 0 and the Known-Best Workspace with the Test Orac
 
 _Avoid_: "overall score", the target-card test pass rate as the headline
 
-**Output Snapshot**
+**Output Snapshot** *(run data)*
 
 A periodic runner-retained copy of the Workspace during a Benchmark Run, used as progress evidence and a possible fallback for grading.
 Karn retains copies with content digests and capture times under the [Karn Benchmark Contract](docs/specs/KARN-BENCHMARK-CONTRACT.md#operator-entrypoints-and-records); historical image runs stored snapshots as host-side Git commits.
 
 _Avoid_: "checkpoint" (overloaded with spec checkpoints), "progress log" (that's `progress.jsonl`)
 
-**Pipeline Validation Run**
+**Pipeline Validation Run** *(operations)*
 
 A benchmark run whose purpose is to validate that the orchestration pipeline works end-to-end (workspace staging, container launch, result harvesting, evaluation). Not intended to produce meaningful scores — audited tests are not required. Precedes scored benchmark runs.
 
@@ -578,9 +580,10 @@ They may be wrong, including by encoding a Known Defect; a good agent fixes a te
 
 _Avoid_: "visible tests" (informal), "staged tests" (informal)
 
-**Regrade** *(analysis)*
+**Regrade** *(run data)*
 
-A Grade of an existing Benchmark Run on other grading inputs, published beside the Run Record and never in it.
+A Grade of an existing Benchmark Run made after it, on any grading inputs including its original ones, published beside the Run Record and never in it.
+Choosing which inputs a Study reads its grades on, and re-scoring it onto them, is analysis; the published Regrade itself is run data.
 _Avoid_: "rerun" (a Regrade never runs the model again)
 
 **Replay Validation**
@@ -666,7 +669,7 @@ _Avoid_: "fuzzed engine", "fuzzing" (fuzzing names random-input testing), "plant
 
 **Settings Key** *(operations)*
 
-The settings that make runs the same for a Campaign: the same Candidate Hash, benchmark workspace and budget (grilling 2026-11-29).
+The settings that make runs the same for a Campaign: the same recorded Candidate Hash (as stored in each Run Record, whatever identity scheme produced it), benchmark workspace digest and budget (grilling 2026-11-29).
 _Avoid_: "config"
 
 **Simulated Benchmark**
@@ -781,7 +784,7 @@ Historical image runs wrote `prompt.md` and `run_manifest.json` into the Workspa
 
 _Avoid_: "working directory", "sandbox", "per-card workspace" (deprecated — workspace is per-run), "staged from scratch" (deprecated — workspace is a pre-built directory copied wholesale)
 
-**Workspace Archive**
+**Workspace Archive** *(run data)*
 
 The graded Workspace copy of a Run Record, kept in the Results Repo as a diff from its benchmark input's staged baseline, so any host can rebuild and re-grade it.
 
@@ -822,7 +825,7 @@ _Avoid_: "persistent engine" (deprecated — implied per-card sequential accumul
 - A Campaign has one Settings Key and one Collection Window; Collection Windows of one Settings Key never overlap, and at most one is open.
 - A Campaign belongs to at most one Sweep, and may serve any number of Studies; a Campaign never names a Cohort or a Study.
 - A Study has any number of Arms; an Arm draws its runs from Campaigns or from the Study's members by another rule.
-- A Benchmark Run has one Grade in its Run Record and any number of Regrades, at most one per set of grading inputs.
+- A Benchmark Run has at most one Grade in its Run Record (none when grading failed) and any number of Regrades, at most one per set of grading inputs.
 - Filesystem checks (does the file exist, does it differ from the template?) are the source of truth for agent output. Exit codes, stdout, and thinking traces are diagnostics only.
 - `run_summary.json` is automatically generated after evaluation by aggregating per-card `result.json` files. The aggregator is a pure, idempotent function.
 - The runner does NOT orchestrate test iteration — the agent self-manages. The runner stages, launches, harvests, evaluates.

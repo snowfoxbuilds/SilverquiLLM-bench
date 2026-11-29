@@ -4,7 +4,7 @@ Last updated: 2026-11-16
 
 # Run Monitoring
 
-`silverquillm top` is a terminal monitor over this host's live Benchmark Runs, the batch queue, the Login Pools, and the Results Repo's history; the only things it changes are the Login Pools' slots and the GPU Slots' Cooldown Schedules, when the operator asks.
+`silverquillm top` is a terminal monitor over this host's live Benchmark Runs, the batch queue, the Login Pools, and the Results Repo's history; the only things it changes are the Login Pools' slots and the GPU Slots' Cooldown Schedules, when the operator asks, and, on its own, its Monitor Snapshot and Monitor Cache.
 
 ## Context
 
@@ -41,16 +41,17 @@ Nothing writes the file while no dashboard is open, so it ages; a reader judges 
 A failed write (the mount is gone, the disk is full) shows once in the dashboard's error line and never stops polling.
 
 A cold `top --json` reuses the **Monitor Cache**, so it costs what a warm poll does and several callers on one host never multiply the work (grilling 2026-11-29, #259).
-The cache holds what the poll derives from files: validated retained and published records, the Results Repo history and its grades and Net Card Scores, and the weekly-usage accounting; each entry is keyed by its files' identity (inode, modification time, size), the bench's code and schema version, and for a Net Card Score the scoring data's state, so a call stats every file and re-reads only those that changed.
+The cache holds what the poll derives from files: validated retained and published records, the Results Repo history and its grades and Net Card Scores, and the weekly-usage accounting's inputs (timestamped usage readings and spend, never a computed percentage, which each poll derives from its own time and the configured rate, so a reset shows even when no file changed); each entry is keyed by its files' identity (inode, modification time, size), the bench's code and schema version, and for a Net Card Score the scoring data's state, so a call stats every file and re-reads only those that changed.
 What only the moment can say is read fresh on every call: Docker, the lock table, Login Profiles, GPU Slots, and a running Claude container's recent log.
 The cache lives under the state root; one process writes it at a time, and a writer that cannot take the lock reads the cache and leaves it as it is.
 Opening the dashboard rebuilds the cache from nothing, as `top --json --rebuild-cache` does, so a stale entry never outlives a restart: the rebuild writes a new generation and swaps it in whole, other callers keep the old one until then, and the dashboard shows a loading state meanwhile.
+The dashboard shows a loading state until its first snapshot arrives; when a poll fails, it shows the failure and its message in a visible error row, keeps the last good view and keeps polling, and clears the row on the next successful poll (#259).
 A cold `top --json` on a host with about 1,300 run directories and 3,000 published records takes under 5 seconds, and its document equals the one a rebuild would give.
 The operator procedure that uses this document is in the Results Repo runbook (`runbook/monitoring-and-recovery.md`, snowfoxbuilds/bench-results#20).
 
 The monitor is read-only except for the Login Pools' slots, the GPU Slots' Cooldown Schedules, its Monitor Snapshot and its Monitor Cache (grilling 2026-10-07, 2026-11-04, 2026-11-18, 2026-11-29).
 It never stops or recovers a run except to settle a slot's pending login before signing that slot in, edits a Batch, or fetches or pulls the Results Repo, and it takes no lock a runner or the scheduler takes except a slot's own, the way `silverquillm login` does.
-Every write is one the operator asks for with a key in the LOGINS pane or the [capacity view](#capacity-view) and goes through the same code as the matching `silverquillm login` or `silverquillm gpu` subcommand, only for an enrolled Login Profile or a GPU Slot:
+Besides its Monitor Snapshot and Monitor Cache, which it writes on its own, every write is one the operator asks for with a key in the LOGINS pane or the [capacity view](#capacity-view) and goes through the same code as the matching `silverquillm login` or `silverquillm gpu` subcommand, only for an enrolled Login Profile or a GPU Slot:
 
 - adding, changing or removing a Cooldown (2026-10-08; schedule grilling 2026-11-18), which touches nothing else of the slot (not its stored login, its lock, or a run holding it);
 - setting or clearing a Login Profile's Usage Limit, which checks the limit at once ([Karn Benchmark Contract](KARN-BENCHMARK-CONTRACT.md#subscription-authentication)) (grilling 2026-11-18);
