@@ -387,6 +387,27 @@ class HistoryStore:
         self._exclusions: dict[str, str] = {}
         self._exclusions_key: tuple | None = None
         self.exclusion_error: str | None = None
+        self.changed = False
+        """A summary was added, replaced or dropped since the Monitor Cache last saved them."""
+
+    def export(self) -> dict:
+        """The summaries with their keys, for the Monitor Cache."""
+        return dict(self._cache)
+
+    def adopt(self, exported: object) -> None:
+        """Take summaries a Monitor Cache kept; an entry of the wrong shape is left out."""
+        exported = exported if isinstance(exported, dict) else {}
+        self._cache = {
+            path: entry
+            for path, entry in exported.items()
+            if isinstance(path, Path)
+            and isinstance(entry, tuple)
+            and len(entry) == 3
+            and isinstance(entry[0], tuple)
+            and (entry[1] is None or isinstance(entry[1], tuple))
+            and (entry[2] is None or isinstance(entry[2], RunSummary))
+        }
+        self.changed = False
 
     def _record_dirs(self) -> list[Path]:
         results = self.results_repo / "results"
@@ -471,16 +492,18 @@ class HistoryStore:
         seen, summaries = set(), []
         for run_dir in self._record_dirs():
             manifest, scores = run_dir / "manifest.json", run_dir / "scores.json"
-            key = (_state(manifest), _state(scores))
+            key = (file_identity(manifest), file_identity(scores))
             seen.add(run_dir)
             cached = self._cache.get(run_dir)
             if cached is None or cached[0] != key or cached[1] != self._scoring_for(cached[2])[0]:
                 cached = self._summary(key, manifest, scores, run_dir)
                 self._cache[run_dir] = cached
+                self.changed = True
             if cached[2] is not None:
                 summaries.append(cached[2])
         for gone in set(self._cache) - seen:
             del self._cache[gone]
+            self.changed = True
         result = [
             _with_exclusion(summary, self._exclusions.get(summary.run_id)) for summary in summaries
         ]

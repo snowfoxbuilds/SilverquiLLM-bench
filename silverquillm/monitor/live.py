@@ -106,6 +106,19 @@ class RecordCache:
     _retained: dict[Path, tuple[tuple, RunSummary | None]] = field(default_factory=dict)
     _published: dict[Path, tuple[tuple, RunSummary | None]] = field(default_factory=dict)
     _applicable: dict[Path, RunSummary] = field(default_factory=dict)
+    changed: bool = False
+    """A verdict was added or dropped since the Monitor Cache last saved these."""
+
+    def export(self) -> dict:
+        """The verdicts, for the Monitor Cache."""
+        return {"retained": dict(self._retained), "published": dict(self._published)}
+
+    def adopt(self, exported: object) -> None:
+        """Take verdicts a Monitor Cache kept; an entry of the wrong shape is left out."""
+        exported = exported if isinstance(exported, dict) else {}
+        self._retained = _verdicts(exported.get("retained"))
+        self._published = _verdicts(exported.get("published"))
+        self.changed = False
 
     def begin(self) -> None:
         """Start a pass; ``applicable_records`` then lists only what this pass selected."""
@@ -115,7 +128,8 @@ class RecordCache:
         """The retained record at ``path``, None when absent, or ``UNREADABLE``."""
         key = file_identity(path)
         if key is None:
-            self._retained.pop(path, None)
+            if self._retained.pop(path, None) is not None:
+                self.changed = True
             return None
         cached = self._retained.get(path)
         if cached is None or cached[0] != key:
@@ -123,6 +137,7 @@ class RecordCache:
             summary = validated_summary(document.get("manifest"), document.get("scores"), path)
             cached = (key, summary)
             self._retained[path] = cached
+            self.changed = True
         return cached[1] if cached[1] is not None else UNREADABLE
 
     def published(self, directory: Path) -> RunSummary | str | None:
@@ -131,7 +146,8 @@ class RecordCache:
         As ``read_record`` requires, its identity must match the directory it is stored in.
         """
         if os.path.islink(directory) or not os.path.isdir(directory):
-            self._published.pop(directory, None)
+            if self._published.pop(directory, None) is not None:
+                self.changed = True
             return None
         manifest, scores = directory / "manifest.json", directory / "scores.json"
         key = (file_identity(manifest), file_identity(scores))
@@ -139,6 +155,7 @@ class RecordCache:
         if cached is None or cached[0] != key:
             cached = (key, _published_summary(directory, read_json(manifest), read_json(scores)))
             self._published[directory] = cached
+            self.changed = True
         return cached[1] if cached[1] is not None else UNREADABLE
 
     def prime_published(
@@ -149,6 +166,7 @@ class RecordCache:
         cached = self._published.get(directory)
         if cached is None or cached[0] != key:
             self._published[directory] = (key, _published_summary(directory, manifest, scores))
+            self.changed = True
 
     def select(self, run_dir: Path, record: RunSummary | None) -> None:
         if record is not None:
@@ -162,6 +180,20 @@ class RecordCache:
     def applicable_by_run(self) -> dict[str, RunSummary]:
         """``applicable_records`` keyed by the run directory's name, the execution's run id."""
         return {run_dir.name: record for run_dir, record in self._applicable.items()}
+
+
+def _verdicts(value: object) -> dict[Path, tuple[tuple, RunSummary | None]]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        path: entry
+        for path, entry in value.items()
+        if isinstance(path, Path)
+        and isinstance(entry, tuple)
+        and len(entry) == 2
+        and isinstance(entry[0], tuple)
+        and (entry[1] is None or isinstance(entry[1], RunSummary))
+    }
 
 
 @dataclass(frozen=True)

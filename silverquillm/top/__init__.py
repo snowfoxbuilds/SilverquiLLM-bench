@@ -55,7 +55,12 @@ def launch(
     from .app import build_app
     from .theme import theme_named
 
-    monitor = Monitor(given={key: value for key, value in given.items() if value is not None})
+    # Opening the dashboard rebuilds the Monitor Cache, so no stale entry outlives a restart.
+    monitor = Monitor(
+        given={key: value for key, value in given.items() if value is not None},
+        persist_cache=True,
+        rebuild_cache=True,
+    )
     app = None
     try:
         look, notice = theme_named(monitor.config.theme, no_flair=no_flair)
@@ -79,16 +84,29 @@ def launch(
 
 
 def print_snapshot(
-    given: Mapping[str, Path | None], *, stdout: TextIO | None = None, **monitor_options
+    given: Mapping[str, Path | None],
+    *,
+    stdout: TextIO | None = None,
+    rebuild_cache: bool = False,
+    **monitor_options,
 ) -> int:
-    """Write one snapshot of what the monitor shows as JSON; needs no terminal or extra."""
+    """Write one snapshot of what the monitor shows as JSON; needs no terminal or extra.
+
+    It reads and updates the Monitor Cache; ``rebuild_cache`` starts from nothing and
+    replaces the cache's generation instead."""
     from silverquillm.monitor import Monitor
     from silverquillm.monitor.headless import snapshot_text
 
     stdout = stdout or sys.stdout
     monitor = Monitor(
         given={key: value for key, value in given.items() if value is not None},
-        **{"follow_output": False, "sample_usage": True, **monitor_options},
+        **{
+            "follow_output": False,
+            "sample_usage": True,
+            "persist_cache": True,
+            "rebuild_cache": rebuild_cache,
+            **monitor_options,
+        },
     )
     try:
         text = snapshot_text(monitor.snapshot())

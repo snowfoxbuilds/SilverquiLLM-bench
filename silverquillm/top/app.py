@@ -88,10 +88,17 @@ class Fetched:
     detail: object
 
 
+@dataclass(frozen=True)
+class Failed:
+    """A job's read raised; ``message`` says what went wrong."""
+
+    message: str
+
+
 class JobDone(Message):
     """Every started job posts exactly one of these, whether it read, skipped or failed."""
 
-    def __init__(self, kind: str, job: int, result: Polled | Fetched | None) -> None:
+    def __init__(self, kind: str, job: int, result: Polled | Fetched | Failed | None) -> None:
         super().__init__()
         self.kind, self.job, self.result = kind, job, result
 
@@ -144,6 +151,8 @@ class MonitorApp(App):
         self.clock = clock
         self.snapshot_writer = snapshot_writer
         self.snapshot_error: str | None = None
+        self.poll_error: str | None = None
+        """Why the last poll failed, until one succeeds."""
         self.snapshot: MonitorSnapshot | None = None
         self.runs: list[RunSummary] = []
         # Serialises monitor calls between the poll and details workers.
@@ -237,8 +246,8 @@ class MonitorApp(App):
         try:
             if not self._shutting_down:
                 result = work()
-        except Exception:  # noqa: BLE001 - a failed read frees its slot like any other
-            result = None
+        except Exception as error:  # noqa: BLE001 - a failed read frees its slot like any other
+            result = Failed(str(error) or type(error).__name__)
         finally:
             try:
                 self.post_message(JobDone(kind, job, result))
@@ -262,8 +271,12 @@ class MonitorApp(App):
             return
         result = message.result
         if isinstance(result, Polled):
-            self.snapshot_error = result.snapshot_error
+            self.snapshot_error, self.poll_error = result.snapshot_error, None
             self._apply(result.snapshot, result.runs)
+        elif isinstance(result, Failed) and message.kind == "poll":
+            # The next poll still runs; the last good snapshot stays on screen meanwhile.
+            self.poll_error = result.message
+            self._draw_bars()
         elif isinstance(result, Fetched):
             self._fetched(result)
         self._resume(message.kind)
@@ -470,10 +483,14 @@ class MonitorApp(App):
         snapshot = self.snapshot
         clock = (snapshot.taken_at if snapshot else self.clock()).astimezone().strftime("%H:%M:%S")
         parts.append("  " + _tag(muted, f"refresh {self.interval:g}s · {clock}"))
+        if snapshot is None:
+            parts.append("  " + _tag(muted, f"{look.glyph('loading')} building the monitor cache"))
         if self.notice:
             parts.append("  " + _tag(look.style("warn"), escape(self.notice)))
         if self.snapshot_error:
             parts.append("  " + _tag(look.style("bad"), escape(self.snapshot_error)))
+        if self.poll_error:
+            parts.append("  " + _tag(look.style("bad"), escape(f"poll failed: {self.poll_error}")))
         self.query_one("#topbar", Static).update("".join(parts))
         profiles = isinstance(self.focused, PoolPanel)
         hints = {

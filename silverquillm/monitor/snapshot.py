@@ -34,6 +34,7 @@ from silverquillm.karn.provenance import host_label as resolve_host_label
 from .containers import RUN_CONTAINER_PREFIX, RunContainer, run_containers
 from .costs import ProvisionalCost
 from .details import RecordDetail, WorkspaceView, record_detail, workspace_view
+from .disk_cache import MonitorCache, new_generation
 from .estimates import WEEK, WeeklyUsage, estimated_percent
 from .gpus import GpuSlotStatus, OrphanedSchedule, gpu_slot_statuses, orphaned_gpu_schedules
 from .history import (
@@ -210,6 +211,12 @@ class Monitor:
     gpu_reader: Callable[[], GpuReading] | None = None
     """Reads ``nvidia-smi``; by default as one of the host's probes, honouring an in-flight one
     without recording its own, since the monitor writes nothing."""
+    persist_cache: bool = False
+    """Keep what the poll derives from files in the Monitor Cache under the state root."""
+    rebuild_cache: bool = False
+    """Start from an empty cache and replace the Monitor Cache's generation with this one."""
+    cache_dir: Path | None = None
+    """Where the Monitor Cache lives instead of ``<state_root>/cache/monitor``."""
 
     def __post_init__(self):
         self._config_error: str | None = None
@@ -234,6 +241,52 @@ class Monitor:
         self._observed: dict[tuple[str, str], UsageReading] = {}
         self._repo = RepoFreshness(None, None)
         self._stopping = False
+        self._disk: MonitorCache | None = None
+        self._generation: str | None = None
+        self._force_save = False
+        if self.persist_cache:
+            self._open_cache()
+
+    def _open_cache(self) -> None:
+        state_root = self.path("state_root")
+        directory = self.cache_dir or (state_root / "cache" / "monitor" if state_root else None)
+        if directory is None:
+            return
+        self._disk = MonitorCache(directory)
+        if self.rebuild_cache:
+            self._generation, self._force_save = new_generation(), True
+            return
+        self._adopt(self._disk.load())
+
+    def _adopt(self, loaded) -> None:
+        if loaded is None:
+            return
+        self._generation = loaded.generation
+        self._records.adopt(loaded.payload.get("records"))
+        self.history_store.adopt(loaded.payload.get("history"))
+
+    def _save_cache(self) -> None:
+        """Keep what this poll derived, once something changed; a rebuild always writes."""
+        disk = self._disk
+        if disk is None:
+            return
+        if not (self._force_save or self._records.changed or self.history_store.changed):
+            return
+        payload = {"records": self._records.export(), "history": self.history_store.export()}
+        generation = self._generation or new_generation()
+        outcome = disk.save(
+            payload,
+            generation,
+            expected=self._generation,
+            force=self._force_save,
+            wait=5.0 if self._force_save else 0.0,
+        )
+        if outcome == "written":
+            self._generation, self._force_save = generation, False
+            self._records.changed = self.history_store.changed = False
+        elif outcome == "adopt":
+            # A rebuild elsewhere replaced the generation: it wins over what this one kept.
+            self._adopt(disk.load())
 
     def _resolve(self) -> dict[str, ResolvedLocation]:
         try:
@@ -479,7 +532,7 @@ class Monitor:
             finished_recent=sum(1 for run in history if run.run_date and run.run_date >= recent),
             finished_total=len(history),
         )
-        return MonitorSnapshot(
+        snapshot = MonitorSnapshot(
             taken_at=now,
             locations=self.locations,
             config_file=self.config.path,
@@ -503,6 +556,8 @@ class Monitor:
             ),
             max_live_runs=self.config.max_live_runs,
         )
+        self._save_cache()
+        return snapshot
 
     def _read_gpus(self) -> GpuReading:
         if self.gpu_reader is not None:

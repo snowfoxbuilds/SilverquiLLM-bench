@@ -46,6 +46,9 @@ The cache holds what the poll derives from files: validated retained and publish
 What only the moment can say is read fresh on every call: Docker, the lock table, Login Profiles, GPU Slots, and a running Claude container's recent log.
 The cache lives under the state root; one process writes it at a time, and a writer that cannot take the lock reads the cache and leaves it as it is.
 Opening the dashboard rebuilds the cache from nothing, as `top --json --rebuild-cache` does, so a stale entry never outlives a restart: the rebuild writes a new generation and swaps it in whole, other callers keep the old one until then, and the dashboard shows a loading state meanwhile.
+The cache keeps the inputs of every figure, never a figure the moment decides: a weekly percentage is computed at each poll from the readings and spend the cache holds, so a window's reset shows with every file unchanged.
+The cache is the file `<state_root>/cache/monitor/monitor-cache.pickle`, and a file written by other code, or naming any value outside the summaries' own types, reads as an empty cache.
+A poll that fails shows its message in the dashboard's top bar, the last good snapshot stays on screen, and the next successful poll clears it.
 A cold `top --json` on a host with about 1,300 run directories and 3,000 published records takes under 5 seconds, and its document equals the one a rebuild would give.
 The operator procedure that uses this document is in the Results Repo runbook (`runbook/monitoring-and-recovery.md`, snowfoxbuilds/bench-results#20).
 
