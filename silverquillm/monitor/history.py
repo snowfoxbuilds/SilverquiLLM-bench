@@ -376,8 +376,8 @@ class HistoryStore:
         on_read: Callable[[Path, tuple, Any, Any, RunSummary], None] | None = None,
     ):
         self.on_read = on_read
-        """Called with each record's directory, its files' identities before reading, its two
-        documents and its summary, whenever this store reads them."""
+        """Called with each record's directory, its files' identities (the cache key, taken
+        before reading), its two documents and its summary, whenever this store reads them."""
         self.results_repo = Path(results_repo) if results_repo is not None else None
         self.bench_root = Path(bench_root) if bench_root is not None else None
         self._cache: dict[Path, tuple[tuple, tuple | None, RunSummary | None]] = {}
@@ -448,11 +448,10 @@ class HistoryStore:
         return cached
 
     def _summary(self, key: tuple, manifest: Path, scores: Path, run_dir: Path) -> tuple:
-        identity = (file_identity(manifest), file_identity(scores)) if self.on_read else None
         manifest_document, scores_document = read_json(manifest), read_json(scores)
         summary = summarize(manifest_document, scores_document, run_dir)
         if self.on_read is not None and summary is not None:
-            self.on_read(run_dir, identity, manifest_document, scores_document, summary)
+            self.on_read(run_dir, key, manifest_document, scores_document, summary)
         state, data = self._scoring_for(summary)
         if summary is not None and data is not None:
             try:
@@ -471,7 +470,7 @@ class HistoryStore:
         seen, summaries = set(), []
         for run_dir in self._record_dirs():
             manifest, scores = run_dir / "manifest.json", run_dir / "scores.json"
-            key = (_state(manifest), _state(scores))
+            key = (file_identity(manifest), file_identity(scores))
             seen.add(run_dir)
             cached = self._cache.get(run_dir)
             if cached is None or cached[0] != key or cached[1] != self._scoring_for(cached[2])[0]:

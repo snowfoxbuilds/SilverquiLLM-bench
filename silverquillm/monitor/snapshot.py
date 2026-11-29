@@ -448,11 +448,14 @@ class Monitor:
         )
 
     def snapshot(self) -> MonitorSnapshot:
+        # First, and before any sample of the host: a cold scan takes long, and a run launched
+        # during it must be sampled with its container and lock, not found on disk without them.
+        # Its reads also judge this host's published records.
+        history = self.history()
         now = self.clock()
         containers, docker_error = self.docker()
         held = held_locks(self.proc_locks)
         profiles = login_profiles(self.path("state_root"), held, now=now)
-        history = self.history()  # first, so its reads judge this host's published records
         runs = live_runs(
             self.path("runs_dir"),
             containers,

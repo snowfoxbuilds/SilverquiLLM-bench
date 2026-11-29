@@ -87,6 +87,7 @@ Screen {{ background: {c("background")}; color: {c("text")}; overflow: hidden; }
 #switcher {{ height: 1fr; }}
 #dashboard, #history, #details, #capacity {{ height: 1fr; }}
 #topbar {{ height: 1; background: {c("bar")}; color: {c("text")}; }}
+#snapshot-error {{ height: auto; display: none; background: {c("bar")}; padding: 0 1; }}
 #keys {{ height: 1; background: {c("bar")}; color: {c("muted")}; }}
 .pane {{
     border: {self.border} {c("border")};

@@ -20,6 +20,9 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
 MAX_DOCUMENT = 1024 * 1024
+MAX_CACHED_INPUT = 64 * 1024
+"""The largest input a verdict cache keys on: a cache key is the whole input, so a larger one
+is judged afresh rather than retained."""
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 # The Construct Definition versions intake accepts, each with its Run Record identity
 # scheme. Karn emits only v5; v4 build outputs and Run Records stay readable.
@@ -140,14 +143,22 @@ def _definition_validator(version: int) -> Draft202012Validator:
     return Draft202012Validator(schema)
 
 
-@lru_cache(maxsize=4096)
-def _payload_schema_valid(schema: bytes) -> bool:
-    # Keyed by canonical bytes: definitions of one candidate repeat the same payload schemas.
+def _check_payload_schema(schema: bytes) -> bool:
     try:
         Draft202012Validator.check_schema(json.loads(schema))
     except SchemaError:
         return False
     return True
+
+
+# Keyed by canonical bytes: definitions of one candidate repeat the same payload schemas.
+_cached_payload_schema_valid = lru_cache(maxsize=4096)(_check_payload_schema)
+
+
+def _payload_schema_valid(schema: bytes) -> bool:
+    if len(schema) > MAX_CACHED_INPUT:
+        return _check_payload_schema(schema)
+    return _cached_payload_schema_valid(schema)
 
 
 def decode_definition(raw: bytes) -> dict:
