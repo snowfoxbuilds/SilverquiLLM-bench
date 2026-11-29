@@ -374,7 +374,7 @@ _Avoid_: "harvest" alone, "test dump"
 
 **Held Run**
 
-A Resumable Run whose latest Run Leg ended at a Provider Limit Stop or an interruption, kept unpublished and ungraded until the operator resumes it or settles it (grilling 2026-11-29; ADR-025).
+A Resumable Run whose latest Run Leg's workload ended at a Provider Limit Stop or an interruption, kept unpublished and ungraded until the operator resumes it or settles it (grilling 2026-11-29; ADR-025).
 It holds no Login Profile and no container; only the operator ends the hold, and settling grades its partial work.
 
 _Avoid_: "paused run" (pause is a dispatch mode of the queue), "pending run" (an unstarted Batch entry), "interrupted run" (the recorded outcome once a run is settled), "Needs recover" (a run nobody has confirmed stopped)
@@ -543,7 +543,7 @@ _Avoid_: "imported candidate", "registered candidate" (nothing is registered —
 **Provider Limit Stop**
 
 The ending of a Resumable Run's Run Leg at its subscription's own usage limit: the Recipe's runtime files end the native CLI at the first request the provider rejects and report the ending, with the limit's reset time when the CLI gave one (grilling 2026-11-29).
-It is a cause outside the candidate, so the run becomes a Held Run; a run that is not resumable never has one, and meets a usage limit as it always has.
+It is a cause outside the candidate, so the run becomes a Held Run; a run that is not resumable never has one, and meets a usage limit as it always has, and neither does a candidate with no subscription login.
 
 _Avoid_: "Usage Limit" (the operator's own ceiling on a Login Profile, which gates only new runs), "Cooldown" (the window the stop leaves on the Login Profile, until the limit resets), "Login Block" (a login that must be signed in again), "rate limit" (a provider's short-term throttle, which the CLI retries)
 
@@ -592,7 +592,8 @@ _Avoid_: "results dir" (the per-run `docker/<image>/results/` working output), "
 **Resumable Run**
 
 A Karn Benchmark Run launched with resuming turned on, by its Batch's `resumable` setting or a direct run's flag (grilling 2026-11-29; ADR-025).
-Only such a run is ever held; resuming is best-effort, and every other run behaves as if resuming did not exist.
+Only such a run is ever held, and only when its workload was cut short; resuming is best-effort, and every other run behaves as if resuming did not exist.
+Any candidate's run may be one; whether its image can continue a session is found out only when it is resumed.
 
 _Avoid_: implying it will resume (nothing promises that), "Held Run" (a Resumable Run that was actually cut short), "Multi-leg Run" (one that was actually resumed)
 
@@ -623,7 +624,8 @@ _Avoid_: "cost" for either component alone when the distinction matters
 **Run Leg**
 
 One uninterrupted stretch of a Karn Benchmark Run's execution, from a container's start to that container's ending (grilling 2026-11-29; ADR-025).
-Every run has at least one; a leg has its own telemetry, logs and Login Profile, and the run's budget counts only the time its legs ran.
+Every run has at least one; a leg has its own telemetry and logs, and its own Login Profile when the candidate has a login plugin, and the run's budget counts only the time its legs ran.
+A leg exists only once its container has started: a launch that never started one is no leg.
 
 _Avoid_: "Resume Leg" (an independent run of the historical lineage), "attempt", "session" (ambiguous), "retry"
 
@@ -786,7 +788,7 @@ _Avoid_: "persistent engine" (deprecated — implied per-card sequential accumul
 - A Login Profile or a GPU Slot has one Cooldown Schedule, which may hold any number of Cooldowns, overlapping or not; it takes no new run while any of them is in force for that run (grilling 2026-11-18).
 - A Login Profile has at most one Usage Limit, with a weekly ceiling and an optional Fable ceiling (grilling 2026-11-18).
 - A Login Profile is under at most one Login Block at a time, independent of its Cooldown Schedule.
-- A Karn Benchmark Run has one or more Run Legs and exactly one Run Record; each Run Leg uses exactly one Login Profile, and a later leg may use another profile of the same Login Pool (grilling 2026-11-29).
+- A Karn Benchmark Run has one or more Run Legs and exactly one Run Record; each Run Leg uses at most one Login Profile, none for a candidate with no login plugin, and a later leg may use another profile of the same Login Pool (grilling 2026-11-29).
 - Only a Resumable Run becomes a Held Run. A Held Run has no Run Record and holds no Login Profile; it becomes a Multi-leg Run when the operator resumes it, or ends `interrupted` when the operator settles it (grilling 2026-11-29).
 - A Batch holds ordered run specs; the scheduler dispatches them across free login slots, resolves each candidate's identity at run start, and records outcomes in its own state, never in the Batch.
 - A Benchmark Run belongs to exactly one Campaign and one default Cohort; a Campaign's runs all fall in one default Cohort.

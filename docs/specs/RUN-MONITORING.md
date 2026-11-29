@@ -23,7 +23,7 @@ Without a terminal, `top` draws nothing and points to `top --json`.
 `silverquillm top --json` prints one snapshot of what the dashboard shows as a JSON document and exits; it needs no terminal and no `monitor` extra, so an operating agent without a TTY sees the same facts (grilling 2026-10-14, #225).
 It is built from the same poll as the dashboard, so its stages follow [Run stages](#run-stages) exactly, and it is read-only like the monitor.
 The document (`schema_version` 1) has the host label, each resolved location and its source, the configuration, Docker and exclusion errors, the dispatch mode, the queue ledger's status (`none`, `ok` or `damaged`, with the error), and the dashboard counts.
-`runs` lists every live run with its stage and needs-recover reasons, a Held Run's cause, reset time and remaining budget (`held`), the number of Run Legs it has run, the Batch and entry that started it, benchmark, construct, Candidate Hash, model and effort, Login Profile, budget, start time and elapsed container time, its container, run directory, estimate, and Run Cost with its source (`run_cost_usd`, `run_cost_source`: `reported` or `estimated`, provisional until `cost_recorded`).
+`runs` lists every live run with its stage and needs-recover reasons, in the target design a Held Run's cause, reset time and remaining budget (`held`) and the number of Run Legs it has run, the Batch and entry that started it, benchmark, construct, Candidate Hash, model and effort, Login Profile, budget, start time and elapsed container time, its container, run directory, estimate, and Run Cost with its source (`run_cost_usd`, `run_cost_source`: `reported` or `estimated`, provisional until `cost_recorded`).
 `queue` lists every Batch in queue order with its status, the run ids it has started and its unstarted entries; the status uses `queue ls`'s strings (`pending`, `running`, `done`, `missing_state`, `ledger_damaged`, `unsupported_legacy_batch`, `error`) (grilling 2026-10-14).
 `logins` lists every Login Profile with one state word (`pending`, `blocked`, `unknown`, `busy`, `cooldown` or `free`, most blocking first), the pending run, its Login Block's reason and run, its Cooldown Schedule (`cooldowns`: each Cooldown's start, end, scope, source, set time and note; the state is `cooldown` only while one for every run is in force), its Usage Limit (`usage_limit`: `weekly_percent`, `fable_percent`, each null when unset), the run holding it, its Estimated Weekly Usage, and its Fable limit (`fable_usage_percent`, `fable_usage_estimated`, `fable_resets_at`, null until a reading of it has been seen) whatever model it runs.
 `gpu_slots` lists every GPU Slot with one state word (`held`, `unusable`, `busy`, `unknown` when the lock table cannot be read, or `free`, most blocking first), why no run can use it (`unusable`: the reason admission gives, `gpu_slot_unknown_gpu:…` or `model_server_lock_unusable: …`), why it is busy (`compute_process` or `memory_used`), its Cooldown Schedule (`cooldowns`, as for a Login Profile, each with `extend` when it is extended while used outside the bench and its `extensions`, and `cooldown_until` with the `cooldown_extensions` of the one in force that ends last; the state word `cooldown`, after `unusable`, while one is in force), the run holding it, and each of its GPUs' index, name, UUID and used and total memory from `nvidia-smi`, or null with `gpus_reason` when `nvidia-smi` cannot be read (grilling 2026-11-16).
@@ -103,9 +103,9 @@ A stage comes from these observations, never from a record's existence alone:
 | Final record | A linked recovery, retained or published and named by `recovery-record.json`, or an original whose `execution.workspace_stopped` is true; an original with `workspace_stopped: false` is an unconfirmed observation and never final |
 | Publication | Whether each retained record is published: a record in the Results Repo under its Candidate Hash and run id whose own identity matches that location; unknown when no Results Repo is resolved |
 | Pending login | Whether a Login Profile's pending login journal names the run |
-| Hold | Whether the run directory has a readable hold (`held.json`), which names the cause, when the last Run Leg ended, the budget used, and the reset time when known |
+| Hold (target design) | Whether the run directory has a readable hold (`held.json`), which names the cause, when the last Run Leg ended, the budget used, and the reset time when known |
 
-The first matching row decides the stage:
+The first matching row decides the stage; the Held stage, and everything on this page that names a Resumable Run, a Held Run, a Multi-leg Run or a `provider-limit` Cooldown, is target design until [Held and multi-leg runs](KARN-BENCHMARK-CONTRACT.md#held-and-multi-leg-runs) ships (#309):
 
 | Stage | Rule | Shown as |
 | --- | --- | --- |
@@ -127,7 +127,7 @@ A Needs recover row names every reason that applies, and whether the run's conta
 
 | Reason | Meaning | What `silverquillm recover` does |
 | --- | --- | --- |
-| No record | The runner died before retaining a record; a detached container may still be running with nothing to harvest it | Stops the workload on request, grades once, and publishes; a launched Resumable Run is held instead, its login settled, unless `--settle` is given (grilling 2026-11-29) |
+| No record | The runner died before retaining a record; a detached container may still be running with nothing to harvest it | Stops the workload on request, grades once, and publishes; a Resumable Run whose workload was interrupted is held instead, its login settled, unless `--settle` is given, while one whose workload had already reached a final ending is settled for that ending (grilling 2026-11-29) |
 | Unconfirmed stop | The only record is an original with `workspace_stopped: false` and no linked recovery | Stops the workload, settles the login, grades once, and retains and publishes a linked recovery; the original stays unchanged |
 | Unpublished | A retained record, original or linked recovery, is missing from the Results Repo, though its scores may be final | Publishes the same retained record under the same id, without grading again |
 | Login settlement pending | A pending login journal still names the run, so its login harvest failed or was interrupted | Settles that login under the login lock, preserving the run's native sessions first |
@@ -151,7 +151,8 @@ These cases must hold:
 | A record retained with `workspace_stopped: false` | Needs recover (unconfirmed stop) until a linked recovery is retained and published, then Finished |
 | A record retained but not yet published | Needs recover (unpublished), even with final scores, until `recover` or a scheduler pass publishes it |
 | A failed login harvest after a published, stopped record | Needs recover (login settlement pending) until settlement succeeds, then Finished |
-| A launched Resumable Run whose runner died, once recovered without `--settle` | Held, until the operator resumes it or settles it |
+| A Resumable Run whose runner died during execution, once recovered without `--settle` | Held, until the operator resumes it or settles it |
+| A Resumable Run whose runner died while grading a workload that had already ended | Needs recover (no record), then Finished with that ending; never Held |
 | A Resumable Run ended by a Provider Limit Stop | Held, with the reset time |
 | A recovery in progress | Recording while it holds the run, then Finished, or Needs recover with whatever it left unfinished |
 | Only a published record, stopped or not | Finished, or Needs recover (unconfirmed stop) |
@@ -210,6 +211,7 @@ A Needs recover or Unknown row shows whether its container is up or stopped, the
 Selecting a row opens its run details.
 
 **Estimated %** is the elapsed container time divided by the median container duration (`stopped_at` minus `started_at`) of completed, non-excluded runs of the same benchmark (grilling 2026-10-07).
+A Multi-leg Run's container duration, historical and live, is the sum of its Run Legs' durations, and the gap between legs is shown apart, never counted in it (#309).
 Those runs are the same Candidate Hash's when it has any, and otherwise the same Candidate display's.
 The figure stays at most 99% while the run is live and is blank when no such run exists.
 
@@ -237,6 +239,7 @@ A limit set from the monitor is checked by that estimator against what the monit
 A subscription usage reading is a provider's own report of the weekly window: a utilization percentage, a reset time, and when it was observed.
 Claude reports one in its `rate_limit_event` stdout lines (the `seven_day` window); Codex reports one in its rollout `rate_limits`, as whichever of its windows lasts 10080 minutes (see [Karn Benchmark Contract](KARN-BENCHMARK-CONTRACT.md#efficiency-measurements)).
 The monitor takes the newest reading for a Login Profile from its live run's output, else from the Run Records that name that Login Profile.
+A Multi-leg Run's readings and request costs count for the profile of the Run Leg that observed them, read from the leg's own frozen observations while the run is held or in a later leg and from the record's `legs` afterwards, each request once ([Karn Benchmark Contract](KARN-BENCHMARK-CONTRACT.md#efficiency-measurements); #309).
 A reading seen live is kept in memory for its Login Profile after its run ends, since the run's record may hold only an untimed copy of it; a newer reading replaces it, and it is dropped once it can no longer anchor a value.
 
 A reading speaks for its own weekly window, and for one window after that at most:

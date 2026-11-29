@@ -215,7 +215,6 @@ silverquillm run --build-output ~/bench-builds/roster-1 --construct bare-codex -
 Outside the benchmark checkout, set `bench_root` in the host configuration or pass `--bench-root`.
 `--budget-seconds` defaults to 86400; the supplied definition must allow at least that much time.
 The budget begins at container start, including initialization.
-It counts running time: when a held run is resumed, the next leg gets what remains and the gap is not charged.
 There is no `basic`/`planned` option: benchmark files supply task and planning guidance.
 The selected cards and any engine changes are the requested implementation.
 `--native-telemetry codex` requires native Codex journals and the OTel relay, and refuses a definition without `CODEX_HOME`; `claude` does the same for Claude Code and `CLAUDE_CONFIG_DIR`; `none` disables the relay.
@@ -288,9 +287,7 @@ A batch whose next unstarted entry cannot claim a slot stays pending while other
 Released slots can take another entry while an earlier run is still grading, so runs can finish out of order.
 Candidates without a login plugin run at most one at a time within the scheduler.
 An optional timezone-aware `not_before` applies to a whole batch.
-An optional `resumable = true`, beside `format`, makes every run of the batch resumable (see "Resume or settle a held run"); without it a batch behaves exactly as before.
 Failed entries retain their data and the scheduler continues.
-A resumable run its subscription's usage limit stops is held, its row reads `held`, and the scheduler continues too.
 
 `--once` fills currently eligible slots and waits for the runs it starts, refilling available slots as it goes.
 Once none of its own workers remain, it returns if the remaining entries are blocked, including by externally busy slots, cooldowns, or a future `not_before`.
@@ -298,17 +295,16 @@ Omit `--once` to keep serving the queue and retry those entries on later passes.
 
 On restart, the scheduler checks every run left active by a crashed scheduler for recovery. A run still owned by a live worker is left alone while other eligible work proceeds.
 Recovery confirms that its container has stopped, removes only resources carrying that run's ownership label, preserves available measurements/workspace, and records the interrupted outcome without replaying the model task.
-A resumable run that had launched is held instead: recovery settles its login and leaves the run for you to resume or settle.
 Keep both batch state and local run artifacts for this recovery.
 If an immutable record already exists but its writers were unconfirmed, successful reconciliation appends a linked recovery observation and preserves the original record bytes.
 The record itself and the queue carry `recovery_of` and `execution_run_id`, so a reader of the records tells this additional observation apart from another model execution.
 Each host maintains its own queue and login state.
 A scheduler interrupted before a run wrote its `run-input.json` never launched that run; the entry is recorded as failed with `interrupted_before_launch` and the batch continues.
 
-`silverquillm recover RUN_ID` recovers a direct run the same way, from its retained artifacts and without the candidate image; for a resumable run it holds the run, and `--settle` grades and publishes it instead.
+`silverquillm recover RUN_ID` recovers a direct run the same way, from its retained artifacts and without the candidate image.
 It refuses a run whose container is still running unless `--stop` is given, and refuses a run another process is still executing.
 Recovering an already recovered run returns the existing record.
-SIGTERM and SIGHUP interrupt `run`, `scheduler`, and `recover` like Ctrl-C, so the workload is stopped and the interrupted outcome recorded, or, for a resumable run, the run held; a grading or probe container in progress is killed and removed rather than left running.
+SIGTERM and SIGHUP interrupt `run`, `scheduler`, and `recover` like Ctrl-C, so the workload is stopped and the interrupted outcome recorded; a grading or probe container in progress is killed and removed rather than left running.
 The scheduler stops dispatching, interrupts its active workers, and waits for them to finish cleanup and state updates before releasing the queue lock.
 One worker that is interrupted, or one run that ends `interrupted`, stops the whole scheduler the same way.
 
@@ -322,48 +318,9 @@ silverquillm queue resume   # launch again (start the scheduler again after a dr
 
 Both persist in the batch directory's `control.json` across scheduler restarts until `queue resume`, and `queue ls` and `top` show them. A finished drain leaves dispatch paused. The operator procedure is in the Results Repo runbook, `runbook/operations.md` ("Pause, drain and resume"; snowfoxbuilds/bench-results#20).
 
-### Resume or settle a held run
-
-Resuming is best-effort and off unless you ask for it.
-Make a batch resumable with `resumable = true` at the top of its file, or a direct run with `silverquillm run --resumable`:
-
-```toml
-format = "karn-v5"
-resumable = true
-
-[[runs]]
-build_output = "/tmp/bench-claude-build"
-construct = "bare-claude"
-benchmark = "fra-hard-v2"
-```
-
-A run that is not resumable is untouched by everything below.
-For a resumable run two things change.
-The Recipe's runtime files end the CLI at the first request the subscription's usage limit rejects, where the CLI would otherwise keep retrying, and report that ending with the reset time.
-And when such a stop, a signal (yours included), a crashed runner or a host failure cuts the run short after it launched, the run is held: nothing is graded or published, its Login Profile is released, and its session directory, workspace and snapshots stay in `<runs_dir>/<run-id>/`.
-`silverquillm queue ls` and `silverquillm top` list each held run with its cause, its remaining budget and, for a usage limit, the reset time. A held run waits until you act; nothing resumes or settles it for you.
-
-```bash
-silverquillm resume RUN_ID                  # continue on the login it last used
-silverquillm resume RUN_ID --login slot-3   # continue on another login of the same pool
-silverquillm recover RUN_ID --settle        # give up: grade the partial work and publish
-```
-
-A usage-limit stop puts a `provider-limit` Cooldown on its whole slot until the reset the CLI reported, so the scheduler launches nothing on that slot before then; when the CLI reported no reset, the Cooldown runs to the slot's next weekly reset, or for seven days when no reading tells when that is. Remove it like any other Cooldown (`silverquillm login cooldown`, or `x` in `top`) if you know the limit has lifted.
-`resume` waits for the login as a new run does, so a slot still under that Cooldown keeps it waiting; another slot of the same pool lets a run stopped by a weekly limit continue at once.
-It needs the candidate image and continues the native session kept in the run's session directory: the agent is told it was interrupted from outside and that a tool call in flight did not finish.
-It refuses a run with no budget left; settle that one.
-A resume may not work: if the session cannot be loaded, the run settles as `interrupted` with its partial work graded, as it would have without resuming.
-
-A resumed run is still one run with one record, written when it ends.
-Each stretch of execution is a leg with its own `leg-N/` directory, and the record's `legs` lists every leg's start, stop, ending cause, gap, login, cost and turns.
-A leg that starts after the provider's prompt cache expired pays for the whole session again as input; that cost is in the run's cost and in that leg's.
-Analyses count multi-leg runs unless they choose to filter on `legs`.
-
 ### Recovery guarantees
 
 - Recovery never runs the workload again, never needs the candidate image, and never changes a published record.
-- Recovery of a launched resumable run that has no record holds it. Only `recover --settle` grades and publishes it, and only `resume` runs the workload again. Every other run is recovered as before.
 - A record is retained in the run directory before it is published: `run-record.json`, or for a linked recovery `recovery-N/run-record.json`, which recovery finds by directory name and never through a path read from a file.
   Record writes wait up to 120 seconds for concurrent writers; on timeout, `recover` or a later scheduler pass publishes that same retained record under the same id, without recovering or grading again.
   A retained record is never rewritten.
