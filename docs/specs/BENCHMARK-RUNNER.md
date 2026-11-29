@@ -110,6 +110,8 @@ The source-of-truth layout lives in the bench repo at `benchmarks/sos/workspace/
 
 ## Resume
 
+This section describes the historical `--image` lineage; the target design for resuming a Karn run, as one Benchmark Run made of Run Legs, is in [Karn Benchmark Contract](KARN-BENCHMARK-CONTRACT.md#held-and-multi-leg-runs) (grilling 2026-11-29).
+
 `silverquillm legacy resume <prior-run-id>` creates a fresh Benchmark Run that stages from a prior run's `workspace_final/` instead of `benchmarks/sos/workspace/`. The resume is a separate Benchmark Run with its own `run_name`, results directory, Hard Timeout, snapshots, and evaluation — not a continuation of the prior run (grilling 2026-05-30). Legs are linked via `run_summary.json.resumed_from`; the sequence is a Resume Chain.
 
 ```bash
