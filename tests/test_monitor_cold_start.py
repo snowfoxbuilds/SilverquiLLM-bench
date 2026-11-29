@@ -191,13 +191,14 @@ def test_the_history_read_judges_this_hosts_records_so_spend_reads_no_file_again
     publish(host.repo, "mine")
     publish(host.repo, "theirs", host="host-b")
     reads = []
-    original = live.read_json
+    for name in ("read_json", "read_json_settled"):
+        original = getattr(live, name)
 
-    def counted(path, **kwargs):
-        reads.append(path)
-        return original(path, **kwargs)
+        def counted(path, _original=original, **kwargs):
+            reads.append(path)
+            return _original(path, **kwargs)
 
-    monkeypatch.setattr(live, "read_json", counted)
+        monkeypatch.setattr(live, name, counted)
     weekly = host.weekly()
     assert weekly.percent == pytest.approx(1.5 / 25)
     assert [path for path in reads if path.parent.name in ("mine", "theirs")] == []

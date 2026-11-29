@@ -19,7 +19,7 @@ from silverquillm.monitor import Monitor, disk_cache, history, live
 from silverquillm.monitor.disk_cache import CACHE_FILE, LOCK_FILE, MonitorCache
 from silverquillm.net_card_score import SCORING_FILES
 
-from .test_monitor import publish
+from .test_monitor import make_run, publish, retain
 from .test_monitor_records import Host, at, claude_usage
 from .test_top import _app, _settle, synchronous
 from .top_fixtures import FakeMonitor
@@ -52,13 +52,16 @@ def reads(monkeypatch):
     """Every record document the monitor parses, by path."""
     seen: list[Path] = []
     for module in (history, live):
-        original = module.read_json
+        for name in ("read_json", "read_json_settled"):
+            original = getattr(module, name, None)
+            if original is None:
+                continue
 
-        def counting(path, *args, _original=original, **kwargs):
-            seen.append(Path(path))
-            return _original(path, *args, **kwargs)
+            def counting(path, *args, _original=original, **kwargs):
+                seen.append(Path(path))
+                return _original(path, *args, **kwargs)
 
-        monkeypatch.setattr(module, "read_json", counting)
+            monkeypatch.setattr(module, name, counting)
     return seen
 
 
@@ -183,7 +186,9 @@ def test_a_changed_scoring_file_derives_the_net_card_score_again(tmp_path, monke
     monkeypatch.setattr(history, "benchmark_scoring_data", lambda root, benchmark: object())
     monkeypatch.setattr(history, "record_grade", lambda manifest, scores: {})
     monkeypatch.setattr(
-        history, "derive", lambda grade, data: derived.append(data) or {"available": False}
+        history,
+        "derive",
+        lambda grade, data: derived.append(data) or {"available": False, "reason": "test"},
     )
 
     def poll():
@@ -374,26 +379,42 @@ def test_anything_but_a_regular_file_at_the_cache_path_reads_as_empty(tmp_path, 
     assert time.monotonic() - started < 2
 
 
-def test_the_code_version_covers_package_data_and_survives_unreadable_files(tmp_path, monkeypatch):
+def test_the_code_version_covers_package_data_and_survives_unreadable_files(tmp_path):
+    from silverquillm import _code_version
+
     package = tmp_path / "package"
     package.mkdir()
     (package / "module.py").write_text("x = 1\n")
     (package / "definition-v5.schema.json").write_text("{}")
-    monkeypatch.setattr(disk_cache, "PACKAGE_ROOT", package)
-    before = disk_cache._code_version()
+    before = _code_version.package_digest(package)
     (package / "definition-v5.schema.json").write_text('{"type": "object"}')
-    after = disk_cache._code_version()
+    after = _code_version.package_digest(package)
     assert after != before, "a schema the validation reads is part of the version"
     (package / ".#module.py").symlink_to(package / "absent")  # an editor's lock file
     (package / "unreadable.py").write_text("y = 2\n")
     (package / "unreadable.py").chmod(0)
-    assert disk_cache._code_version() not in (before, after)
+    assert _code_version.package_digest(package) not in (before, after)
+
+
+def test_the_code_digest_is_taken_when_the_package_is_first_imported():
+    """Before any other module runs, so none of its results can carry a later digest."""
+    import subprocess
+    import sys
+
+    probe = (
+        "import sys; import silverquillm.monitor.disk_cache; "
+        "print([name for name in sys.modules if name.startswith('silverquillm.')][0])"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, check=True
+    )
+    assert result.stdout.strip() == "silverquillm._code_version"
 
 
 def test_a_process_whose_code_changed_on_disk_writes_no_cache(tmp_path, monkeypatch):
     host, cache = Host(tmp_path), tmp_path / "cache"
     publish(host.repo, "r1")
-    monkeypatch.setattr(disk_cache, "_code_version", lambda: "the files after a checkout update")
+    monkeypatch.setattr(disk_cache, "code_changed", lambda: True)
     monitor, _ = _snapshot(host, cache)
     assert not (cache / CACHE_FILE).exists()
     assert "code changed" in monitor.cache_error
@@ -512,3 +533,304 @@ async def test_the_error_row_shows_why_the_cache_is_not_written_until_it_is():
         app.poll()
         await _settle(app, pilot)
         assert not app.query_one("#snapshot-error").display
+
+
+# What a crafted or corrupt cache entry may not do: crash anything once decoded.
+
+
+def _edit_cache(cache: Path, edit) -> None:
+    header, _, payload = (cache / CACHE_FILE).read_bytes().partition(b"\n")
+    document = json.loads(payload)
+    edit(document)
+    (cache / CACHE_FILE).write_bytes(header + b"\n" + json.dumps(document).encode())
+
+
+def _history_summaries(document: dict) -> list[dict]:
+    return [entry[3] for entry in document["history"] if entry[3] is not None]
+
+
+def _usage_summaries(document: dict) -> list[dict]:
+    return [summary for summary in _history_summaries(document) if summary["usage_reading"]]
+
+
+NAIVE = "2026-10-06T10:00:00"
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(lambda s: s.__setitem__("run_date", NAIVE), id="naive run_date"),
+        pytest.param(lambda s: s.__setitem__("started_at", NAIVE), id="naive started_at"),
+        pytest.param(lambda s: s.__setitem__("stopped_at", NAIVE), id="naive stopped_at"),
+        pytest.param(
+            lambda s: s.__setitem__("run_date", "9999-12-31T23:59:59-23:59"), id="run_date overflow"
+        ),
+        pytest.param(
+            lambda s: s["usage_reading"].__setitem__("observed_at", NAIVE), id="naive observed_at"
+        ),
+        pytest.param(lambda s: s["usage_reading"].__setitem__("bound", NAIVE), id="naive bound"),
+        pytest.param(lambda s: s.__setitem__("net_card", {"available": True}), id="net_card bare"),
+        pytest.param(
+            lambda s: s.__setitem__("net_card", {"available": True, "score": "x"}),
+            id="net_card text score",
+        ),
+        pytest.param(
+            lambda s: s.__setitem__("net_card", {"available": True, "score": float("nan")}),
+            id="net_card nan score",
+        ),
+        pytest.param(lambda s: s.__setitem__("cost", "-1E999"), id="negative cost"),
+        pytest.param(lambda s: s.__setitem__("total_tokens", -5), id="negative count"),
+        pytest.param(lambda s: s.__setitem__("path", "/etc"), id="path of another file"),
+        pytest.param(lambda s: s.__setitem__("cost_source", "invented"), id="unknown source"),
+    ],
+)
+def test_a_cached_summary_the_record_path_cannot_produce_is_derived_again(tmp_path, edit):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1", usage=claude_usage(30.0), requests=[at(5, "2")])
+    _, before = _snapshot(host, cache)
+    _edit_cache(cache, lambda document: [edit(s) for s in _usage_summaries(document)])
+    loaded = MonitorCache(cache).load()
+    assert loaded is not None
+    kept = [entry for entry in loaded.payload["history"].values() if entry[2] is not None]
+    assert kept == [], "the crafted summary is left out"
+    monitor, after = _snapshot(host, cache)
+    assert after.counts == before.counts
+    assert after.profiles == before.profiles
+    [run] = monitor.history()
+    assert run.run_date is not None and run.run_date.tzinfo is not None
+
+
+@synchronous
+async def test_the_dashboard_survives_a_crafted_cache_through_every_view(tmp_path):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1", usage=claude_usage(30.0), requests=[at(5, "2")])
+    _snapshot(host, cache)
+
+    def craft(document):
+        for summary in _usage_summaries(document):
+            summary["started_at"] = NAIVE
+            summary["usage_reading"]["observed_at"] = NAIVE
+            summary["net_card"] = {"available": True}
+
+    _edit_cache(cache, craft)
+    monitor = _monitor(host, cache)
+    app = _app(monitor)
+    async with app.run_test(size=(160, 44)) as pilot:
+        await _settle(app, pilot)
+        for key in ("2", "s", "S", "b", "enter", "l", "enter", "]", "]", "4", "1"):
+            await pilot.press(key)
+            await _settle(app, pilot)
+        assert app.is_running
+    monitor.close()
+
+
+def _fail_once(monkeypatch, target: Path) -> list[Path]:
+    """The next read of ``target`` fails as a read does when the process runs out of
+    descriptors; every other read, and every later one, goes through."""
+    from silverquillm.karn.definition import KarnError
+    from silverquillm.monitor import _read
+
+    failed: list[Path] = []
+    original = _read.read_regular
+
+    def flaky(path, *args, **kwargs):
+        if Path(path) == target and not failed:
+            failed.append(Path(path))
+            raise KarnError("artifact_file_unavailable")  # as read_regular wraps EMFILE
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(_read, "read_regular", flaky)
+    return failed
+
+
+def test_a_published_record_that_failed_to_read_is_read_again_by_the_next_process(
+    tmp_path, monkeypatch
+):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    second = publish(host.repo, "r2")
+    failed = _fail_once(monkeypatch, second / "manifest.json")
+    _, during = _snapshot(host, cache)
+    assert failed and during.counts.finished_total == 1
+    _, after = _snapshot(host, cache)
+    assert after.counts.finished_total == 2
+
+
+def test_a_retained_record_that_failed_to_read_is_judged_again_by_the_next_process(
+    tmp_path, monkeypatch
+):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    path = retain(make_run(host.runs, "r1") / "run-record.json", "r1")
+    _, clean = _snapshot(host, tmp_path / "no-cache-baseline")
+    [expected] = [view.run.reasons for view in clean.running]
+    assert expected == ("unpublished",)
+    failed = _fail_once(monkeypatch, path)
+    _, during = _snapshot(host, cache)
+    assert failed
+    assert [view.run.reasons for view in during.running] == [("unreadable_record",)]
+    _, after = _snapshot(host, cache)
+    assert [view.run.reasons for view in after.running] == [expected]
+
+
+def test_a_net_card_score_derived_while_scoring_data_failed_is_derived_again(tmp_path, monkeypatch):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    bench = tmp_path / "bench"
+    scoring = bench / "benchmarks" / "hob-medium"
+    scoring.mkdir(parents=True)
+    for name in (*SCORING_FILES, "config.json"):
+        (scoring / name).parent.mkdir(parents=True, exist_ok=True)
+        (scoring / name).write_text("{}")
+    failing = [True]
+
+    def scoring_data(root, benchmark):
+        if failing[0]:
+            raise OSError("EIO")
+        return object()
+
+    monkeypatch.setattr(history, "benchmark_scoring_data", scoring_data)
+    monkeypatch.setattr(history, "record_grade", lambda manifest, scores: {})
+    monkeypatch.setattr(
+        history, "derive", lambda grade, data: {"available": False, "reason": "derived"}
+    )
+
+    def net_cards():
+        monitor = Monitor(
+            given={
+                "runs_dir": host.runs,
+                "results_repo": host.repo,
+                "state_root": host.state,
+                "bench_root": bench,
+            },
+            environ=host.environ,
+            docker=lambda: ([], None),
+            proc_locks=host.locks,
+            clock=lambda: host.now,
+            follow_output=False,
+            persist_cache=True,
+            cache_dir=cache,
+        )
+        try:
+            monitor.snapshot()
+            return [run.net_card for run in monitor.history()]
+        finally:
+            monitor.close()
+
+    assert net_cards() == [None]
+    failing[0] = False
+    assert net_cards() == [{"available": False, "reason": "derived"}]
+
+
+def test_a_record_seen_with_another_link_is_read_again_once_the_link_is_gone(tmp_path):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    linked = publish(host.repo, "r2")
+    extra = tmp_path / "backup-manifest.json"
+    os.link(linked / "manifest.json", extra)
+    _, during = _snapshot(host, cache)
+    assert during.counts.finished_total == 1, "a file with two links is refused"
+    extra.unlink()
+    _, after = _snapshot(host, cache)
+    assert after.counts.finished_total == 2
+
+
+def test_a_cache_larger_than_the_cap_is_not_written_and_says_so(tmp_path, monkeypatch):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    monkeypatch.setattr(disk_cache, "MAX_CACHE_BYTES", 64)
+    monitor, _ = _snapshot(host, cache)
+    assert not (cache / CACHE_FILE).exists()
+    assert "exceeds the 0 MiB cap" in monitor.cache_error
+
+
+def test_adopting_another_generation_clears_an_earlier_error(tmp_path):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    _snapshot(host, cache)
+    long_lived = _monitor(host, cache)
+    long_lived.snapshot()
+    publish(host.repo, "r2")
+    descriptor = os.open(cache / LOCK_FILE, os.O_RDWR)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        long_lived.history(refresh=True)
+        long_lived.snapshot()
+        assert "is held by another writer" in long_lived.cache_error
+    finally:
+        os.close(descriptor)
+    _snapshot(host, cache, rebuild_cache=True)
+    publish(host.repo, "r3")
+    long_lived.history(refresh=True)
+    long_lived.snapshot()
+    assert long_lived.cache_error is None
+    long_lived.close()
+
+
+@pytest.mark.parametrize(
+    "content, reason",
+    [
+        (b"not json", "corrupt header"),
+        (_header("x") + b"\n{}", "written by other code"),
+        (_header() + b"\n[]", "corrupt payload"),
+    ],
+)
+def test_an_unusable_cache_file_says_why_until_it_is_replaced(tmp_path, content, reason):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / CACHE_FILE).write_bytes(content)
+    disk = MonitorCache(cache)
+    assert disk.load() is None
+    assert disk.error == f"monitor cache unreadable ({reason}), rebuilding"
+    assert MonitorCache(tmp_path / "absent").load() is None
+    host = Host(tmp_path)
+    publish(host.repo, "r1")
+    monitor = _monitor(host, cache)
+    assert reason in monitor.cache_error
+    monitor.snapshot()
+    assert monitor.cache_error is None
+    monitor.close()
+
+
+def test_a_missing_state_root_is_never_created(tmp_path):
+    host = Host(tmp_path)
+    publish(host.repo, "r1")
+    missing = tmp_path / "not-mounted" / "state"
+    monitor = Monitor(
+        given={"runs_dir": host.runs, "results_repo": host.repo, "state_root": missing},
+        environ=host.environ,
+        docker=lambda: ([], None),
+        proc_locks=host.locks,
+        clock=lambda: host.now,
+        follow_output=False,
+        persist_cache=True,
+    )
+    try:
+        snapshot = monitor.snapshot()
+        assert snapshot.counts.finished_total == 1
+        assert (
+            monitor.cache_error == f"monitor cache not written: state_root {missing} does not exist"
+        )
+    finally:
+        monitor.close()
+    assert not (tmp_path / "not-mounted").exists()
+
+
+def test_the_cache_directory_is_made_owner_only_under_the_state_root(tmp_path):
+    host = Host(tmp_path)
+    publish(host.repo, "r1")
+    monitor = Monitor(
+        given={"runs_dir": host.runs, "results_repo": host.repo, "state_root": host.state},
+        environ=host.environ,
+        docker=lambda: ([], None),
+        proc_locks=host.locks,
+        clock=lambda: host.now,
+        follow_output=False,
+        persist_cache=True,
+    )
+    try:
+        monitor.snapshot()
+    finally:
+        monitor.close()
+    for directory in (host.state / "cache", host.state / "cache" / "monitor"):
+        assert directory.stat().st_mode & 0o077 == 0
+    assert (host.state / "cache" / "monitor" / CACHE_FILE).is_file()

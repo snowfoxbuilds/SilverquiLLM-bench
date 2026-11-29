@@ -28,26 +28,30 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from importlib import metadata
 from pathlib import Path
 from typing import Any
 
+from silverquillm import _code_version as _package
 from silverquillm.karn.definition import read_regular
 
+from ._read import count, instant, number, timestamp_ms
 from .candidates import CandidateDisplay
-from .history import RunSummary, Score, UsageReading
+from .history import FABLE, WEEKLY, RunSummary, Score, UsageReading
+from .history import _decimal as record_decimal
 
 FORMAT = 2
 CACHE_FILE = "monitor-cache.json"
 LOCK_FILE = "monitor-cache.lock"
 TEMP_PREFIX = ".monitor-cache-"
-MAX_CACHE_BYTES = 512 * 1024 * 1024
+MAX_CACHE_BYTES = 128 * 1024 * 1024
 MAX_HEADER_BYTES = 4096
 STALE_TEMP_SECONDS = 3600
 
 # The distributions whose code the monitor's derivations run, besides the package itself:
-# record validation uses jsonschema and its references.
+# record validation uses jsonschema and its references. Their versions only change when the
+# environment is reinstalled; a save checks them again with the package's files.
 DEPENDENCIES = (
     "silverquillm-bench",
     "jsonschema",
@@ -56,48 +60,35 @@ DEPENDENCIES = (
     "rpds-py",
 )
 
-PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 
-
-def _code_version() -> str:
-    """Every file of the package (sources, schemas, package data), the dependencies'
-    versions, the cache format and the Python version. A file that cannot be read counts by
-    its path and the error, so the version is always defined."""
-    digest = hashlib.sha256(f"{FORMAT}\0{sys.version}\0".encode())
+def _dependencies() -> str:
+    versions = []
     for name in DEPENDENCIES:
         try:
-            version = metadata.version(name)
+            versions.append(f"{name}={metadata.version(name)}")
         except Exception:  # noqa: BLE001 -- an absent or broken distribution still counts
-            version = "absent"
-        digest.update(f"{name}={version}\0".encode())
-    for directory, subdirectories, names in os.walk(PACKAGE_ROOT, followlinks=False):
-        subdirectories[:] = sorted(d for d in subdirectories if d != "__pycache__")
-        for name in sorted(names):
-            if name.endswith((".pyc", ".pyo")):
-                continue
-            path = Path(directory) / name
-            digest.update(str(path.relative_to(PACKAGE_ROOT)).encode() + b"\0")
-            try:
-                info = os.lstat(path)
-                if stat.S_ISLNK(info.st_mode):
-                    content = b"link:" + os.readlink(path).encode()
-                elif stat.S_ISREG(info.st_mode):
-                    content = path.read_bytes()
-                else:
-                    content = b"special"
-            except OSError as error:
-                content = b"unreadable:" + type(error).__name__.encode()
-            digest.update(hashlib.sha256(content).digest())
-    return digest.hexdigest()
+            versions.append(f"{name}=absent")
+    return "\0".join(versions)
 
 
-# Taken at import, before this process derives anything, so results derived by this code
-# are never stamped with the version a later checkout update gives the files.
+def _code_version(package: str | None = None) -> str:
+    """The cache format, the Python version, the dependencies' versions and the package's
+    files: as the package was when first imported, or ``package`` given (as they are now)."""
+    package = package or _package.AT_IMPORT
+    text = f"{FORMAT}\0{sys.version}\0{_dependencies()}\0{package}"
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 CODE_VERSION = _code_version()
 
 
 def code_version() -> str:
     return CODE_VERSION
+
+
+def code_changed() -> bool:
+    """The package's files or dependencies no longer match the code this process runs."""
+    return _code_version(_package.package_digest()) != CODE_VERSION
 
 
 @dataclass
@@ -109,10 +100,14 @@ class Loaded:
 class MonitorCache:
     """One state root's cache file and its writer lock."""
 
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, *, root: Path | None = None):
         self.directory = Path(directory)
+        self.root = Path(root) if root is not None else None
+        """The state root the cache lives under; never created here, so a mistyped or
+        unmounted state root is reported instead of made."""
         self.error: str | None = None
-        """Why the last save failed, None when it did not."""
+        """Why the last save failed, or why the file on disk could not be used; None when
+        neither."""
 
     @property
     def path(self) -> Path:
@@ -123,20 +118,30 @@ class MonitorCache:
         return self.directory / LOCK_FILE
 
     def load(self) -> Loaded | None:
-        """The current generation, None when there is none this code can use."""
+        """The current generation, None when there is none this code can use. A file that is
+        there but unusable sets ``error`` until the next save replaces it."""
+        if not os.path.lexists(self.path):
+            return None
         # Only a regular file, never followed through a link, opened without blocking: a
         # FIFO, device or link at the path is an empty cache, never a hang.
         try:
             data = read_regular(self.path, limit=MAX_CACHE_BYTES)
-        except Exception:  # noqa: BLE001 -- missing, special, oversized or unreadable
+        except Exception as error:  # noqa: BLE001 -- special, oversized or unreadable
+            self.error = f"monitor cache unreadable ({error}), rebuilding"
             return None
         try:
             first, _, rest = data.partition(b"\n")
             header = _header(_loads(first))
-            if header["version"] != code_version():
-                return None
-            return Loaded(header["generation"], _decode_payload(_loads(rest)))
         except Exception:  # noqa: BLE001 -- a corrupt or foreign file is an empty cache
+            self.error = "monitor cache unreadable (corrupt header), rebuilding"
+            return None
+        if header["version"] != code_version():
+            self.error = "monitor cache unreadable (written by other code), rebuilding"
+            return None
+        try:
+            return Loaded(header["generation"], _decode_payload(_loads(rest)))
+        except Exception:  # noqa: BLE001
+            self.error = "monitor cache unreadable (corrupt payload), rebuilding"
             return None
 
     def current_generation(self) -> str | None:
@@ -175,12 +180,24 @@ class MonitorCache:
         caller adopts it instead (``adopt``). Returns ``written``, ``busy``, ``adopt``, or
         ``stale_code`` when the package's files no longer match the code this process runs.
         """
-        if _code_version() != code_version():
+        if code_changed():
             self.error = "monitor cache not written: the bench's code changed since this started"
             return "stale_code"
+        header = {"format": FORMAT, "version": code_version(), "generation": generation}
+        data = _dumps(header) + b"\n" + _dumps(_encode_payload(payload))
+        if len(data) > MAX_CACHE_BYTES:
+            # A file over the cap would never load; every later run would be cold unsaid.
+            self.error = (
+                f"monitor cache not written: {len(data) // (1024 * 1024)} MiB exceeds the "
+                f"{MAX_CACHE_BYTES // (1024 * 1024)} MiB cap"
+            )
+            return "too_large"
         try:
-            self.directory.mkdir(parents=True, exist_ok=True)
+            self._make_directory()
             lock = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except _Missing as missing:
+            self.error = f"monitor cache not written: {missing}"
+            return "busy"
         except OSError as error:
             self.error = f"monitor cache not written: {error}"
             return "busy"
@@ -191,10 +208,10 @@ class MonitorCache:
                 )
                 return "busy"
             if not force and self.current_generation() not in (None, expected):
+                self.error = None
                 return "adopt"
             self._remove_stale_temporaries()
-            header = {"format": FORMAT, "version": code_version(), "generation": generation}
-            self._replace(_dumps(header) + b"\n" + _dumps(_encode_payload(payload)))
+            self._replace(data)
             self.error = None
             return "written"
         except (OSError, ValueError) as error:
@@ -202,6 +219,26 @@ class MonitorCache:
             return "busy"
         finally:
             os.close(lock)
+
+    def _make_directory(self) -> None:
+        """The cache directory, owner-only, made only under a state root that exists."""
+        if self.root is not None:
+            if not self.root.is_dir():
+                raise _Missing(f"state_root {self.root} does not exist")
+            try:
+                relative = self.directory.relative_to(self.root)
+            except ValueError:
+                raise _Missing(f"{self.directory} is not under state_root {self.root}") from None
+            current = self.root
+            for part in relative.parts:
+                current = current / part
+                if not current.is_dir():
+                    current.mkdir(mode=0o700)
+            return
+        if not self.directory.is_dir():
+            if not self.directory.parent.is_dir():
+                raise _Missing(f"{self.directory.parent} does not exist")
+            self.directory.mkdir(mode=0o700)
 
     def _replace(self, data: bytes) -> None:
         fd, temporary = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=self.directory)
@@ -234,6 +271,10 @@ class MonitorCache:
                     os.unlink(entry.path)
             except OSError:
                 continue
+
+
+class _Missing(OSError):
+    """Where the cache would go does not exist, and is not this cache's to make."""
 
 
 def _lock(fd: int, wait: float) -> bool:
@@ -324,21 +365,33 @@ def _decode_payload(value: Any) -> dict:
         for item in _list(records.get(kind)):
             try:
                 path, key, summary = _sized(item, 3)
-                entries[_path(path)] = (_key(key), _optional(_summary)(summary))
+                path = _path(path)
+                entries[path] = (_key(key), _summary_of(path, summary))
             except Invalid:
                 continue
         decoded["records"][kind] = entries
     for item in _list(value.get("history")):
         try:
             path, key, state, summary = _sized(item, 4)
-            decoded["history"][_path(path)] = (
+            path = _path(path)
+            decoded["history"][path] = (
                 _key(key),
                 _optional(_key)(state),
-                _optional(_summary)(summary),
+                _summary_of(path, summary),
             )
         except Invalid:
             continue
     return decoded
+
+
+def _summary_of(path: Path, value: Any) -> RunSummary | None:
+    """An entry's summary, which must describe the file or directory the entry is keyed by."""
+    if value is None:
+        return None
+    summary = _summary(value)
+    if summary.path != path:
+        raise Invalid("summary path")
+    return summary
 
 
 def _list(value: Any) -> list:
@@ -371,7 +424,20 @@ _MAX_TEXT = 1 << 16
 def _str(value: Any) -> str:
     if not isinstance(value, str) or len(value) > _MAX_TEXT:
         raise Invalid("text")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate, which no record can hold
+        raise Invalid("text") from None
     return value
+
+
+def _one_of(*allowed: str) -> Callable[[Any], str]:
+    def decode(value: Any) -> str:
+        if value not in allowed:
+            raise Invalid("choice")
+        return value
+
+    return decode
 
 
 def _int(value: Any) -> int:
@@ -386,10 +452,20 @@ def _bool(value: Any) -> bool:
     return value
 
 
-def _number(value: Any) -> float | int:
-    if type(value) not in (int, float):
+def _number(value: Any) -> float:
+    """A finite number, as the record path's ``number`` gives it."""
+    decoded = number(value)
+    if decoded is None:
         raise Invalid("number")
-    return value
+    return decoded
+
+
+def _count(value: Any) -> int:
+    """A count within the record path's bound, as its ``count`` gives it."""
+    decoded = count(value)
+    if decoded is None:
+        raise Invalid("count")
+    return decoded
 
 
 def _path(value: Any) -> Path:
@@ -400,45 +476,81 @@ def _path(value: Any) -> Path:
 
 
 def _datetime(value: Any) -> datetime:
-    text = _str(value)
-    if len(text) > 40:
+    """An aware UTC time from year 2000 on, as the record path's ``instant`` gives it."""
+    decoded = instant(value)
+    if decoded is None:
         raise Invalid("datetime")
-    try:
-        return datetime.fromisoformat(text)
-    except ValueError:
-        raise Invalid("datetime") from None
+    return decoded
 
 
-_DECIMAL = re.compile(r"-?\d{1,40}(\.\d{1,40})?(E[+-]?\d{1,3})?")
+_DECIMAL = re.compile(r"\d{1,40}(\.\d{1,40})?(E[+-]?\d{1,3})?")
 
 
 def _decimal(value: Any) -> Decimal:
+    """A dollar amount within the record path's bounds, as its ``_decimal`` gives it."""
     text = _str(value)
     if not _DECIMAL.fullmatch(text):
         raise Invalid("decimal")
-    try:
-        return Decimal(text)
-    except InvalidOperation:
-        raise Invalid("decimal") from None
+    decoded = record_decimal(text)
+    if decoded is None:
+        raise Invalid("decimal")
+    return decoded
 
 
-def _json(value: Any, depth: int = 0) -> Any:
-    """A JSON value as the Net Card Score derivation returns it, a few levels deep."""
-    if depth > 8:
-        raise Invalid("json")
-    if isinstance(value, dict):
-        return {_str(key): _json(item, depth + 1) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_json(item, depth + 1) for item in value]
-    if value is None or type(value) in (bool, int, float, str):
-        return value
-    raise Invalid("json")
+def _texts(value: Any) -> list[str]:
+    if not isinstance(value, list) or len(value) > 4096:
+        raise Invalid("texts")
+    return [_str(item) for item in value]
 
 
-def _mapping(value: Any) -> dict:
+def _failing_tests(value: Any) -> dict[str, dict[str, list[str]]]:
+    if not isinstance(value, dict) or len(value) > 4096:
+        raise Invalid("failing tests")
+    decoded = {}
+    for card, kinds in value.items():
+        if not isinstance(kinds, dict) or len(kinds) > 8:
+            raise Invalid("failing tests")
+        decoded[_str(card)] = {_str(kind): _texts(tests) for kind, tests in kinds.items()}
+    return decoded
+
+
+_AVAILABLE_NET_CARD: dict[str, Callable[[Any], Any]] = {
+    "available": lambda value: value if value is True else _fail("net card"),
+    "score": _number,
+    "cards_implemented": _texts,
+    "cards_fixed": _texts,
+    "cards_broken": _texts,
+    "implemented": _count,
+    "fixed": _count,
+    "broken": _count,
+    "denominator": _count,
+    "targets": _texts,
+    "host_cards": _texts,
+    "failing_tests": _failing_tests,
+    "dependency_tests_left_out": _texts,
+    "scoring_data_digest": _str,
+}
+
+
+def _fail(what: str) -> Any:
+    raise Invalid(what)
+
+
+def _net_card(value: Any) -> dict:
+    """A Net Card Score exactly as ``derive`` returns it: available with every count, or
+    unavailable with its reason (and the scoring data's digest when it had data)."""
     if not isinstance(value, dict):
-        raise Invalid("mapping")
-    return _json(value)
+        raise Invalid("net card")
+    if value.get("available") is True:
+        decoded = _decoded_fields(value, _AVAILABLE_NET_CARD)
+        if decoded["denominator"] == 0:
+            raise Invalid("net card")
+        return decoded
+    if value.get("available") is not False or not {"available", "reason"} <= set(value):
+        raise Invalid("net card")
+    if not set(value) <= {"available", "reason", "scoring_data_digest"}:
+        raise Invalid("net card")
+    return {name: (item if name == "available" else _str(item)) for name, item in value.items()}
 
 
 def _encode_datetime(value: datetime | None) -> str | None:
@@ -450,8 +562,8 @@ def _score(value: Any) -> Score:
     return Score(
         _bool(evaluated),
         _optional(_number)(pass_rate),
-        _optional(_int)(passed),
-        _optional(_int)(total),
+        _optional(_count)(passed),
+        _optional(_count)(total),
     )
 
 
@@ -467,7 +579,9 @@ def _request_costs(value: Any) -> tuple[tuple[int, Decimal], ...]:
     costs = []
     for item in value:
         timestamp, usd = _sized(item, 2)
-        costs.append((_int(timestamp), _decimal(usd)))
+        if timestamp_ms(timestamp) is None:
+            raise Invalid("timestamp")
+        costs.append((timestamp, _decimal(usd)))
     return tuple(costs)
 
 
@@ -478,13 +592,13 @@ def _decoded_fields(value: Any, decoders: dict[str, Callable[[Any], Any]]) -> di
 
 
 _USAGE_FIELDS: dict[str, Callable[[Any], Any]] = {
-    "provider": _str,
+    "provider": _one_of("claude", "codex"),
     "utilization_percent": _number,
-    "window_minutes": _int,
+    "window_minutes": _count,
     "resets_at": _datetime,
     "observed_at": _optional(_datetime),
     "bound": _optional(_datetime),
-    "window": _str,
+    "window": _one_of(WEEKLY, FABLE),
 }
 
 
@@ -528,15 +642,15 @@ _SUMMARY_FIELDS: dict[str, Callable[[Any], Any]] = {
     "status": _optional(_str),
     "started_at": _optional(_datetime),
     "stopped_at": _optional(_datetime),
-    "budget_seconds": _optional(_int),
+    "budget_seconds": _optional(_count),
     "scores": _scores,
     "cost": _optional(_decimal),
     "cost_complete": _bool,
     "cost_completeness": _optional(_str),
-    "cost_source": _str,
-    "unpriced_requests": _int,
-    "agent_turns": _optional(_int),
-    "total_tokens": _optional(_int),
+    "cost_source": _one_of("reported", "estimated"),
+    "unpriced_requests": _count,
+    "agent_turns": _optional(_count),
+    "total_tokens": _optional(_count),
     "login_profile": _optional(_str),
     "host_label": _optional(_str),
     "candidate": _candidate,
@@ -547,7 +661,7 @@ _SUMMARY_FIELDS: dict[str, Callable[[Any], Any]] = {
     "recovery_of": _optional(_str),
     "execution_run_id": _optional(_str),
     "excluded": _optional(_str),
-    "net_card": _optional(_mapping),
+    "net_card": _optional(_net_card),
     "fable_usage_reading": _optional(_usage),
 }
 

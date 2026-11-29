@@ -253,10 +253,12 @@ class Monitor:
 
     def _open_cache(self) -> None:
         state_root = self.path("state_root")
-        directory = self.cache_dir or (state_root / "cache" / "monitor" if state_root else None)
-        if directory is None:
+        if self.cache_dir is not None:
+            self._disk = MonitorCache(self.cache_dir)
+        elif state_root is not None:
+            self._disk = MonitorCache(state_root / "cache" / "monitor", root=state_root)
+        else:
             return
-        self._disk = MonitorCache(directory)
         if self.rebuild_cache:
             self._generation, self._force_save = new_generation(), True
             return

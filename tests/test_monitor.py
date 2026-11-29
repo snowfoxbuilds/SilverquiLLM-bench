@@ -857,8 +857,10 @@ def test_history_rereads_only_changed_records(tmp_path, monkeypatch):
     changed = write_record(repo, "run-a")
     write_record(repo, "run-b")
     reads = []
-    original = history.read_json
-    monkeypatch.setattr(history, "read_json", lambda path: reads.append(path) or original(path))
+    original = history.read_json_settled
+    monkeypatch.setattr(
+        history, "read_json_settled", lambda path: reads.append(path) or original(path)
+    )
     store = HistoryStore(repo)
     store.runs()
     assert len(reads) == 4

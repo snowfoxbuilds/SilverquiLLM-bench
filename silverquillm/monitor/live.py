@@ -13,7 +13,7 @@ from pathlib import Path
 from silverquillm.karn.records import InvalidRunRecordError, KarnIdentity
 from silverquillm.karn.subscription_usage import provider_for
 
-from ._read import count, file_identity, instant, mapping, read_json
+from ._read import count, file_identity, instant, mapping, read_json, read_json_settled
 from .candidates import CandidateDisplay, candidate_display
 from .containers import RunContainer
 from .history import RunSummary, validated_summary
@@ -137,9 +137,14 @@ class RecordCache:
             return None
         cached = self._retained.get(path)
         if cached is None or cached[0] != key:
-            document = mapping(read_json(path))
+            document, settled = read_json_settled(path)
+            document = mapping(document)
             summary = validated_summary(document.get("manifest"), document.get("scores"), path)
             cached = (key, summary)
+            if not settled:
+                # A read that failed for a moment judges nothing: the next poll reads again.
+                self._retained.pop(path, None)
+                return summary if summary is not None else UNREADABLE
             self._retained[path] = cached
             self.changed = True
         return cached[1] if cached[1] is not None else UNREADABLE
@@ -157,7 +162,12 @@ class RecordCache:
         key = (file_identity(manifest), file_identity(scores))
         cached = self._published.get(directory)
         if cached is None or cached[0] != key:
-            cached = (key, _published_summary(directory, read_json(manifest), read_json(scores)))
+            (manifest_document, manifest_settled) = read_json_settled(manifest)
+            (scores_document, scores_settled) = read_json_settled(scores)
+            cached = (key, _published_summary(directory, manifest_document, scores_document))
+            if not (manifest_settled and scores_settled):
+                self._published.pop(directory, None)
+                return cached[1] if cached[1] is not None else UNREADABLE
             self._published[directory] = cached
             self.changed = True
         return cached[1] if cached[1] is not None else UNREADABLE
