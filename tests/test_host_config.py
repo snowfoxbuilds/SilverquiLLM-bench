@@ -256,3 +256,15 @@ def test_any_failure_reading_the_config_is_a_host_config_error_naming_the_file(t
     path.write_text(text)
     with pytest.raises(hc.HostConfigError, match=str(path)):
         hc.load_host_config(path)
+
+
+def test_a_huge_gpu_slots_entry_names_its_key_and_a_keyless_failure_keeps_the_error_type(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[model_server]\ngpu_slots = ["' + "1" * 5000 + '"]\n')
+    with pytest.raises(hc.HostConfigError, match=r"model_server\.gpu_slots") as named:
+        hc.load_host_config(path)
+    assert str(path) in str(named.value) and "limit" in str(named.value)
+    path.write_text("max_live_runs = " + "[" * 3000 + "]" * 3000 + "\n")
+    with pytest.raises(hc.HostConfigError, match="RecursionError") as keyless:
+        hc.load_host_config(path)
+    assert str(path) in str(keyless.value) and "model_server" not in str(keyless.value)
