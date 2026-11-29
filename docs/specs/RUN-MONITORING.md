@@ -77,6 +77,7 @@ The configuration file also carries the monitor's own settings (grilling 2026-10
 | `[usage_rates] codex` | `5` | Run Cost in USD that counts as 1% of a Codex Login Profile's weekly allowance |
 | `[usage_rates] claude` | `25` | Run Cost in USD that counts as 1% of a Claude Login Profile's weekly allowance |
 | `[monitor] theme` | the built-in theme | Theme name, see Look and feel |
+| `monitor_snapshot` | unset, no file | Where an open dashboard keeps its Monitor Snapshot, see Command and scope; a relative path resolves from the file's directory |
 
 A provider is named by its login plugin: `karn-codex-login` is `codex`, `karn-claude-login` is `claude`.
 

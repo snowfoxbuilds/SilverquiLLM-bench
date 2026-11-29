@@ -27,6 +27,7 @@ batches_dir = "~/raw-bench-results/batches"
 runs_dir = "~/raw-bench-results/runs"
 host_label = "dota-pc"                        # else SILVERQUILLM_HOST_LABEL, else the hostname
 # state_root = "~/.local/state/silverquillm"   # the default
+# monitor_snapshot = "~/raw-bench-results/status/top.json"  # an open `top` keeps the `top --json` document here
 ```
 
 ## Build and enroll

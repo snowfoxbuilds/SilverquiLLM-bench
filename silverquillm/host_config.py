@@ -85,6 +85,9 @@ class HostConfig:
     anthropic_concurrency: int | None = None
     """``[model_server] anthropic_concurrency``: how many Anthropic-engine runs may be live at
     once; None for the bench's default (#291)."""
+    monitor_snapshot: Path | None = None
+    """Where an open dashboard keeps its Monitor Snapshot; None writes none
+    (RUN-MONITORING.md, Command and scope)."""
 
 
 @dataclass(frozen=True)
@@ -115,19 +118,18 @@ def load_host_config(
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise HostConfigError(f"{path}: {error}") from None
     unknown = sorted(
-        set(document) - set(LOCATIONS) - {"usage_rates", "monitor", "host_label", "model_server"}
+        set(document)
+        - set(LOCATIONS)
+        - {"usage_rates", "monitor", "host_label", "model_server", "monitor_snapshot"}
     )
     if unknown:
         raise HostConfigError(f"{path}: unknown key(s) {', '.join(unknown)}")
-    locations = {}
-    for key in LOCATIONS:
-        if key in document:
-            value = document[key]
-            if not isinstance(value, str) or not value.strip():
-                raise HostConfigError(f"{path}: {key} must be a non-empty path string")
-            location = Path(value).expanduser()
-            # A relative path is relative to the file, never to whichever directory a command runs in.
-            locations[key] = location if location.is_absolute() else path.parent / location
+    locations = {key: _file_path(path, key, document[key]) for key in LOCATIONS if key in document}
+    monitor_snapshot = (
+        _file_path(path, "monitor_snapshot", document["monitor_snapshot"])
+        if "monitor_snapshot" in document
+        else None
+    )
     host_label = document.get("host_label")
     if host_label is not None and (not isinstance(host_label, str) or not host_label.strip()):
         raise HostConfigError(f"{path}: host_label must be a non-empty string")
@@ -138,8 +140,17 @@ def load_host_config(
         usage_rates=_usage_rates(path, document.get("usage_rates", {})),
         theme=_theme(path, document.get("monitor", {})),
         host_label=host_label,
+        monitor_snapshot=monitor_snapshot,
         **_model_server(path, document.get("model_server", {})),
     )
+
+
+def _file_path(path: Path, key: str, value) -> Path:
+    if not isinstance(value, str) or not value.strip():
+        raise HostConfigError(f"{path}: {key} must be a non-empty path string")
+    location = Path(value).expanduser()
+    # A relative path is relative to the file, never to whichever directory a command runs in.
+    return location if location.is_absolute() else path.parent / location
 
 
 def _model_server(path: Path, table) -> dict:

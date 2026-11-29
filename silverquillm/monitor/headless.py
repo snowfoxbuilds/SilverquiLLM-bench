@@ -6,6 +6,7 @@ It is built from the same ``MonitorSnapshot`` the dashboard draws, so the run st
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -164,6 +165,11 @@ def _gpu_slot(status: GpuSlotStatus) -> dict:
         ),
         "gpus_reason": status.gpus_reason,
     }
+
+
+def snapshot_text(snapshot: MonitorSnapshot) -> str:
+    """The document exactly as ``top --json`` prints it and the Monitor Snapshot file holds it."""
+    return json.dumps(snapshot_document(snapshot), indent=2) + "\n"
 
 
 def snapshot_document(snapshot: MonitorSnapshot) -> dict:
