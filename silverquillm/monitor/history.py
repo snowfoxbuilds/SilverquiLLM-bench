@@ -458,7 +458,7 @@ class HistoryStore:
             return cached
         self._scoring_checked.add(benchmark)
         root = self.bench_root / "benchmarks" / benchmark
-        state = tuple(_state(root / name) for name in (*SCORING_FILES, "config.json"))
+        state = tuple(file_identity(root / name) for name in (*SCORING_FILES, "config.json"))
         if cached is None or cached[0] != state:
             try:
                 data = benchmark_scoring_data(self.bench_root, benchmark)

@@ -6,10 +6,10 @@ nothing the moment decides, such as a weekly percentage, is ever kept.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
-import pickle
-import threading
+import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -105,14 +105,20 @@ def test_a_cache_from_other_code_is_never_read(tmp_path, reads, monkeypatch):
     assert _record_reads(reads)
 
 
+def _header(version: str | None = None) -> bytes:
+    version = disk_cache.code_version() if version is None else version
+    return json.dumps({"format": disk_cache.FORMAT, "version": version, "generation": "g"}).encode()
+
+
 @pytest.mark.parametrize(
     "content",
     [
         b"",
-        b"not a pickle",
-        pickle.dumps({"version": "x"}),
-        # A file naming a class outside the cache's own values is refused unread.
-        pickle.dumps({"version": None, "payload": threading.Lock}),
+        b"not json",
+        _header("x") + b"\n{}",
+        _header() + b"\n[]",
+        # A pickle, as an earlier format wrote, is never unpickled.
+        b"\x80\x05\x95\x00\x00\x00\x00\x00\x00\x00\x00}\x94.",
     ],
 )
 def test_a_corrupt_or_foreign_cache_reads_as_empty(tmp_path, content):
@@ -288,3 +294,219 @@ async def test_the_top_bar_says_the_cache_is_building_until_the_first_snapshot()
         app.poll()
         await _settle(app, pilot)
         assert "building the monitor cache" not in str(app.query_one("#topbar").render())
+
+
+def _cached_document(cache: Path) -> tuple[dict, dict]:
+    header, _, payload = (cache / CACHE_FILE).read_bytes().partition(b"\n")
+    return json.loads(header), json.loads(payload)
+
+
+def _write_document(cache: Path, header: dict, payload: dict) -> None:
+    (cache / CACHE_FILE).write_bytes(
+        json.dumps(header).encode() + b"\n" + json.dumps(payload).encode()
+    )
+
+
+def test_a_summary_survives_the_file_unchanged(tmp_path):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1", usage=claude_usage(30.0), requests=[at(60, "5.25")])
+    first, _ = _snapshot(host, cache)
+    [kept] = first.history()
+    loaded = MonitorCache(cache).load()
+    [(_, _, summary)] = loaded.payload["history"].values()
+    assert summary == kept
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("run_date", "not a date"),
+        ("cost", "1" * 5000),
+        ("cost", "NaN"),
+        ("scores", {"target": [1, 0.5, 1, 2]}),
+        ("request_costs", [[1, 2]]),
+        ("candidate", {"name": "x"}),
+        ("path", "relative/path"),
+        ("unpriced_requests", True),
+    ],
+)
+def test_a_cached_value_of_the_wrong_type_drops_its_entry(tmp_path, field, value):
+    """A wrong value never reaches the monitor: its entry is derived again."""
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    _snapshot(host, cache)
+    header, payload = _cached_document(cache)
+    for entry in payload["history"]:
+        entry[3][field] = value
+    _write_document(cache, header, payload)
+    loaded = MonitorCache(cache).load()
+    assert loaded is not None and loaded.payload["history"] == {}
+    _, snapshot = _snapshot(host, cache)
+    assert snapshot.counts.finished_total == 1
+
+
+def test_a_long_number_in_the_file_is_refused_at_once(tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / CACHE_FILE).write_bytes(_header() + b"\n" + b"[" + b"9" * 4_000_000 + b"]")
+    started = time.monotonic()
+    assert MonitorCache(cache).load() is None
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink", "directory"])
+def test_anything_but_a_regular_file_at_the_cache_path_reads_as_empty(tmp_path, kind):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    path = cache / CACHE_FILE
+    if kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "symlink":
+        target = tmp_path / "elsewhere"
+        target.write_bytes(_header() + b"\n{}")
+        path.symlink_to(target)
+    else:
+        path.mkdir()
+    started = time.monotonic()
+    assert MonitorCache(cache).load() is None
+    assert MonitorCache(cache).current_generation() is None
+    assert time.monotonic() - started < 2
+
+
+def test_the_code_version_covers_package_data_and_survives_unreadable_files(tmp_path, monkeypatch):
+    package = tmp_path / "package"
+    package.mkdir()
+    (package / "module.py").write_text("x = 1\n")
+    (package / "definition-v5.schema.json").write_text("{}")
+    monkeypatch.setattr(disk_cache, "PACKAGE_ROOT", package)
+    before = disk_cache._code_version()
+    (package / "definition-v5.schema.json").write_text('{"type": "object"}')
+    after = disk_cache._code_version()
+    assert after != before, "a schema the validation reads is part of the version"
+    (package / ".#module.py").symlink_to(package / "absent")  # an editor's lock file
+    (package / "unreadable.py").write_text("y = 2\n")
+    (package / "unreadable.py").chmod(0)
+    assert disk_cache._code_version() not in (before, after)
+
+
+def test_a_process_whose_code_changed_on_disk_writes_no_cache(tmp_path, monkeypatch):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    monkeypatch.setattr(disk_cache, "_code_version", lambda: "the files after a checkout update")
+    monitor, _ = _snapshot(host, cache)
+    assert not (cache / CACHE_FILE).exists()
+    assert "code changed" in monitor.cache_error
+
+
+def test_the_scoring_key_is_the_files_identity(tmp_path):
+    """A scoring file replaced by rename with its time and size restored is a change."""
+    path = tmp_path / "attribution.json"
+    path.write_text("{}")
+    before = live.file_identity(path)
+    info = path.stat()
+    replacement = tmp_path / "new.json"
+    replacement.write_text("[]")
+    os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
+    os.replace(replacement, path)
+    assert live.file_identity(path) != before
+
+
+def test_a_rebuild_that_cannot_take_the_lock_fails_top_json(tmp_path, capsys):
+    from silverquillm.top import print_snapshot
+
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    _snapshot(host, cache)
+    generation = MonitorCache(cache).current_generation()
+    options = {
+        "environ": host.environ,
+        "docker": lambda: ([], None),
+        "proc_locks": host.locks,
+        "clock": lambda: host.now,
+        "sample_usage": False,
+        "cache_dir": cache,
+        "cache_wait": 0.2,
+    }
+    given = {"runs_dir": host.runs, "results_repo": host.repo, "state_root": host.state}
+    descriptor = os.open(cache / LOCK_FILE, os.O_RDWR)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        assert print_snapshot(given, rebuild_cache=True, **options) == 1
+    finally:
+        os.close(descriptor)
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["counts"]["finished_total"] == 1
+    assert str(cache / LOCK_FILE) in captured.err
+    assert MonitorCache(cache).current_generation() == generation
+
+
+def test_a_dashboard_rebuild_never_blocks_its_poll_and_says_why_it_waits(tmp_path):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    cache.mkdir()
+    (cache / LOCK_FILE).touch()
+    descriptor = os.open(cache / LOCK_FILE, os.O_RDWR)
+    monitor = _monitor(host, cache, rebuild_cache=True)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        started = time.monotonic()
+        monitor.snapshot()
+        assert time.monotonic() - started < 3
+        assert monitor.cache_rebuild_pending
+        assert str(cache / LOCK_FILE) in monitor.cache_error
+        os.close(descriptor)
+        descriptor = None
+        host.now += timedelta(seconds=30)
+        monitor.snapshot()
+        assert not monitor.cache_rebuild_pending
+        assert monitor.cache_error is None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        monitor.close()
+
+
+def test_a_killed_writers_old_temporary_file_is_removed_and_a_recent_one_kept(tmp_path):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    cache.mkdir()
+    old, recent = cache / ".monitor-cache-old", cache / ".monitor-cache-recent"
+    old.write_bytes(b"x")
+    recent.write_bytes(b"x")
+    hours_ago = time.time() - 2 * 3600
+    os.utime(old, (hours_ago, hours_ago))
+    _snapshot(host, cache)
+    assert not old.exists() and recent.exists()
+
+
+def test_a_vanished_run_directory_takes_its_verdicts_out_of_the_cache(tmp_path):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    gone = publish(host.repo, "r1")
+    publish(host.repo, "r2")
+    _snapshot(host, cache)
+    assert any(str(gone) in entry[0] for entry in _cached_document(cache)[1]["history"])
+    import shutil
+
+    shutil.rmtree(gone)
+    _snapshot(host, cache)
+    _, payload = _cached_document(cache)
+    paths = [entry[0] for entry in payload["history"]] + [
+        entry[0] for kind in ("retained", "published") for entry in payload["records"][kind]
+    ]
+    assert not any(str(gone) in path for path in paths)
+
+
+@synchronous
+async def test_the_top_bar_shows_why_the_cache_is_not_written_until_it_is():
+    monitor = FakeMonitor()
+    monitor.cache_error = (
+        "monitor cache rebuild not written yet: /state/cache/monitor/monitor-cache.lock"
+    )
+    app = _app(monitor)
+    async with app.run_test(size=(200, 44)) as pilot:
+        await _settle(app, pilot)
+        assert "monitor-cache.lock" in str(app.query_one("#topbar").render())
+        monitor.cache_error = None
+        app.poll()
+        await _settle(app, pilot)
+        assert "monitor-cache.lock" not in str(app.query_one("#topbar").render())

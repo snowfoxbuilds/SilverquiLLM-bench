@@ -110,8 +110,12 @@ class RecordCache:
     """A verdict was added or dropped since the Monitor Cache last saved these."""
 
     def export(self) -> dict:
-        """The verdicts, for the Monitor Cache."""
-        return {"retained": dict(self._retained), "published": dict(self._published)}
+        """The verdicts whose files are still there, for the Monitor Cache: a run directory
+        that went away takes its verdicts with it."""
+        return {
+            "retained": {path: v for path, v in self._retained.items() if os.path.lexists(path)},
+            "published": {path: v for path, v in self._published.items() if os.path.lexists(path)},
+        }
 
     def adopt(self, exported: object) -> None:
         """Take verdicts a Monitor Cache kept; an entry of the wrong shape is left out."""

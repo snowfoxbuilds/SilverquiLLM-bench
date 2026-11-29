@@ -217,6 +217,9 @@ class Monitor:
     """Start from an empty cache and replace the Monitor Cache's generation with this one."""
     cache_dir: Path | None = None
     """Where the Monitor Cache lives instead of ``<state_root>/cache/monitor``."""
+    cache_wait: float = 0.0
+    """How long a rebuild waits for another writer's lock before trying again on a later
+    poll; a one-shot ``top --json`` waits, the dashboard never blocks its poll."""
 
     def __post_init__(self):
         self._config_error: str | None = None
@@ -274,19 +277,44 @@ class Monitor:
             return
         payload = {"records": self._records.export(), "history": self.history_store.export()}
         generation = self._generation or new_generation()
-        outcome = disk.save(
-            payload,
-            generation,
-            expected=self._generation,
-            force=self._force_save,
-            wait=5.0 if self._force_save else 0.0,
-        )
+        force = self._force_save
+        try:
+            outcome = disk.save(
+                payload,
+                generation,
+                expected=self._generation,
+                force=force,
+                wait=self.cache_wait if force else 0.0,
+            )
+            if outcome == "adopt":
+                # A rebuild elsewhere replaced the generation: it wins over what this one
+                # kept, unless it cannot be read, when this one replaces it.
+                loaded = disk.load()
+                if loaded is not None:
+                    self._adopt(loaded)
+                    return
+                outcome = disk.save(payload, generation, expected=None, force=True)
+        except Exception as error:  # noqa: BLE001 -- the cache never fails a poll
+            disk.error = f"monitor cache not written: {error}"
+            return
         if outcome == "written":
             self._generation, self._force_save = generation, False
             self._records.changed = self.history_store.changed = False
-        elif outcome == "adopt":
-            # A rebuild elsewhere replaced the generation: it wins over what this one kept.
-            self._adopt(disk.load())
+
+    @property
+    def cache_rebuild_pending(self) -> bool:
+        """A rebuild this monitor was asked for is not yet on disk."""
+        return self._disk is not None and self.rebuild_cache and self._force_save
+
+    @property
+    def cache_error(self) -> str | None:
+        """Why the Monitor Cache could not be written, while it cannot; None otherwise."""
+        disk = self._disk
+        if disk is None:
+            return None
+        if self.cache_rebuild_pending and disk.error is None:
+            return f"monitor cache rebuild not written yet: {disk.lock_path}"
+        return disk.error
 
     def _resolve(self) -> dict[str, ResolvedLocation]:
         try:

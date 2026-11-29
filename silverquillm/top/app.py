@@ -77,6 +77,8 @@ class Polled:
     runs: list[RunSummary]
     snapshot_error: str | None = None
     """Why the Monitor Snapshot file could not be written, while it cannot."""
+    cache_error: str | None = None
+    """Why the Monitor Cache could not be written, while it cannot."""
 
 
 @dataclass(frozen=True)
@@ -152,6 +154,7 @@ class MonitorApp(App):
         self.snapshot_writer = snapshot_writer
         self.snapshot_error: str | None = None
         self.poll_error: str | None = None
+        self.cache_error: str | None = None
         """Why the last poll failed, until one succeeds."""
         self.snapshot: MonitorSnapshot | None = None
         self.runs: list[RunSummary] = []
@@ -272,6 +275,7 @@ class MonitorApp(App):
         result = message.result
         if isinstance(result, Polled):
             self.snapshot_error, self.poll_error = result.snapshot_error, None
+            self.cache_error = result.cache_error
             self._apply(result.snapshot, result.runs)
         elif isinstance(result, Failed) and message.kind == "poll":
             # The next poll still runs; the last good snapshot stays on screen meanwhile.
@@ -303,7 +307,12 @@ class MonitorApp(App):
             runs = self.monitor.history()
         # Written here, off the UI thread, from the poll the dashboard is about to draw.
         writer = self.snapshot_writer
-        return Polled(snapshot, runs, writer.offer(snapshot) if writer is not None else None)
+        return Polled(
+            snapshot,
+            runs,
+            writer.offer(snapshot) if writer is not None else None,
+            getattr(self.monitor, "cache_error", None),
+        )
 
     def _apply(self, snapshot: MonitorSnapshot, runs: list[RunSummary]) -> None:
         self.snapshot, self.runs = snapshot, runs
@@ -491,6 +500,8 @@ class MonitorApp(App):
             parts.append("  " + _tag(look.style("bad"), escape(self.snapshot_error)))
         if self.poll_error:
             parts.append("  " + _tag(look.style("bad"), escape(f"poll failed: {self.poll_error}")))
+        if self.cache_error:
+            parts.append("  " + _tag(look.style("warn"), escape(self.cache_error)))
         self.query_one("#topbar", Static).update("".join(parts))
         profiles = isinstance(self.focused, PoolPanel)
         hints = {

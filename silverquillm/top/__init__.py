@@ -87,13 +87,14 @@ def print_snapshot(
     given: Mapping[str, Path | None],
     *,
     stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
     rebuild_cache: bool = False,
     **monitor_options,
 ) -> int:
     """Write one snapshot of what the monitor shows as JSON; needs no terminal or extra.
 
     It reads and updates the Monitor Cache; ``rebuild_cache`` starts from nothing and
-    replaces the cache's generation instead."""
+    replaces the cache's generation instead, and fails (1) when it could not write it."""
     from silverquillm.monitor import Monitor
     from silverquillm.monitor.headless import snapshot_text
 
@@ -105,12 +106,18 @@ def print_snapshot(
             "sample_usage": True,
             "persist_cache": True,
             "rebuild_cache": rebuild_cache,
+            "cache_wait": 5.0,
             **monitor_options,
         },
     )
     try:
         text = snapshot_text(monitor.snapshot())
+        rebuild_failed = getattr(monitor, "cache_rebuild_pending", False)
+        cache_error = getattr(monitor, "cache_error", None)
     finally:
         monitor.close()
     stdout.write(text)
+    if rebuild_failed:
+        (stderr or sys.stderr).write(f"{cache_error or 'monitor cache rebuild not written'}\n")
+        return 1
     return 0
