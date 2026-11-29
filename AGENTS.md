@@ -52,7 +52,7 @@ All specs, code, and agent instructions use these terms exactly.
 | `TEST-INTERFACE.md` | The immutable Test Interface (`test_interface`) for Audited Tests from smoke and fra-hard-v2 onward: construction with a starting position, play only through `run`, the Player View, judging by consequence, and the engine surface a candidate must keep |
 | `BENCHMARK-CANDIDATES.md` | Retired: the removed Candidate Bundle promotion, batch, and publication pipeline, and what of it remains readable |
 | `BENCH-CONTRACT.md` | Historical Candidate Bundle and production Implementer Run contract (vendored read-only from the-ozolith); reference for legacy candidates |
-| `KARN-BENCHMARK-CONTRACT.md` | The bench-owned Karn consumer contract (v4 and v5 definitions): explicit builds, independent execution, grading isolation, implementation-only tasks, and subscription authentication with Cooldown Schedules and Usage Limits |
+| `KARN-BENCHMARK-CONTRACT.md` | The bench-owned Karn consumer contract (v4 and v5 definitions): explicit builds, independent execution, grading isolation, implementation-only tasks, subscription authentication with Cooldown Schedules and Usage Limits, and opt-in, best-effort resuming of Held Runs in Run Legs |
 | `LOCAL-MODEL-SERVER.md` | The bench-started llama.cpp server for pi constructs: recipe declaration, GPU Slots on shared multi-GPU hosts and their Cooldown Schedules, the observing relay, and the host facts a record carries |
 | `KNOWN-ISSUES.md` | Known issues encountered during benchmark-runner development, with the fixes applied |
 

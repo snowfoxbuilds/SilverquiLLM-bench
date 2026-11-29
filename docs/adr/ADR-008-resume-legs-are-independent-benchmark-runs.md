@@ -77,6 +77,7 @@ Detailed resume decisions that refine the decision above. The resume *behavior* 
 
 - **2026-05-30**: Settled that Resume Legs are never leaderboard-valid (`run_summary.json.leaderboard_valid = false`); the original ADR had deferred this. Consolidated the detailed resume implementation decisions from BENCHMARK-RUNNER.md into the Decision Details section.
 - **2026-09-26 (#85)**: The resume and chain commands moved under `silverquillm legacy` with the rest of the `--image` lineage (ADR-014); the decision is unchanged.
+- **2026-11-29 (ADR-025)**: This decision now covers the historical `--image` lineage only. A Karn run that is resumed stays one Benchmark Run made of Run Legs (ADR-025), because its record is written once at the end and each leg adds its own evidence directory.
 
 ## Relevant PRs
 
