@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import contextlib
 import os
-import tempfile
+import secrets
+import stat
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -31,7 +32,7 @@ class SnapshotWriter:
         self.interval = interval
         self.clock = clock
         self.error: str | None = None
-        """Why the last attempt failed; None once one succeeds."""
+        """Why the last attempt failed, the reason then the path; None once one succeeds."""
         self._last_attempt: float | None = None
 
     def offer(self, snapshot: MonitorSnapshot) -> str | None:
@@ -45,22 +46,26 @@ class SnapshotWriter:
             _replace(self.path, snapshot_text(snapshot))
         except Exception as error:  # noqa: BLE001 - a failed write must never cost the poll
             reason = error.strerror if isinstance(error, OSError) and error.strerror else error
-            self.error = f"snapshot not written to {self.path}: {reason}"
+            self.error = f"{reason}: {self.path}"
         else:
             self.error = None
         return self.error
 
 
 def _replace(path: Path, text: str) -> None:
-    """A reader sees the old file or the new one, never part of one."""
+    """A reader sees the old file or the new one, never part of one. A new file gets 0644
+    less the umask; a replaced one keeps the mode it had, so an operator's chmod survives."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(
-        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
-    )
+    try:
+        kept_mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        kept_mode = None
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            # mkstemp makes the file private; a snapshot holds no secret and is meant to be read.
-            os.fchmod(handle.fileno(), 0o644)
+            if kept_mode is not None:
+                os.fchmod(handle.fileno(), kept_mode)
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
