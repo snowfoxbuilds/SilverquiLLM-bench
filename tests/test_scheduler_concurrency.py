@@ -8,6 +8,7 @@ import json
 import multiprocessing
 import os
 import signal
+import subprocess
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -29,6 +30,7 @@ from silverquillm.karn.model_server import (
     gpu_slots,
 )
 from silverquillm.karn.scheduler_worker import SpawnWorker, owner_alive, process_identity
+from silverquillm.monitor.containers import run_containers
 from silverquillm.queue_state import SchedulerLock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -174,6 +176,71 @@ def _cap_from_file(state):
     return int(text)
 
 
+def _container(run_id, *, running=True):
+    """One ``docker container inspect`` row of a run container, as the monitor's tests record it."""
+    return {
+        "Name": "/sq-run-" + run_id,
+        "Config": {"Labels": {"org.silverquillm.run": run_id}},
+        "State": {
+            "Running": running,
+            "StartedAt": "2026-10-07T11:00:30.5Z",
+            "FinishedAt": "0001-01-01T00:00:00Z",
+        },
+        "Mounts": [{"Destination": "/workspace", "Source": f"/runs/{run_id}/workspace"}],
+    }
+
+
+def _proxy(run_id):
+    """The run's proxy carries the run label too, and is not a run."""
+    return {
+        "Name": "/sq-proxy-" + run_id,
+        "Config": {"Labels": {"org.silverquillm.run": run_id}},
+        "State": {"Running": True},
+    }
+
+
+def _docker_listing(rows, *, calls=None, ps_code=0, inspect=None):
+    """A faked ``docker`` runner answering ``ps -q --no-trunc`` with one id per line and
+    ``container inspect`` with the JSON rows, whatever the arguments ask for."""
+
+    def docker(arguments):
+        if calls is not None:
+            calls.append(arguments)
+        if isinstance(rows, Exception):
+            raise rows
+        if arguments[0] == "ps":
+            ids = "".join(f"{index:064x}\n" for index in range(len(rows)))
+            return SimpleNamespace(stdout=ids.encode(), returncode=ps_code)
+        body = json.dumps(rows).encode() if inspect is None else inspect
+        return SimpleNamespace(stdout=body, returncode=0)
+
+    return docker
+
+
+def _container_reader(rows, **options):
+    return functools.partial(run_containers, _docker_listing(rows, **options), running_only=True)
+
+
+def _containers_from_file(state):
+    """The test's run containers: a number in ``containers`` for that many running ones (each
+    with its proxy), else ``down``, ``timeout`` or no file for none. Every call is logged."""
+    path = state / "containers"
+    mode = path.read_text().strip() if path.exists() else "0"
+    calls = []
+    if mode == "down":
+        rows = FileNotFoundError("docker")
+    elif mode == "timeout":
+        rows = subprocess.TimeoutExpired("docker", 5)
+    else:
+        ids = [f"{number:032x}" for number in range(int(mode))]
+        rows = [row for run_id in ids for row in (_container(run_id), _proxy(run_id))]
+    result = _container_reader(rows, calls=calls)()
+    log = state / "docker.calls"
+    with log.open("a") as handle:
+        handle.writelines(" ".join(call) + "\n" for call in calls)
+    return result
+
+
 def make_scheduler(directory, state, **extra):
     return KarnScheduler(
         directory,
@@ -189,6 +256,7 @@ def make_scheduler(directory, state, **extra):
             ),
             "gpu_reader": _no_gpus,
             "live_run_cap": functools.partial(_cap_from_file, state),
+            "container_reader": functools.partial(_containers_from_file, state),
             **extra,
         },
     )
@@ -920,6 +988,131 @@ def test_max_live_runs_holds_every_batch_until_a_live_run_finishes(tmp_path):
         (state / "other.release").touch()
         _wait_file(state / "count")
     assert (state / "count").read_text() == "3"
+
+
+def test_running_containers_beyond_the_schedulers_own_runs_hold_every_batch(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    _publish(state / "max-live-runs", "2")
+    _batch(directory, ["one"])
+    with _running(directory, state):
+        _wait_file(state / "one.started")
+        # A login is free and the scheduler's own set is one, but two containers run besides:
+        # direct runs, runs whose worker died, or another scheduler's.
+        _publish(state / "containers", "2")
+        _batch(directory, ["two"], batch="b")
+        time.sleep(0.6)
+        assert not (state / "two.attempts").exists()
+        _publish(state / "containers", "1")
+        _wait_file(state / "two.started")
+        (state / "one.release").touch()
+        (state / "two.release").touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "2"
+    assert (
+        "ps -q --no-trunc --filter label=org.silverquillm.run"
+        in (state / "docker.calls").read_text()
+    )
+
+
+def test_the_cap_alone_never_asks_docker(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    _publish(state / "containers", "9")
+    _batch(directory, ["one", "two"])
+    with _running(directory, state):
+        _wait_file(state / "one.started")
+        _wait_file(state / "two.started")
+        (state / "one.release").touch()
+        (state / "two.release").touch()
+        _wait_file(state / "count")
+    assert not (state / "docker.calls").exists()
+
+
+@pytest.mark.parametrize(
+    ("containers", "own", "cap", "under"),
+    [
+        (3, 1, 3, False),
+        (3, 1, 4, True),
+        (1, 3, 3, False),
+        (1, 3, 4, True),
+        (2, 2, 2, False),
+        (0, 0, 1, True),
+    ],
+)
+def test_the_cap_counts_the_larger_of_the_schedulers_runs_and_the_containers(
+    tmp_path, containers, own, cap, under
+):
+    rows = [_container(f"{number:032x}") for number in range(containers)]
+    rows.append(_container("f" * 32, running=False))
+    rows.append(_proxy("a" * 32))
+    scheduler = make_scheduler(
+        tmp_path / "batches",
+        tmp_path / "state",
+        live_run_cap=lambda: cap,
+        container_reader=_container_reader(rows),
+    )
+    assert scheduler._under_live_run_cap(own) is under
+
+
+@pytest.mark.parametrize(
+    "listing",
+    [
+        {"rows": FileNotFoundError("docker")},
+        {"rows": subprocess.TimeoutExpired("docker", 5)},
+        {"rows": [], "ps_code": 1},
+        {"rows": [_container("a" * 32)], "inspect": b"not json"},
+        {"rows": RuntimeError("boom")},
+    ],
+)
+def test_unreadable_docker_falls_back_to_the_schedulers_count_and_logs_once(
+    tmp_path, caplog, listing
+):
+    scheduler = make_scheduler(
+        tmp_path / "batches",
+        tmp_path / "state",
+        live_run_cap=lambda: 2,
+        container_reader=_container_reader(**listing),
+    )
+    with caplog.at_level("INFO", logger="silverquillm.karn.batching"):
+        assert scheduler._under_live_run_cap(1) is True
+        assert scheduler._under_live_run_cap(1) is True
+        assert scheduler._under_live_run_cap(2) is False
+    unreadable = [r for r in caplog.records if "containers unreadable" in r.getMessage()]
+    assert len(unreadable) == 1
+    assert scheduler.dispatch_blocked is None
+
+
+def test_docker_readable_again_is_logged_once_and_counts_the_containers(tmp_path, caplog):
+    readings = [
+        _container_reader(FileNotFoundError("docker")),
+        _container_reader([_container("a" * 32), _container("b" * 32)]),
+        _container_reader([_container("a" * 32), _container("b" * 32)]),
+    ]
+    scheduler = make_scheduler(
+        tmp_path / "batches",
+        tmp_path / "state",
+        live_run_cap=lambda: 2,
+        container_reader=lambda: readings.pop(0)(),
+    )
+    with caplog.at_level("INFO", logger="silverquillm.karn.batching"):
+        assert [scheduler._under_live_run_cap(0) for _ in range(3)] == [True, False, False]
+    messages = [r.getMessage() for r in caplog.records if "containers" in r.getMessage()]
+    assert len(messages) == 2
+    assert "unreadable" in messages[0]
+    assert "readable again" in messages[1]
+
+
+def test_without_a_cap_docker_is_never_called(tmp_path):
+    calls = []
+    scheduler = make_scheduler(
+        tmp_path / "batches",
+        tmp_path / "state",
+        live_run_cap=lambda: None,
+        container_reader=_container_reader([_container("a" * 32)], calls=calls),
+    )
+    assert scheduler._under_live_run_cap(50) is True
+    assert calls == []
 
 
 def test_raising_max_live_runs_takes_effect_without_a_restart(tmp_path):

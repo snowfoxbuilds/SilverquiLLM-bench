@@ -45,6 +45,15 @@ MODEL_SERVER_POOL = "model_server"
 # Anthropic-engine runs, bounded by the host's relay slots (#291).
 ANTHROPIC_RELAY_POOL = "anthropic_relay"
 FORMATS = ("karn-v4", FORMAT)
+# Seconds each Docker call of the live-run cap may take before the scheduler's own count stands.
+LIVE_COUNT_DOCKER_TIMEOUT = 5
+
+
+def running_run_containers() -> tuple[list, str | None]:
+    """The run containers running on this host, and why they cannot be read if they cannot."""
+    from silverquillm.monitor.containers import docker_runner, run_containers
+
+    return run_containers(docker_runner(LIVE_COUNT_DOCKER_TIMEOUT), running_only=True)
 
 
 def load_batch(path: Path) -> dict | None:
@@ -428,6 +437,7 @@ class KarnScheduler:
         model_server_host: ModelServerHost | None = None,
         gpu_reader=None,
         live_run_cap=host_max_live_runs,
+        container_reader=None,
     ):
         self.directory = Path(batches_dir).resolve()
         self.options = {
@@ -449,6 +459,9 @@ class KarnScheduler:
         # The host's cap on live runs, read on every pass so a change needs no restart.
         self.live_run_cap = live_run_cap
         self.cap_state: str | None = None
+        # The host's running run containers, read only while a cap is set (a test injects it).
+        self.container_reader = container_reader or running_run_containers
+        self.container_state: str | None = None
         self.warnings = []
         # Why the latest pass could dispatch nothing at all, when its queue ledger failed.
         self.dispatch_blocked: str | None = None
@@ -608,12 +621,37 @@ class KarnScheduler:
                 logging.getLogger(__name__).info("dispatch running")
         return control["mode"] == "running"
 
+    def _host_live_runs(self, own: int) -> int:
+        """The larger of the scheduler's own live runs and the host's running run containers.
+
+        The containers cover direct runs, runs whose worker died and another scheduler's. When
+        Docker cannot be read, the scheduler's own count stands; each change is logged once.
+        """
+        try:
+            containers, problem = self.container_reader()
+        except Exception as error:  # noqa: BLE001 - a Docker failure must never escape dispatch
+            containers, problem = [], f"{type(error).__name__}: {error}"
+        if problem != self.container_state:
+            self.container_state = problem
+            if problem is None:
+                logging.getLogger(__name__).info("running containers readable again")
+            else:
+                logging.getLogger(__name__).warning(
+                    "running run containers unreadable (%s): max_live_runs counts only the"
+                    " scheduler's own live runs",
+                    problem,
+                )
+        if problem is not None:
+            return own
+        return max(own, sum(1 for container in containers if container.running))
+
     def _under_live_run_cap(self, live: int) -> bool:
         """Whether one more run may start beside ``live``; each change is logged once.
 
-        An unreadable host configuration starts nothing, as a damaged control file pauses, and
-        blocks dispatch so ``--once`` fails. Any ``Exception`` counts as unreadable: one that
-        escaped the scheduling loop would interrupt every live run.
+        The cap counts ``live`` or, when more are running, the host's run containers; with no
+        cap, Docker is not asked. An unreadable host configuration starts nothing, as a damaged
+        control file pauses, and blocks dispatch so ``--once`` fails. Any ``Exception`` counts
+        as unreadable: one that escaped the scheduling loop would interrupt every live run.
         """
         try:
             cap = self.live_run_cap()
@@ -621,7 +659,9 @@ class KarnScheduler:
             state = f"max_live_runs unreadable ({error})"
             self.dispatch_blocked = state
         else:
-            state = None if cap is None or live < cap else f"max_live_runs {cap} reached"
+            state = None
+            if cap is not None and self._host_live_runs(live) >= cap:
+                state = f"max_live_runs {cap} reached"
         if state != self.cap_state:
             self.cap_state = state
             if state is None:

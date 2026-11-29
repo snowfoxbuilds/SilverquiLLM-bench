@@ -254,7 +254,9 @@ An Anthropic-engine candidate is bounded by the host's relay slots, `anthropic_c
 Other candidates without a login plugin have no pool to bound concurrency, so the scheduler runs at most one of them at a time.
 A host may also cap its live runs in total, across every pool, with the host configuration's `max_live_runs` (grilling 2026-11-29).
 The scheduler reads it on every pass, so a change takes effect without a restart.
-The runs it counts are the scheduler's: its own workers and the launched Batch runs whose worker is still alive; a direct `silverquillm run` is not counted.
+Each pass counts the larger of two numbers: the scheduler's own live runs (its own workers and the launched Batch runs whose worker is still alive), and the run containers running on the host, read from Docker with the run container label.
+The containers also cover a direct `silverquillm run`, a run whose worker died, and a second scheduler on another Batch directory; the two numbers are never added, since a scheduler's own run has a container too.
+Docker is asked only while a cap is set, with a timeout of a few seconds; when it cannot be read, that pass counts the scheduler's own runs alone and the scheduler logs the change once.
 While they reach it, no entry starts in any Batch, so queue order is kept, and lowering it below the live count never stops a run.
 A host configuration the scheduler cannot read starts nothing until it is fixed, as a damaged control file pauses dispatch.
 Unset, the pools alone bound concurrency.
