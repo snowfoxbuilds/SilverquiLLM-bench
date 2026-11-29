@@ -32,7 +32,15 @@ from silverquillm.results_repo import (
     suite_keys,
 )
 
-from .definition import DIGEST, SCHEMES, KarnError, canonical, decode_definition, digest
+from .definition import (
+    DIGEST,
+    MAX_CACHED_INPUT,
+    SCHEMES,
+    KarnError,
+    canonical,
+    decode_definition,
+    digest,
+)
 from .observations import (
     SUBAGENT_EFFORTS_MAX,
     SUBAGENT_LABEL_MAX,
@@ -130,12 +138,8 @@ class KarnIdentity:
         return result
 
 
-@lru_cache(maxsize=1024)
-def _recorded_definition(raw: bytes) -> tuple | None:
-    """A recorded definition's digest, id, image and version, None when it does not decode.
-
-    Records of one candidate embed the same definition, so each is decoded once per process.
-    """
+def _decode_recorded(raw: bytes) -> tuple | None:
+    """A recorded definition's digest, id, image and version, None when it does not decode."""
     try:
         definition = decode_definition(raw)
     except KarnError:
@@ -146,6 +150,18 @@ def _recorded_definition(raw: bytes) -> tuple | None:
         definition["image"],
         definition["definition_version"],
     )
+
+
+# Records of one candidate embed the same definition, so each is decoded once per process.
+_recorded_definition = lru_cache(maxsize=1024)(_decode_recorded)
+
+
+def _judged_definition(raw: bytes) -> tuple | None:
+    """The recorded definition's verdict, cached unless the input is too large to key on
+    (which includes every one over the definition size limit)."""
+    if len(raw) > MAX_CACHED_INPUT:
+        return _decode_recorded(raw)
+    return _recorded_definition(raw)
 
 
 @dataclass
@@ -230,7 +246,7 @@ class KarnRunRecord:
         except (TypeError, ValueError):
             raise InvalidRunRecordError("run_date must be a timestamp with a timezone") from None
         try:
-            recorded = _recorded_definition(canonical(self.run_metadata["candidate_definition"]))
+            recorded = _judged_definition(canonical(self.run_metadata["candidate_definition"]))
         except KarnError:
             raise InvalidRunRecordError("invalid recorded definition") from None
         if recorded is None:
