@@ -254,7 +254,9 @@ An Anthropic-engine candidate is bounded by the host's relay slots, `anthropic_c
 Other candidates without a login plugin have no pool to bound concurrency, so the scheduler runs at most one of them at a time.
 A host may also cap its live runs in total, across every pool, with the host configuration's `max_live_runs` (grilling 2026-11-29).
 The scheduler reads it on every pass, so a change takes effect without a restart.
-While the host's live runs reach it, no entry starts, and lowering it below the live count never stops a run.
+The runs it counts are the scheduler's: its own workers and the launched Batch runs whose worker is still alive; a direct `silverquillm run` is not counted.
+While they reach it, no entry starts in any Batch, so queue order is kept, and lowering it below the live count never stops a run.
+A host configuration the scheduler cannot read starts nothing until it is fixed, as a damaged control file pauses dispatch.
 Unset, the pools alone bound concurrency.
 It exists so several studies can share a host without exhausting its CPU, memory or disk.
 With `--once`, the scheduler fills currently eligible slots and drains its own workers, continuing to dispatch as slots become available. It returns when no workers of its own remain and no queued entry is currently eligible; it does not wait for externally busy slots, cooldown expiry, or future `not_before` times. Continuous serving retries deferred entries on later passes.

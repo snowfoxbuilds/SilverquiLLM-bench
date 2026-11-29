@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import multiprocessing
 import os
@@ -158,6 +159,18 @@ def _scheduler_process(directory, state):
         _publish(state / "error", str(error))
 
 
+def _cap_from_file(state):
+    """The test's max_live_runs: a number in ``max-live-runs``, ``invalid`` for an unreadable
+    host configuration, or no file for no cap. Read on every pass, as the host config is."""
+    path = state / "max-live-runs"
+    if not path.exists():
+        return None
+    text = path.read_text().strip()
+    if text == "invalid":
+        raise KarnError("host_config_invalid")
+    return int(text)
+
+
 def make_scheduler(directory, state, **extra):
     return KarnScheduler(
         directory,
@@ -172,6 +185,7 @@ def make_scheduler(directory, state, **extra):
                 gpu_slots=GPU_SLOTS, anthropic_concurrency=RELAY_SLOTS
             ),
             "gpu_reader": _no_gpus,
+            "live_run_cap": functools.partial(_cap_from_file, state),
             **extra,
         },
     )
@@ -879,3 +893,71 @@ def test_anthropic_entries_fill_each_relay_slot_beside_an_unpooled_run(tmp_path)
     relay = [row for row in rows if "relay_slot" in row]
     assert sorted(row["relay_slot"] for row in relay) == [0, 0, 1]
     assert all(row["login"] is None and "gpu_slot" not in row for row in relay)
+
+
+def test_max_live_runs_holds_every_batch_until_a_live_run_finishes(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    _enroll(state, 1, CODEX)
+    _publish(state / "max-live-runs", "1")
+    _batch(directory, ["one", "two"])
+    _batch(directory, ["other"], CODEX, batch="b")
+    with _running(directory, state):
+        _wait_file(state / "one.started")
+        time.sleep(0.6)
+        # Free slots in both pools, but no later entry or Batch is even tried.
+        assert not (state / "two.attempts").exists()
+        assert not (state / "other.attempts").exists()
+        (state / "one.release").touch()
+        _wait_file(state / "two.started")
+        time.sleep(0.6)
+        assert not (state / "other.attempts").exists()
+        (state / "two.release").touch()
+        _wait_file(state / "other.started")
+        (state / "other.release").touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "3"
+
+
+def test_raising_max_live_runs_takes_effect_without_a_restart(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 3)
+    _publish(state / "max-live-runs", "1")
+    _batch(directory, ["one", "two", "three"])
+    with _running(directory, state):
+        _wait_file(state / "one.started")
+        time.sleep(0.6)
+        assert not (state / "two.attempts").exists()
+        _publish(state / "max-live-runs", "3")
+        _wait_file(state / "two.started")
+        _wait_file(state / "three.started")
+        assert not (state / "one.finished").exists()
+        _publish(state / "max-live-runs", "1")
+        time.sleep(0.6)
+        # Lowering the cap below the live count stops nothing.
+        assert not any((state / f"{name}.finished").exists() for name in ("one", "two", "three"))
+        for name in ("one", "two", "three"):
+            (state / f"{name}.release").touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "3"
+
+
+def test_an_unreadable_max_live_runs_starts_nothing_until_it_is_fixed(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    _publish(state / "max-live-runs", "invalid")
+    _batch(directory, ["one", "two"])
+    # Like a paused dispatch, an idle pass that may start nothing ends; serve retries it.
+    with _running(directory, state):
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "0"
+    assert not (state / "one.attempts").exists()
+    (state / "count").unlink()
+    (state / "max-live-runs").unlink()
+    with _running(directory, state):
+        _wait_file(state / "one.started")
+        _wait_file(state / "two.started")
+        (state / "one.release").touch()
+        (state / "two.release").touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "2"

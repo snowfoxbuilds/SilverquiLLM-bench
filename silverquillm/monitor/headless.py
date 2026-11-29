@@ -196,6 +196,11 @@ def snapshot_document(snapshot: MonitorSnapshot) -> dict:
             "finished_recent": snapshot.counts.finished_recent,
             "finished_total": snapshot.counts.finished_total,
         },
+        "capacity": {
+            "max_live_runs": snapshot.max_live_runs,
+            # The live runs the cap counts: those a Batch started.
+            "batch_live": sum(1 for view in snapshot.running if batches.get(view.run.run_id)),
+        },
         "runs": [_run(view, batches, snapshot.taken_at) for view in snapshot.running],
         "queue": [_batch(batch) for batch in snapshot.queued],
         "logins": [_login(view) for view in snapshot.profiles],

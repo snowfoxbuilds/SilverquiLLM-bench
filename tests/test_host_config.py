@@ -70,6 +70,10 @@ def test_locations_expand_home_and_resolve_relative_to_the_file(tmp_path):
         ('[monitor]\ncolour = "x"\n', "unknown key(s) monitor.colour"),
         ("[monitor]\ntheme = 1\n", "monitor.theme must be a non-empty string"),
         ("results_repo = \n", "config.toml:"),
+        ("max_live_runs = 0\n", "max_live_runs must be a positive integer"),
+        ("max_live_runs = true\n", "max_live_runs must be a positive integer"),
+        ('max_live_runs = "4"\n', "max_live_runs must be a positive integer"),
+        ("max_live_runs = 2.0\n", "max_live_runs must be a positive integer"),
     ],
 )
 def test_a_malformed_file_is_refused_with_its_path(tmp_path, text, message):
@@ -215,3 +219,10 @@ def test_a_minimal_config_round_trips_any_path(tmp_path):
     path = tmp_path / "config.toml"
     assert hc.write_minimal_config(path, repo, tmp_path)
     assert hc.load_host_config(path).locations["results_repo"] == repo.resolve()
+
+
+def test_max_live_runs_is_read_and_absent_means_no_cap(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("max_live_runs = 3\n")
+    assert hc.load_host_config(path).max_live_runs == 3
+    assert hc.load_host_config(tmp_path / "absent.toml").max_live_runs is None

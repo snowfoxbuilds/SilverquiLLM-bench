@@ -68,6 +68,28 @@ def test_the_document_carries_each_runs_stage_reasons_and_batch():
     assert all(run["batch"] is None for run in unbatched)
 
 
+def test_capacity_shows_the_cap_and_the_live_runs_a_batch_started():
+    snapshot = FakeMonitor().snapshot()
+    first = snapshot.running[0].run.run_id
+    queued = [replace(snapshot.queued[0], run_ids=("r0", first)), *snapshot.queued[1:]]
+    assert _document(replace(snapshot, queued=queued))["capacity"] == {
+        "max_live_runs": None,
+        "batch_live": 1,
+    }
+    capped = replace(snapshot, queued=queued, max_live_runs=4)
+    assert _document(capped)["capacity"]["max_live_runs"] == 4
+
+
+def test_the_monitor_reads_max_live_runs_from_the_host_configuration(tmp_path):
+    from .test_top_gpu_slots import READING, monitor
+
+    view = monitor(tmp_path, "max_live_runs = 2\n", lambda: READING)
+    try:
+        assert snapshot_document(view.snapshot())["capacity"]["max_live_runs"] == 2
+    finally:
+        view.close()
+
+
 def test_the_queue_lists_every_batch_in_queue_order_with_its_unstarted_entries():
     document = _document(FakeMonitor().snapshot())
     assert [batch["batch"] for batch in document["queue"]] == [

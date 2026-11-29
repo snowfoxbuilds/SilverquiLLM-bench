@@ -196,6 +196,16 @@ def host_model_server() -> ModelServerHost:
     )
 
 
+def host_max_live_runs() -> int | None:
+    """The host configuration's cap on live scheduler runs, read afresh on every call."""
+    from silverquillm.host_config import HostConfigError, load_host_config
+
+    try:
+        return load_host_config().max_live_runs
+    except HostConfigError as error:
+        raise KarnError("host_config_invalid") from error
+
+
 def _login_pool(state_root: Path, candidate) -> LoginPool | None:
     """The pool of the candidate's one login plugin; the host refuses any other plugin set."""
     ids = [artifact.row["id"] for artifact in candidate.plugins]

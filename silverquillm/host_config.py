@@ -88,6 +88,9 @@ class HostConfig:
     monitor_snapshot: Path | None = None
     """Where an open dashboard keeps its Monitor Snapshot; None writes none
     (RUN-MONITORING.md, Command and scope)."""
+    max_live_runs: int | None = None
+    """How many runs the scheduler may have live at once across every pool; None for no cap
+    beyond the pools' own."""
 
 
 @dataclass(frozen=True)
@@ -120,7 +123,7 @@ def load_host_config(
     unknown = sorted(
         set(document)
         - set(LOCATIONS)
-        - {"usage_rates", "monitor", "host_label", "model_server", "monitor_snapshot"}
+        - {"usage_rates", "monitor", "host_label", "model_server", "monitor_snapshot", "max_live_runs"}
     )
     if unknown:
         raise HostConfigError(f"{path}: unknown key(s) {', '.join(unknown)}")
@@ -133,6 +136,9 @@ def load_host_config(
     host_label = document.get("host_label")
     if host_label is not None and (not isinstance(host_label, str) or not host_label.strip()):
         raise HostConfigError(f"{path}: host_label must be a non-empty string")
+    max_live_runs = document.get("max_live_runs")
+    if max_live_runs is not None and (type(max_live_runs) is not int or max_live_runs < 1):
+        raise HostConfigError(f"{path}: max_live_runs must be a positive integer")
     return HostConfig(
         path=path,
         loaded=True,
@@ -141,6 +147,7 @@ def load_host_config(
         theme=_theme(path, document.get("monitor", {})),
         host_label=host_label,
         monitor_snapshot=monitor_snapshot,
+        max_live_runs=max_live_runs,
         **_model_server(path, document.get("model_server", {})),
     )
 

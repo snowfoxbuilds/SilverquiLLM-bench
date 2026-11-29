@@ -22,7 +22,7 @@ from silverquillm.queue_state import SchedulerLock, _write_atomically
 from . import provenance
 from .cooldowns import held_until
 from .definition import KarnError
-from .execution import NATIVE_TELEMETRY, host_model_server, run_benchmark
+from .execution import NATIVE_TELEMETRY, host_max_live_runs, host_model_server, run_benchmark
 from .grader import DEFAULT_GRADING_TIMEOUT
 from .login import LoginInUseError
 from .login_pool import LoginPool, LoginPoolUnavailableError, logins_root
@@ -427,6 +427,7 @@ class KarnScheduler:
         slot_poll_seconds: float = 5.0,
         model_server_host: ModelServerHost | None = None,
         gpu_reader=None,
+        live_run_cap=host_max_live_runs,
     ):
         self.directory = Path(batches_dir).resolve()
         self.options = {
@@ -445,6 +446,9 @@ class KarnScheduler:
         self.slot_poll_seconds = slot_poll_seconds
         # The host's GPU Slots, as the scheduler sees them to admit model-server entries.
         self.model_server_host, self.gpu_reader = model_server_host, gpu_reader
+        # The host's cap on live runs, read on every pass so a change needs no restart.
+        self.live_run_cap = live_run_cap
+        self.cap_state: str | None = None
         self.warnings = []
         # Why the latest pass could dispatch nothing at all, when its queue ledger failed.
         self.dispatch_blocked: str | None = None
@@ -603,6 +607,29 @@ class KarnScheduler:
             else:
                 logging.getLogger(__name__).info("dispatch running")
         return control["mode"] == "running"
+
+    def _under_live_run_cap(self, live: int) -> bool:
+        """Whether one more run may start beside ``live``; each change is logged once.
+
+        An unreadable host configuration starts nothing, as a damaged control file pauses.
+        """
+        try:
+            cap = self.live_run_cap()
+        except KarnError as error:
+            state = f"max_live_runs unreadable ({error})"
+        else:
+            state = None if cap is None or live < cap else f"max_live_runs {cap} reached"
+        if state != self.cap_state:
+            self.cap_state = state
+            if state is None:
+                logging.getLogger(__name__).info("live runs under max_live_runs")
+            else:
+                logging.getLogger(__name__).warning(
+                    "%s: no new run is launched until a live run finishes or the host"
+                    " configuration changes",
+                    state,
+                )
+        return state is None
 
     def _finish_drain(self) -> None:
         """A drain whose in-flight runs have all finished stays paused across restarts.
@@ -774,6 +801,18 @@ class KarnScheduler:
         def queued_before(name, other):
             order = queue_order((name, other), ledger)
             return name != other and order[0] == name
+
+        def live_runs():
+            """Every run this host's scheduler has live: its own workers, and launched rows
+            whose worker, from an earlier scheduler, is still alive."""
+            ids = set(active)
+            ids.update(
+                row["run_id"]
+                for state in states.values()
+                for row in state["runs"]
+                if row["status"] == "running" and owner_alive(row.get("worker"))
+            )
+            return len(ids)
 
         def unpooled_live():
             return any(
@@ -978,6 +1017,9 @@ class KarnScheduler:
                 return False
             self.dispatch_blocked = None
             if not self._dispatch_open():
+                return False
+            # Checked before any Batch is looked at, so a capped pass skips none of them.
+            if not self._under_live_run_cap(live_runs()):
                 return False
             recorded = {entry["batch"] for entry in ledger} | set(states)
             # A file that appeared since the sync is recorded by the next one.

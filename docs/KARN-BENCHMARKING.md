@@ -28,6 +28,7 @@ runs_dir = "~/raw-bench-results/runs"
 host_label = "dota-pc"                        # else SILVERQUILLM_HOST_LABEL, else the hostname
 # state_root = "~/.local/state/silverquillm"   # the default
 # monitor_snapshot = "~/raw-bench-results/status/top.json"  # an open `top` keeps the `top --json` document here
+# max_live_runs = 6                           # cap on live scheduler runs; unset: no cap
 ```
 
 ## Build and enroll
@@ -283,6 +284,7 @@ The flag is needed only the first time a scheduler serves a directory (with no l
 Subsequent invocations resume from the recorded cursor; omit the acknowledgement flag.
 Keep backups and drafts of batch files outside the batch directory: every `*.toml` file in it is a submission, and a renamed file is a new batch.
 The scheduler automatically fills every free eligible Login Pool slot, including multiple runs from the same batch, with no concurrency flag.
+The host configuration's `max_live_runs` caps the scheduler's live runs across every pool: while they reach it no entry starts, in any Batch, and the scheduler rereads it every pass, so editing it needs no restart; lowering it never stops a run, and a configuration it cannot read starts nothing until it is fixed.
 It starts entries in file order and rereads later entries before starting them. Among batches whose next entry can claim a slot, queue order takes priority: the order the scheduler first recorded each batch, not the file names.
 A batch whose next unstarted entry cannot claim a slot stays pending while other batches can start; later entries in that same batch wait their turn.
 Released slots can take another entry while an earlier run is still grading, so runs can finish out of order.

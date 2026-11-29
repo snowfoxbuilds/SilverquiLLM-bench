@@ -165,6 +165,8 @@ class MonitorSnapshot:
     gpu_slots: list[GpuSlotStatus] = field(default_factory=list)
     """This host's GPU Slots, empty on a host with no local model server."""
     orphaned_gpu_schedules: list[OrphanedSchedule] = field(default_factory=list)
+    max_live_runs: int | None = None
+    """The host configuration's cap on live scheduler runs, as read when the monitor started."""
     """Cooldown Schedules of GPU Slot values ``gpu_slots`` no longer lists."""
 
 
@@ -499,6 +501,7 @@ class Monitor:
             orphaned_gpu_schedules=orphaned_gpu_schedules(
                 self.path("state_root"), self.config.gpu_slots, now=now
             ),
+            max_live_runs=self.config.max_live_runs,
         )
 
     def _read_gpus(self) -> GpuReading:
