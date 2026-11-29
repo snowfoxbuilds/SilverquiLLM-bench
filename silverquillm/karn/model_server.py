@@ -2213,7 +2213,7 @@ class ModelRelayCollector:
                 self._idle.wait(remaining)
             self._settled = True
 
-    def finalize(self, *, exit_kind: str, native_version: str | None = None) -> dict[str, Any]:
+    def finalize(self, *, exit_kind: str) -> dict[str, Any]:
         self._settle()
         with self._lock:
             result = summarize_model_events(

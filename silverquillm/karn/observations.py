@@ -25,8 +25,6 @@ from urllib.parse import urlsplit
 
 from .pricing import MODEL_PRICES, ModelPrice, price_requests, price_table_metadata, total_breakdown
 
-# Versions whose journal and OTel streams were checked against each other on a real run.
-QUALIFIED_CODEX_VERSIONS = frozenset({"0.153.4", "0.157.1", "0.159.0"})
 TOKEN_KEYS = (
     "input_tokens",
     "cached_input_tokens",
@@ -408,8 +406,8 @@ def summarize_events(
         reasons.append("native_journals_unavailable")
     if otel_threads - native_threads:
         reasons.append("native_journal_missing_for_observed_thread")
-    if not versions or not versions <= QUALIFIED_CODEX_VERSIONS:
-        reasons.append("native_version_not_qualified")
+    if not versions - {None}:
+        reasons.append("native_version_unknown")
     opened = {e["turn_id"] for e in rows if e["kind"] == "task_started"}
     closed = {e["turn_id"] for e in rows if e["kind"] == "task_complete"}
     if opened - closed:
@@ -826,9 +824,7 @@ class CodexTelemetryCollector:
         if not files:
             self.mark_incomplete("native_journals_unavailable")
 
-    def finalize(self, *, exit_kind: str, native_version: str | None = None) -> dict[str, Any]:
-        if native_version is not None and native_version not in QUALIFIED_CODEX_VERSIONS:
-            self.mark_incomplete("native_version_not_qualified")
+    def finalize(self, *, exit_kind: str) -> dict[str, Any]:
         return self._write_summary(summarize_events, exit_kind)
 
     def _write_summary(self, summarize, exit_kind: str) -> dict[str, Any]:
