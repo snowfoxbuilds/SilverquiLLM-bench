@@ -143,7 +143,14 @@ def _host_config(path: Path, document: dict) -> HostConfig:
     unknown = sorted(
         set(document)
         - set(LOCATIONS)
-        - {"usage_rates", "monitor", "host_label", "model_server", "monitor_snapshot", "max_live_runs"}
+        - {
+            "usage_rates",
+            "monitor",
+            "host_label",
+            "model_server",
+            "monitor_snapshot",
+            "max_live_runs",
+        }
     )
     if unknown:
         raise HostConfigError(f"{path}: unknown key(s) {', '.join(unknown)}")
@@ -258,7 +265,11 @@ def _gpu_slots(path: Path, slots) -> tuple[str, ...]:
             raise HostConfigError(
                 f'{path}: [model_server] gpu_slots entries are GPU indices like "0" or "0,1"'
             )
-        numbers = {int(index) for index in indices}
+        try:
+            numbers = {int(index) for index in indices}
+        except ValueError as error:
+            # An index of thousands of digits passes the pattern but not Python's int limit.
+            raise HostConfigError(f"{path}: model_server.gpu_slots: {error}") from None
         if len(numbers) != len(indices) or numbers & seen:
             raise HostConfigError(
                 f"{path}: [model_server] gpu_slots may not name a GPU twice ({slot})"

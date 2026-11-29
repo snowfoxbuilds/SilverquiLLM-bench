@@ -62,6 +62,16 @@ def _wait_file(path, timeout=15):
         time.sleep(0.01)
 
 
+def _wait_for_poll(state, mode, timeout=15):
+    """Wait until the scheduler has read the containers while they were in ``mode``."""
+    until = time.monotonic() + timeout
+    polls = state / "containers.polls"
+    while not polls.exists() or mode not in polls.read_text().split():
+        if time.monotonic() > until:
+            raise AssertionError(f"timed out waiting for a poll that read containers {mode}")
+        time.sleep(0.01)
+
+
 def _execute(**kwargs):
     state = kwargs["state_root"]
     name = kwargs["construct"]
@@ -226,7 +236,8 @@ def _container_reader(rows, **options):
 
 def _containers_from_file(state):
     """The test's run containers: a number in ``containers`` for that many running ones (each
-    with its proxy), else ``down``, ``timeout`` or no file for none. Every call is logged."""
+    with its proxy), else ``down``, ``timeout`` or no file for none. Every call is logged, and
+    the mode each call read is appended to ``containers.polls``."""
     path = state / "containers"
     mode = path.read_text().strip() if path.exists() else "0"
     calls = []
@@ -241,6 +252,8 @@ def _containers_from_file(state):
     log = state / "docker.calls"
     with log.open("a") as handle:
         handle.writelines(" ".join(call) + "\n" for call in calls)
+    with (state / "containers.polls").open("a") as handle:
+        handle.write(mode + "\n")
     return result
 
 
@@ -1006,12 +1019,26 @@ def test_running_containers_beyond_the_schedulers_own_runs_hold_every_batch(tmp_
         _batch(directory, ["two"], batch="b")
         time.sleep(0.6)
         assert not (state / "two.attempts").exists()
+        # One external container leaves the host exactly at the cap of two live runs.
         _publish(state / "containers", "1")
+        _wait_for_poll(state, "1")
+        time.sleep(0.6)
+        assert not (state / "two.attempts").exists()
+        assert not (state / "two.started").exists()
+        _publish(state / "containers", "0")
         _wait_file(state / "two.started")
+        # The first run was held the whole time, never failed or finished to make room.
+        assert not (state / "one.released").exists()
+        assert [row["status"] for row in read_state(directory / "state/a.json", "a")["runs"]] == [
+            "running"
+        ]
         (state / "one.release").touch()
         (state / "two.release").touch()
         _wait_file(state / "count")
     assert (state / "count").read_text() == "2"
+    for batch in ("a", "b"):
+        rows = read_state(directory / f"state/{batch}.json", batch)["runs"]
+        assert [(row["status"], row.get("error")) for row in rows] == [("done", None)]
     assert (
         "ps -q --no-trunc --filter label=org.silverquillm.run"
         in (state / "docker.calls").read_text()
