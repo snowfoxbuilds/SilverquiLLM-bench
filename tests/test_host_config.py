@@ -70,6 +70,18 @@ def test_locations_expand_home_and_resolve_relative_to_the_file(tmp_path):
         ('[monitor]\ncolour = "x"\n', "unknown key(s) monitor.colour"),
         ("[monitor]\ntheme = 1\n", "monitor.theme must be a non-empty string"),
         ("results_repo = \n", "config.toml:"),
+        (
+            'runs_dir = "~raw-bench-results/runs"\n',
+            "config.toml: runs_dir '~raw-bench-results/runs'",
+        ),
+        (
+            '[model_server]\nmodels_dir = "~nobody-here/models"\n',
+            "config.toml: model_server.models_dir '~nobody-here/models'",
+        ),
+        (
+            '[model_server.llama_cpp]\nb12182 = "~nobody-here/llama"\n',
+            "config.toml: model_server.llama_cpp.b12182",
+        ),
         ("max_live_runs = 0\n", "max_live_runs must be a positive integer"),
         ("max_live_runs = true\n", "max_live_runs must be a positive integer"),
         ('max_live_runs = "4"\n', "max_live_runs must be a positive integer"),

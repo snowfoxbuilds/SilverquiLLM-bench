@@ -112,7 +112,11 @@ def load_host_config(
     path: Path | None = None, environ: Mapping[str, str] | None = None
 ) -> HostConfig:
     """Read the configuration file; a missing file yields the defaults."""
-    path = config_path(environ) if path is None else path
+    if path is None:
+        try:
+            path = config_path(environ)
+        except RuntimeError as error:
+            raise HostConfigError(f"host configuration path: {error}") from None
     try:
         with path.open("rb") as handle:
             document = tomllib.load(handle)
@@ -155,9 +159,17 @@ def load_host_config(
 def _file_path(path: Path, key: str, value) -> Path:
     if not isinstance(value, str) or not value.strip():
         raise HostConfigError(f"{path}: {key} must be a non-empty path string")
-    location = Path(value).expanduser()
+    location = _expanded(path, key, value)
     # A relative path is relative to the file, never to whichever directory a command runs in.
     return location if location.is_absolute() else path.parent / location
+
+
+def _expanded(path: Path, key: str, value: str) -> Path:
+    """``value`` with a leading ``~`` expanded; ``~name`` with no such home is a config error."""
+    try:
+        return Path(value).expanduser()
+    except RuntimeError as error:
+        raise HostConfigError(f"{path}: {key} {value!r}: {error}") from None
 
 
 def _model_server(path: Path, table) -> dict:
@@ -185,7 +197,7 @@ def _model_server(path: Path, table) -> dict:
     def location(value, key):
         if not isinstance(value, str) or not value.strip():
             raise HostConfigError(f"{path}: {key} must be a non-empty path string")
-        resolved = Path(value).expanduser()
+        resolved = _expanded(path, key, value)
         return resolved if resolved.is_absolute() else path.parent / resolved
 
     builds = table.get("llama_cpp", {})

@@ -18,6 +18,7 @@ import pytest
 from silverquillm.karn.batching import KarnScheduler, read_state
 from silverquillm.karn.cooldowns import add_cooldown, cooldown, end_in_force_after
 from silverquillm.karn.definition import KarnError, canonical
+from silverquillm.karn.execution import host_max_live_runs
 from silverquillm.karn.interruption import terminate_as_interrupt
 from silverquillm.karn.login_pool import LoginPool, LoginPoolBusyError
 from silverquillm.karn.model_server import (
@@ -139,6 +140,8 @@ def _complete_after_release(**kwargs):
 
 def _scheduler_process(directory, state):
     extra = {"model_server_host": ModelServerHost()} if (state / "unpinned-host").exists() else {}
+    if (state / "real-host-config").exists():
+        extra["live_run_cap"] = host_max_live_runs
     runner = make_scheduler(directory, state, slot_poll_seconds=0.1, **extra)
     if (state / "fail-saves").exists():
         save = runner._save
@@ -155,7 +158,7 @@ def _scheduler_process(directory, state):
         _publish(state / "count", str(count))
     except KeyboardInterrupt:
         (state / "interrupted").touch()
-    except OSError as error:
+    except (KarnError, OSError) as error:
         _publish(state / "error", str(error))
 
 
@@ -942,17 +945,18 @@ def test_raising_max_live_runs_takes_effect_without_a_restart(tmp_path):
     assert (state / "count").read_text() == "3"
 
 
-def test_an_unreadable_max_live_runs_starts_nothing_until_it_is_fixed(tmp_path):
+def test_an_unreadable_max_live_runs_starts_nothing_and_fails_once(tmp_path):
     directory, state = tmp_path / "batches", tmp_path / "state"
     _enroll(state, 2)
     _publish(state / "max-live-runs", "invalid")
     _batch(directory, ["one", "two"])
-    # Like a paused dispatch, an idle pass that may start nothing ends; serve retries it.
+    # Like a damaged ledger, an idle pass that may start nothing fails, so --once is not green.
     with _running(directory, state):
-        _wait_file(state / "count")
-    assert (state / "count").read_text() == "0"
+        _wait_file(state / "error")
+    assert "max_live_runs unreadable (host_config_invalid)" in (state / "error").read_text()
+    assert not (state / "count").exists()
     assert not (state / "one.attempts").exists()
-    (state / "count").unlink()
+    (state / "error").unlink()
     (state / "max-live-runs").unlink()
     with _running(directory, state):
         _wait_file(state / "one.started")
@@ -961,3 +965,35 @@ def test_an_unreadable_max_live_runs_starts_nothing_until_it_is_fixed(tmp_path):
         (state / "two.release").touch()
         _wait_file(state / "count")
     assert (state / "count").read_text() == "2"
+
+
+def test_a_mistyped_host_config_interrupts_no_live_run_and_fixing_it_resumes(tmp_path, monkeypatch):
+    config = tmp_path / "config" / "silverquillm" / "config.toml"
+    config.parent.mkdir(parents=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    good = "max_live_runs = 2\n"
+    config.write_text(good)
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 3)
+    (state / "real-host-config").touch()
+    _batch(directory, ["one", "two", "three"])
+    with _running(directory, state) as process:
+        _wait_file(state / "one.started")
+        _wait_file(state / "two.started")
+        # `~name` has no home directory: Path.expanduser raises RuntimeError.
+        config.write_text(good + 'runs_dir = "~raw-bench-results/runs"\n')
+        (state / "one.release").touch()
+        _wait_file(state / "one.finished")
+        time.sleep(0.6)
+        assert process.is_alive()
+        assert not (state / "interrupted").exists()
+        assert not (state / "two.finished").exists()
+        # The finished run's slot is free, yet nothing starts while the file is unreadable.
+        assert not (state / "three.attempts").exists()
+        config.write_text(good)
+        _wait_file(state / "three.started")
+        (state / "two.release").touch()
+        (state / "three.release").touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "3"
+    assert not (state / "interrupted").exists()

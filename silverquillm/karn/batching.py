@@ -611,12 +611,15 @@ class KarnScheduler:
     def _under_live_run_cap(self, live: int) -> bool:
         """Whether one more run may start beside ``live``; each change is logged once.
 
-        An unreadable host configuration starts nothing, as a damaged control file pauses.
+        An unreadable host configuration starts nothing, as a damaged control file pauses, and
+        blocks dispatch so ``--once`` fails. Any ``Exception`` counts as unreadable: one that
+        escaped the scheduling loop would interrupt every live run.
         """
         try:
             cap = self.live_run_cap()
-        except KarnError as error:
+        except Exception as error:  # noqa: BLE001 - any failure to read the cap must not reach the interrupt handler
             state = f"max_live_runs unreadable ({error})"
+            self.dispatch_blocked = state
         else:
             state = None if cap is None or live < cap else f"max_live_runs {cap} reached"
         if state != self.cap_state:

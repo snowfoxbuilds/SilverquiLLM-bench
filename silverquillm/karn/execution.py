@@ -203,7 +203,7 @@ def host_max_live_runs() -> int | None:
     try:
         return load_host_config().max_live_runs
     except HostConfigError as error:
-        raise KarnError("host_config_invalid") from error
+        raise KarnError(f"host_config_invalid: {error}") from error
 
 
 def _login_pool(state_root: Path, candidate) -> LoginPool | None:
