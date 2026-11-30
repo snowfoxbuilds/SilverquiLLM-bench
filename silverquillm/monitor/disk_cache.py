@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from silverquillm import _code_version as _package
-from silverquillm.karn.benchmark import BENCHMARK_ID
+from silverquillm.karn.benchmark import is_benchmark_id
 
 from ._read import count, instant, number, timestamp_ms
 from .candidates import CandidateDisplay
@@ -123,9 +123,10 @@ class MonitorCache:
         self.load_failure: str | None = None
         """Why the last ``load`` found no usable generation: ``TRANSIENT``, ``CORRUPT`` or
         None (there was none, or it loaded)."""
-        self.corrupt_generation: str | None = None
-        """The generation a ``CORRUPT`` load's header named, None when the header itself was
-        unusable: a writer replaces that file only while it still holds that generation."""
+        self.diagnosed: tuple | None = None
+        """The identity (device, inode, change time, size) of the file a ``CORRUPT`` load
+        found unusable, taken from the descriptor it read: a writer replaces that file only
+        while the file there is still that one."""
 
     @property
     def path(self) -> Path:
@@ -140,7 +141,7 @@ class MonitorCache:
         there but unusable sets ``error`` until the next save replaces it, and
         ``load_failure`` to ``TRANSIENT`` or ``CORRUPT``."""
         self.load_failure = None
-        self.corrupt_generation = None
+        self.diagnosed = None
         try:
             directory = self._open_directory(create=False)
         except _Linked as linked:
@@ -155,12 +156,12 @@ class MonitorCache:
             return None
         try:
             try:
-                data = _read_regular_at(directory, CACHE_FILE, MAX_CACHE_BYTES)
+                identity, data = _inspect_at(directory, CACHE_FILE, header_only=False)
             except FileNotFoundError:
                 return None
             except _Refused as refused:
                 self.error = f"monitor cache unreadable ({refused}), rebuilding"
-                self.load_failure = CORRUPT
+                self.load_failure, self.diagnosed = CORRUPT, refused.identity
                 return None
             except OSError as error:
                 self.error = f"monitor cache unreadable ({error}), rebuilding"
@@ -173,56 +174,61 @@ class MonitorCache:
             header = _header(_loads(first))
         except Exception:  # noqa: BLE001 -- a corrupt or foreign file is an empty cache
             self.error = "monitor cache unreadable (corrupt header), rebuilding"
-            self.load_failure = CORRUPT
+            self.load_failure, self.diagnosed = CORRUPT, identity
             return None
         if header["version"] != code_version():
             self.error = "monitor cache unreadable (written by other code), rebuilding"
-            self.load_failure = CORRUPT
+            self.load_failure, self.diagnosed = CORRUPT, identity
             return None
         try:
-            return Loaded(header["generation"], _decode_payload(_loads(rest)))
+            loaded = Loaded(header["generation"], _decode_payload(_loads(rest)))
         except Exception:  # noqa: BLE001
             self.error = "monitor cache unreadable (corrupt payload), rebuilding"
-            self.load_failure = CORRUPT
-            self.corrupt_generation = header["generation"]
+            self.load_failure, self.diagnosed = CORRUPT, identity
             return None
+        self.error = None  # a generation that loads ends any earlier failure to load one
+        return loaded
 
     def current_generation(self, directory: int | None = None) -> str | None:
         """The generation on disk, from the file's header line alone; None when there is no
-        file this code can use (absent, special, foreign or corrupt), ``UNREADABLE`` when one
-        is there but could not be read for a moment."""
+        file this code can use (absent, special, linked, oversized, foreign or corrupt),
+        ``UNREADABLE`` when one is there but could not be read for a moment."""
+        kind, _, generation = self.probe(directory)
+        if kind == "unreadable":
+            return UNREADABLE
+        return generation if kind == "usable" else None
+
+    def probe(self, directory: int | None = None) -> tuple[str, tuple | None, str | None]:
+        """What is at the cache path, judged by the same checks a load makes, from the header
+        line alone: ``(kind, identity, generation)`` with kind ``absent``, ``usable``,
+        ``unusable`` (special, linked, oversized, foreign or corrupt) or ``unreadable`` (it
+        could not be read for a moment)."""
+        owned = directory is None
         try:
-            owned = directory is None
             if owned:
                 directory = self._open_directory(create=False)
         except (FileNotFoundError, _Missing):
-            return None
+            return "absent", None, None
         except OSError:
-            return UNREADABLE
+            return "unreadable", None, None
         try:
-            descriptor = os.open(
-                CACHE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
-            )
+            identity, line = _inspect_at(directory, CACHE_FILE, header_only=True)
         except FileNotFoundError:
-            return None
-        except OSError as error:
-            return None if error.errno == errno.ELOOP else UNREADABLE
+            return "absent", None, None
+        except _Refused as refused:
+            return "unusable", refused.identity, None
+        except OSError:
+            return "unreadable", None, None
         finally:
             if owned:
                 os.close(directory)
         try:
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                return None
-            line = os.read(descriptor, MAX_HEADER_BYTES).split(b"\n", 1)[0]
-        except OSError:
-            return UNREADABLE
-        finally:
-            os.close(descriptor)
-        try:
             header = _header(_loads(line))
         except Exception:  # noqa: BLE001
-            return None
-        return header["generation"] if header["version"] == code_version() else None
+            return "unusable", identity, None
+        if header["version"] != code_version():
+            return "unusable", identity, None
+        return "usable", identity, header["generation"]
 
     def save(
         self,
@@ -232,12 +238,16 @@ class MonitorCache:
         expected: str | None,
         force: bool,
         wait: float = 0.0,
+        replace: tuple | None = None,
     ) -> str:
         """Write ``payload`` as ``generation`` unless another process holds the lock past
         ``wait`` seconds.
 
-        Without ``force``, a generation other than ``expected`` already on disk wins: the
-        caller adopts it instead (``adopt``). Returns ``written``, ``busy``, ``adopt``,
+        Without ``force``, a generation other than ``expected`` already on disk wins, and so
+        does any file other than the one this writer diagnosed (``replace``, its identity):
+        the caller looks again instead (``adopt``). An unusable file is replaced only once
+        this writer has diagnosed that very file, and the code version is checked again
+        under the lock, so a writer whose code was replaced meanwhile writes nothing. Returns ``written``, ``busy``, ``adopt``,
         ``too_large``, or ``stale_code`` when the package's files no longer match the code
         this process runs. The payload is encoded only once this writer holds the lock and
         knows it will write.
@@ -264,16 +274,27 @@ class MonitorCache:
                         f"monitor cache not written: {self.lock_path} is held by another writer"
                     )
                     return "busy"
+                if code_changed():
+                    self.error = (
+                        "monitor cache not written: the bench's code changed since this started"
+                    )
+                    return "stale_code"
                 if not force:
-                    current = self.current_generation(directory)
-                    if current is UNREADABLE:
+                    kind, identity, current = self.probe(directory)
+                    if kind == "unreadable":
                         # Something is there that could not be read for a moment: it may be
                         # another writer's rebuild, so it is kept and tried again later.
                         self.error = (
                             "monitor cache not written: its file could not be read; trying again"
                         )
                         return "busy"
-                    if current not in (None, expected):
+                    if replace is not None:
+                        # Only the very file this writer found unusable is replaced; any
+                        # other, a repair or a rebuild written meanwhile, is looked at again.
+                        if identity != replace:
+                            self.error = None
+                            return "adopt"
+                    elif kind == "unusable" or (kind == "usable" and current != expected):
                         self.error = None
                         return "adopt"
                 header = {"format": FORMAT, "version": code_version(), "generation": generation}
@@ -366,30 +387,50 @@ def _is_link(directory: int, name: str) -> bool:
 class _Refused(OSError):
     """The cache file itself is special, linked or over the cap."""
 
+    def __init__(self, message: str, identity: tuple | None = None):
+        super().__init__(message)
+        self.identity = identity
 
-def _read_regular_at(directory: int, name: str, limit: int) -> bytes:
-    """A regular, single-linked file in ``directory``, never followed through a link and
-    opened without blocking, so a FIFO or device at the path never hangs a read."""
-    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+
+def _inspect_at(directory: int, name: str, *, header_only: bool) -> tuple[tuple, bytes]:
+    """The identity of the file at ``name`` (device, inode, change time, size) and its header
+    line or whole content, after the checks every read of the cache makes: a regular,
+    single-linked file within the cap, never followed through a link and opened without
+    blocking, so a FIFO or device at the path never hangs a read. A file that fails them
+    raises ``_Refused`` carrying its identity."""
+    try:
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except OSError as error:
+        if error.errno != errno.ELOOP:
+            raise
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        raise _Refused(f"{name} is a link", _identity(info)) from None
     try:
         info = os.fstat(descriptor)
+        identity = _identity(info)
         if not stat.S_ISREG(info.st_mode):
-            raise _Refused(f"{name} is not a regular file")
+            raise _Refused(f"{name} is not a regular file", identity)
         if info.st_nlink != 1:
-            raise _Refused(f"{name} has another link")
-        if info.st_size > limit:
-            raise _Refused(f"{name} exceeds {limit // (1024 * 1024)} MiB")
+            raise _Refused(f"{name} has another link", identity)
+        if info.st_size > MAX_CACHE_BYTES:
+            raise _Refused(f"{name} exceeds {MAX_CACHE_BYTES // (1024 * 1024)} MiB", identity)
+        if header_only:
+            return identity, os.read(descriptor, MAX_HEADER_BYTES).split(b"\n", 1)[0]
         chunks, total = [], 0
         while True:
             chunk = os.read(descriptor, 1 << 20)
             if not chunk:
-                return b"".join(chunks)
+                return identity, b"".join(chunks)
             total += len(chunk)
-            if total > limit:
-                raise _Refused(f"{name} exceeds {limit // (1024 * 1024)} MiB")
+            if total > MAX_CACHE_BYTES:
+                raise _Refused(f"{name} exceeds {MAX_CACHE_BYTES // (1024 * 1024)} MiB", identity)
             chunks.append(chunk)
     finally:
         os.close(descriptor)
+
+
+def _identity(info: os.stat_result) -> tuple:
+    return (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size)
 
 
 def _replace_at(directory: int, data: bytes) -> None:
@@ -655,7 +696,7 @@ def _benchmark(value: Any) -> str:
     """A benchmark id as the benchmark loader accepts it: one directory name, never a path,
     since the scoring reader builds paths from it."""
     text = _str(value)
-    if len(text) > 128 or not BENCHMARK_ID.fullmatch(text):
+    if not is_benchmark_id(text):
         raise Invalid("benchmark")
     return text
 

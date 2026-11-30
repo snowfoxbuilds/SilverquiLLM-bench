@@ -16,15 +16,15 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from silverquillm.karn.benchmark import BENCHMARK_ID
+from silverquillm.karn.benchmark import is_benchmark_id
 from silverquillm.karn.exclusions import ExclusionError, load_exclusions
 from silverquillm.karn.records import InvalidRunRecordError, KarnRunRecord
 from silverquillm.net_card_score import (
     SCORING_FILES,
     ScoringData,
-    benchmark_scoring_data,
     benchmark_scoring_targets,
     derive,
+    load_scoring_data,
     record_grade,
 )
 from silverquillm.results_repo import suite_keys
@@ -475,14 +475,20 @@ class HistoryStore:
         # A score also depends on what no stat'ed file shows: the target ids the audited
         # tests' directories give, and whether the benchmark loads at all (its workspace
         # there). Both go into the state, so a summary outlives neither.
+        # The targets are resolved once, and that one resolution both keys the state and
+        # loads the data, so no score is kept under targets other than the ones it used.
+        resolved = None
         try:
-            inputs: tuple = ("targets", *benchmark_scoring_targets(self.bench_root, benchmark)[1])
+            resolved = benchmark_scoring_targets(self.bench_root, benchmark)
+            inputs: tuple = ("targets", *resolved[1])
         except Exception as error:  # noqa: BLE001 -- a broken checkout only hides the score.
             inputs = ("unavailable", type(error).__name__)
         state = (*files, _digest(inputs))
         if cached is None or cached[0] != state:
             try:
-                data = benchmark_scoring_data(self.bench_root, benchmark)
+                if resolved is None:
+                    raise LookupError("the benchmark's scoring targets did not resolve")
+                data = load_scoring_data(*resolved)
             except Exception:  # noqa: BLE001 -- a broken checkout only hides the score.
                 # Not kept: the next pass tries again, and nothing derived meanwhile is saved.
                 self._scoring.pop(benchmark, None)
@@ -576,9 +582,7 @@ class HistoryStore:
 
 def _benchmark_id(value: Any) -> bool:
     """A record's benchmark as the benchmark loader accepts it: one directory name."""
-    return (
-        isinstance(value, str) and len(value) <= 128 and BENCHMARK_ID.fullmatch(value) is not None
-    )
+    return is_benchmark_id(value)
 
 
 def _digest(value: tuple) -> int:

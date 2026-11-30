@@ -43,8 +43,14 @@ BENCHMARK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 """A benchmark id: one directory name under ``benchmarks/``, never a path."""
 
 
+def is_benchmark_id(value: object) -> bool:
+    """The one rule for a benchmark id, shared by the benchmark loader, the Run Record
+    validator and the run monitor, so no reader accepts or refuses one the others don't."""
+    return isinstance(value, str) and BENCHMARK_ID.fullmatch(value) is not None
+
+
 def load_benchmark(bench_root: Path, benchmark_id: str) -> Benchmark:
-    if not isinstance(benchmark_id, str) or not BENCHMARK_ID.fullmatch(benchmark_id):
+    if not is_benchmark_id(benchmark_id):
         raise KarnError("invalid_benchmark_id")
     root = Path(bench_root).resolve() / "benchmarks" / benchmark_id
     try:

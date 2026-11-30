@@ -183,10 +183,16 @@ class _Live:
 def _filesystem_path(path: Path) -> Path:
     """``path`` made absolute against the working directory without collapsing ``..``
     lexically: ``a/../b`` is ``b`` beside wherever ``a`` really is, as the filesystem, and so
-    every later open, resolves it."""
+    every later open, resolves it. When a component before a ``..`` is missing or
+    inaccessible the filesystem resolves nothing, so neither does this: the path stays as
+    given, and every open through it fails as the operator's own would, rather than landing in
+    a sibling the configured path cannot reach."""
     absolute = os.path.join(os.getcwd(), path)
     if ".." in Path(absolute).parts:
-        return Path(os.path.realpath(absolute))
+        try:
+            return Path(os.path.realpath(absolute, strict=True))
+        except OSError:
+            return Path(absolute)
     return Path(os.path.normpath(absolute))
 
 
@@ -321,10 +327,14 @@ class Monitor:
                         "trying again"
                     )
                     return
-                # Replace the corrupt file only while it still holds the generation this
-                # writer found corrupt: a rebuild another writer swapped in meanwhile wins.
+                # Replace the unusable file only while it is still the very file this writer
+                # found unusable: a repair or rebuild another writer swapped in meanwhile wins.
                 outcome = disk.save(
-                    payload, generation, expected=disk.corrupt_generation, force=False
+                    payload,
+                    generation,
+                    expected=self._generation,
+                    force=False,
+                    replace=disk.diagnosed,
                 )
                 if outcome == "adopt":
                     loaded = disk.load()
@@ -383,7 +393,10 @@ class Monitor:
         if disk is None or self._force_save:
             return
         current = disk.current_generation()
-        if current is None or current is UNREADABLE or current == self._generation:
+        if current is UNREADABLE:
+            disk.error = "monitor cache unreadable for a moment; trying again"
+            return
+        if current is None or current == self._generation:
             return
         loaded = disk.load()
         if loaded is not None:

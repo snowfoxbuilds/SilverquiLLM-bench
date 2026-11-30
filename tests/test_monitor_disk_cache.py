@@ -219,7 +219,8 @@ def test_a_changed_scoring_file_derives_the_net_card_score_again(tmp_path, monke
         (scoring / name).parent.mkdir(parents=True, exist_ok=True)
         (scoring / name).write_text("{}")
     derived = []
-    monkeypatch.setattr(history, "benchmark_scoring_data", lambda root, benchmark: object())
+    monkeypatch.setattr(history, "benchmark_scoring_targets", lambda root, benchmark: (root, ()))
+    monkeypatch.setattr(history, "load_scoring_data", lambda root, targets: object())
     monkeypatch.setattr(history, "record_grade", lambda manifest, scores: {})
     monkeypatch.setattr(
         history,
@@ -721,12 +722,13 @@ def test_a_net_card_score_derived_while_scoring_data_failed_is_derived_again(tmp
         (scoring / name).write_text("{}")
     failing = [True]
 
-    def scoring_data(root, benchmark):
+    def scoring_data(root, targets):
         if failing[0]:
             raise OSError("EIO")
         return object()
 
-    monkeypatch.setattr(history, "benchmark_scoring_data", scoring_data)
+    monkeypatch.setattr(history, "benchmark_scoring_targets", lambda root, benchmark: (root, ()))
+    monkeypatch.setattr(history, "load_scoring_data", scoring_data)
     monkeypatch.setattr(history, "record_grade", lambda manifest, scores: {})
     monkeypatch.setattr(
         history, "derive", lambda grade, data: {"available": False, "reason": "derived"}
@@ -971,17 +973,17 @@ def test_a_newer_generation_that_fails_to_read_is_never_overwritten(tmp_path, mo
     _snapshot(host, cache, rebuild_cache=True)
     rebuilt = MonitorCache(cache).current_generation()
     publish(host.repo, "r2")
-    original, failed = disk_cache._read_regular_at, []
+    original, failed = disk_cache._inspect_at, []
 
-    def flaky(directory, name, limit):
-        # Both reads of the newer generation in this poll fail: the one an open dashboard
-        # makes to follow it, and the one its save makes to adopt it.
-        if len(failed) < 2:
+    def flaky(directory, name, *, header_only):
+        # Both whole reads of the newer generation in this poll fail: the one an open
+        # dashboard makes to follow it, and the one its save makes to adopt it.
+        if not header_only and len(failed) < 2:
             failed.append(name)
             raise OSError(errno.EIO, "Input/output error")
-        return original(directory, name, limit)
+        return original(directory, name, header_only=header_only)
 
-    monkeypatch.setattr(disk_cache, "_read_regular_at", flaky)
+    monkeypatch.setattr(disk_cache, "_inspect_at", flaky)
     long_lived.history(refresh=True)
     long_lived.snapshot()
     assert len(failed) == 2, "the adoption reads failed"
@@ -1035,11 +1037,8 @@ def test_a_net_card_score_follows_its_targets_and_its_benchmarks_availability(
             raise FileNotFoundError("workspace")
         return bench / "benchmarks" / benchmark, tuple(targets)
 
-    def scoring_data(root, benchmark):
-        return scoring_targets(root, benchmark)[1]
-
     monkeypatch.setattr(history, "benchmark_scoring_targets", scoring_targets)
-    monkeypatch.setattr(history, "benchmark_scoring_data", scoring_data)
+    monkeypatch.setattr(history, "load_scoring_data", lambda root, resolved: resolved)
     monkeypatch.setattr(history, "record_grade", lambda manifest, scores: {})
     monkeypatch.setattr(
         history,
@@ -1061,6 +1060,50 @@ def test_a_net_card_score_follows_its_targets_and_its_benchmarks_availability(
     assert net_cards() == [{"available": False, "reason": "fdn_0142"}]
     available[0] = False  # the checkout lost its workspace: a fresh store shows no score
     assert net_cards() == [None]
+
+
+def test_a_score_is_kept_only_under_the_targets_it_was_derived_from(tmp_path, monkeypatch):
+    # The padded audited directory is there only while the score is being derived: the one
+    # resolution must key the state and load the data alike, or a warm cache keeps a score
+    # for targets the checkout no longer gives.
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    bench = _scoring_checkout(tmp_path)
+    padded = [True]  # only while the first derivation runs
+
+    def scoring_targets(root, benchmark):
+        return bench / "benchmarks" / benchmark, ("fdn_142",)
+
+    def a_second_lookup(root, benchmark):
+        return ("fdn_0142",) if padded[0] else ("fdn_142",)
+
+    monkeypatch.setattr(history, "benchmark_scoring_targets", scoring_targets)
+    monkeypatch.setattr(history, "benchmark_scoring_data", a_second_lookup, raising=False)
+    monkeypatch.setattr(history, "load_scoring_data", lambda root, resolved: resolved)
+    monkeypatch.setattr(history, "record_grade", lambda manifest, scores: {})
+    monkeypatch.setattr(
+        history, "derive", lambda grade, data: {"available": False, "reason": data[0]}
+    )
+
+    def net_cards(**options):
+        monitor = replace_monitor(_scoring_monitor(host, bench, cache), **options)
+        try:
+            monitor.snapshot()
+            return [run.net_card for run in monitor.history()]
+        finally:
+            monitor.close()
+
+    derived = net_cards()
+    padded[0] = False
+    adopted = net_cards()
+    fresh = net_cards(rebuild_cache=True)
+    assert derived == adopted == fresh == [{"available": False, "reason": "fdn_142"}]
+
+
+def replace_monitor(monitor: Monitor, **options) -> Monitor:
+    for name, value in options.items():
+        setattr(monitor, name, value)
+    return monitor
 
 
 def test_the_cache_never_follows_a_link_out_of_the_state_root(tmp_path):
@@ -1141,6 +1184,30 @@ def test_a_location_through_a_link_and_dotdot_is_the_one_the_filesystem_names(
     assert snapshot.locations["state_root"].path == target, "what the dashboard acts on"
     assert (target / "cache" / "monitor" / CACHE_FILE).is_file()
     assert not (host.state / "cache").exists(), "the lexical reading's directory is untouched"
+
+
+def test_a_location_with_a_missing_component_before_dotdot_names_nothing(tmp_path, monkeypatch):
+    host = Host(tmp_path)
+    publish(host.repo, "r1")
+    monkeypatch.chdir(tmp_path)
+    monitor = Monitor(
+        given={"runs_dir": host.runs, "results_repo": host.repo, "state_root": "missing/../state"},
+        environ=host.environ,
+        docker=lambda: ([], None),
+        proc_locks=host.locks,
+        clock=lambda: host.now,
+        follow_output=False,
+        persist_cache=True,
+    )
+    try:
+        snapshot = monitor.snapshot()
+    finally:
+        monitor.close()
+    assert snapshot.profiles == [], "the sibling state's enrolled profile is not this location's"
+    assert not (host.state / "cache").exists(), "nothing is written into the sibling"
+    assert monitor.path("state_root") == tmp_path / "missing" / ".." / "state"
+    assert snapshot.locations["state_root"].path == monitor.path("state_root")
+    assert "does not exist" in monitor.cache_error
 
 
 def test_a_header_that_fails_to_read_is_never_overwritten(tmp_path, monkeypatch):
@@ -1231,12 +1298,13 @@ def test_an_adopted_score_is_cleared_while_its_scoring_data_fails(tmp_path, monk
     bench = _scoring_checkout(tmp_path)
     failing = [False]
 
-    def scoring_data(root, benchmark):
+    def scoring_data(root, targets):
         if failing[0]:
             raise OSError(errno.EIO, "Input/output error")
         return object()
 
-    monkeypatch.setattr(history, "benchmark_scoring_data", scoring_data)
+    monkeypatch.setattr(history, "benchmark_scoring_targets", lambda root, benchmark: (root, ()))
+    monkeypatch.setattr(history, "load_scoring_data", scoring_data)
     monkeypatch.setattr(history, "record_grade", lambda manifest, scores: {})
     monkeypatch.setattr(
         history, "derive", lambda grade, data: {"available": False, "reason": "derived"}
@@ -1267,7 +1335,8 @@ def test_a_benchmark_that_is_no_directory_name_never_stops_the_poll(
     host, cache = Host(tmp_path), tmp_path / "cache"
     run_dir = publish(host.repo, "r1")
     bench = _scoring_checkout(tmp_path)
-    monkeypatch.setattr(history, "benchmark_scoring_data", lambda root, benchmark: object())
+    monkeypatch.setattr(history, "benchmark_scoring_targets", lambda root, benchmark: (root, ()))
+    monkeypatch.setattr(history, "load_scoring_data", lambda root, targets: object())
     monkeypatch.setattr(history, "record_grade", lambda manifest, scores: {})
     monkeypatch.setattr(
         history, "derive", lambda grade, data: {"available": False, "reason": "derived"}
@@ -1306,3 +1375,117 @@ def test_a_cache_directory_another_caller_creates_meanwhile_is_opened(tmp_path, 
     assert cache.save({}, "first", expected=None, force=True, wait=5) == "written"
     monkeypatch.setattr(os, "mkdir", real_mkdir)
     assert cache.current_generation() == "first"
+
+
+def test_a_hard_linked_cache_is_refused_and_replaced_by_a_single_link_file(tmp_path):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    _snapshot(host, cache)
+    backup = tmp_path / "backup.json"
+    os.link(cache / CACHE_FILE, backup)
+    assert MonitorCache(cache).current_generation() is None, "the header read refuses it too"
+    _snapshot(host, cache)
+    assert os.stat(cache / CACHE_FILE).st_nlink == 1, "the next writer broke the link"
+    assert backup.exists(), "the backup is left as it was"
+    loaded = MonitorCache(cache).load()
+    assert loaded is not None
+    monitor, _ = _snapshot(host, cache)
+    assert monitor.cache_error is None
+
+
+def test_an_oversized_cache_with_a_valid_header_is_refused_by_the_header_read(
+    tmp_path, monkeypatch
+):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    _snapshot(host, cache)
+    size = (cache / CACHE_FILE).stat().st_size
+    monkeypatch.setattr(disk_cache, "MAX_CACHE_BYTES", size - 1)
+    disk = MonitorCache(cache)
+    assert disk.probe()[0] == "unusable"
+    assert disk.current_generation() is None
+    assert disk.load() is None and disk.load_failure == disk_cache.CORRUPT
+
+
+def test_a_repair_written_after_a_diagnosis_is_never_overwritten(tmp_path):
+    cache = tmp_path / "cache"
+    first = MonitorCache(cache)
+    assert first.save({}, "B", expected=None, force=True) == "written"
+    header, _ = _cached_document(cache)
+    (cache / CACHE_FILE).write_bytes(json.dumps(header).encode() + b"\n{not json")
+    diagnosing = MonitorCache(cache)
+    assert diagnosing.load() is None and diagnosing.load_failure == disk_cache.CORRUPT
+    # Another writer that also holds generation B repairs the file meanwhile.
+    assert MonitorCache(cache).save({}, "B", expected="B", force=False) == "written"
+    outcome = diagnosing.save({}, "A", expected=None, force=False, replace=diagnosing.diagnosed)
+    assert outcome == "adopt", "the repaired file is not the one diagnosed"
+    loaded = MonitorCache(cache).load()
+    assert loaded is not None and loaded.generation == "B"
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_a_writer_whose_code_changed_before_it_took_the_lock_writes_nothing(
+    tmp_path, monkeypatch, force
+):
+    cache = tmp_path / "cache"
+    assert MonitorCache(cache).save({}, "kept", expected=None, force=True) == "written"
+    checks = iter([False, True])
+    monkeypatch.setattr(disk_cache, "code_changed", lambda: next(checks, True))
+    outcome = MonitorCache(cache).save({}, "older", expected="kept", force=force)
+    assert outcome == "stale_code"
+    assert MonitorCache(cache).current_generation() == "kept"
+
+
+def test_an_idle_dashboard_reports_a_header_it_cannot_read(tmp_path, monkeypatch):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    dashboard = _monitor(host, cache)
+    try:
+        dashboard.snapshot()
+        assert dashboard.cache_error is None
+        monkeypatch.setattr(
+            MonitorCache, "current_generation", lambda self, directory=None: disk_cache.UNREADABLE
+        )
+        dashboard.snapshot()
+        assert "unreadable" in dashboard.cache_error
+    finally:
+        dashboard.close()
+
+
+def test_an_idle_dashboard_clears_a_load_error_once_it_adopts(tmp_path, monkeypatch):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    dashboard = _monitor(host, cache)
+    try:
+        dashboard.snapshot()
+        _snapshot(host, cache, rebuild_cache=True)
+        rebuilt = MonitorCache(cache).current_generation()
+        original, failed = disk_cache._inspect_at, []
+
+        def flaky(directory, name, *, header_only):
+            if not header_only and not failed:
+                failed.append(name)
+                raise OSError(errno.EIO, "Input/output error")
+            return original(directory, name, header_only=header_only)
+
+        monkeypatch.setattr(disk_cache, "_inspect_at", flaky)
+        dashboard.snapshot()
+        assert failed and dashboard.cache_error is not None
+        dashboard.snapshot()
+        assert dashboard._generation == rebuilt
+        assert dashboard.cache_error is None
+        dashboard.snapshot()
+        assert dashboard.cache_error is None
+    finally:
+        dashboard.close()
+
+
+def test_a_long_benchmark_name_the_loader_accepts_is_accepted_by_the_monitor():
+    from silverquillm.karn.benchmark import is_benchmark_id
+
+    name = "b" * 129
+    assert is_benchmark_id(name), "the loader and the Run Record validator accept it"
+    assert history._benchmark_id(name)
+    assert disk_cache._benchmark(name) == name
+    for bad in ("", "../escape", "/etc", "a\x00b", ".hidden"):
+        assert not is_benchmark_id(bad) and not history._benchmark_id(bad)
