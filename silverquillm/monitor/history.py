@@ -470,19 +470,24 @@ class HistoryStore:
         if benchmark in self._scoring_failed:
             return self._scoring_failed[benchmark], None
         self._scoring_checked.add(benchmark)
-        root = self.bench_root / "benchmarks" / benchmark
-        files = tuple(file_identity(root / name) for name in (*SCORING_FILES, "config.json"))
         # A score also depends on what no stat'ed file shows: the target ids the audited
         # tests' directories give, and whether the benchmark loads at all (its workspace
         # there). Both go into the state, so a summary outlives neither.
         # The targets are resolved once, and that one resolution both keys the state and
-        # loads the data, so no score is kept under targets other than the ones it used.
+        # loads the data, so no score is kept under targets other than the ones it used. The
+        # files are stat'ed under the root the loader resolved, the one it reads.
         resolved = None
         try:
+            # The configured checkout must be reachable as given: the loader resolves the path
+            # itself and could otherwise read a directory the configured one cannot reach.
+            os.stat(self.bench_root / "benchmarks" / benchmark)
             resolved = benchmark_scoring_targets(self.bench_root, benchmark)
             inputs: tuple = ("targets", *resolved[1])
+            root = Path(resolved[0])
         except Exception as error:  # noqa: BLE001 -- a broken checkout only hides the score.
             inputs = ("unavailable", type(error).__name__)
+            root = self.bench_root / "benchmarks" / benchmark
+        files = tuple(file_identity(root / name) for name in (*SCORING_FILES, "config.json"))
         state = (*files, _digest(inputs))
         if cached is None or cached[0] != state:
             try:

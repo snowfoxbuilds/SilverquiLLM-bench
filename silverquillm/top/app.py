@@ -88,6 +88,8 @@ class Fetched:
     requests: list
     workspace: object
     detail: object
+    output_status: str | None = None
+    """Why a live run's output is withheld (no unredacted line is ever shown)."""
 
 
 @dataclass(frozen=True)
@@ -428,10 +430,14 @@ class MonitorApp(App):
                 return None
             lines: list[LogLine] = []
             requests: list = []
-            workspace = detail = None
+            workspace = detail = status = None
             if request.logs and not self._foreign(request):
                 lines = self.monitor.output(request.run_id, since=request.since)
                 workspace = self.monitor.workspace(request.run_id)
+                if request.live:
+                    status = getattr(self.monitor, "output_status", lambda run_id: None)(
+                        request.run_id
+                    )
             elif request.logs:
                 workspace = WorkspaceView([], [])
             if request.provisional:
@@ -441,7 +447,7 @@ class MonitorApp(App):
                     detail = self.monitor.record_detail(request.summary)
                 except Exception:  # noqa: BLE001 - an unreadable record is retried, not fatal
                     detail = None
-        return Fetched(request, lines, requests, workspace, detail)
+        return Fetched(request, lines, requests, workspace, detail, status)
 
     def _foreign(self, request: Fetch) -> bool:
         """This host's run directory under the run id belongs to another candidate's record."""
@@ -466,6 +472,7 @@ class MonitorApp(App):
     def _show_details(self, details: DetailsView, message: Fetched) -> None:
         shown, request = details.shown, message.request
         if request.logs and (request.live or not shown.retained_loaded):
+            details.show_output_status(message.output_status)
             details.append_output(message.lines)
             shown.retained_loaded = not request.live
         if message.workspace is not None:

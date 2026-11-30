@@ -1324,6 +1324,16 @@ def test_profile_redactions_are_the_stored_logins_leaves(tmp_path):
     assert profile_redactions(state, "other-plugin/slot-1") == frozenset()
 
 
+def test_a_named_profile_whose_login_cannot_be_read_has_no_redactions_to_show_by(tmp_path):
+    state = tmp_path / "state"
+    enroll_slot(state, "karn-codex-login", "slot-1")
+    assert profile_redactions(state, None) == frozenset()  # no profile: ordinary output
+    assert profile_redactions(None, "karn-codex-login/slot-1") is None
+    assert profile_redactions(state, "karn-codex-login/slot-2") is None  # no stored login
+    (state / "logins/karn-codex-login/slot-1/secret.json").write_text("[1]")
+    assert profile_redactions(state, "karn-codex-login/slot-1") is None  # not a stored login
+
+
 def test_a_live_codex_reading_comes_from_the_profiles_rollouts(tmp_path):
     state = tmp_path / "state"
     slot = enroll_slot(state, "karn-codex-login", "slot-1")

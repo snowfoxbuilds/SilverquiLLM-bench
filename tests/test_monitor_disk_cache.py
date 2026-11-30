@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from silverquillm.monitor import Monitor, disk_cache, history, live
-from silverquillm.monitor.disk_cache import CACHE_FILE, CORRUPT, LOCK_FILE, UNREADABLE, MonitorCache
+from silverquillm.monitor.disk_cache import CACHE_FILE, CORRUPT, LOCK_FILE, MonitorCache
 from silverquillm.net_card_score import SCORING_FILES
 
 from .test_monitor import make_run, publish, retain
@@ -219,7 +219,11 @@ def test_a_changed_scoring_file_derives_the_net_card_score_again(tmp_path, monke
         (scoring / name).parent.mkdir(parents=True, exist_ok=True)
         (scoring / name).write_text("{}")
     derived = []
-    monkeypatch.setattr(history, "benchmark_scoring_targets", lambda root, benchmark: (root, ()))
+    monkeypatch.setattr(
+        history,
+        "benchmark_scoring_targets",
+        lambda root, benchmark: (root / "benchmarks" / benchmark, ()),
+    )
     monkeypatch.setattr(history, "load_scoring_data", lambda root, targets: object())
     monkeypatch.setattr(history, "record_grade", lambda manifest, scores: {})
     monkeypatch.setattr(
@@ -727,7 +731,11 @@ def test_a_net_card_score_derived_while_scoring_data_failed_is_derived_again(tmp
             raise OSError("EIO")
         return object()
 
-    monkeypatch.setattr(history, "benchmark_scoring_targets", lambda root, benchmark: (root, ()))
+    monkeypatch.setattr(
+        history,
+        "benchmark_scoring_targets",
+        lambda root, benchmark: (root / "benchmarks" / benchmark, ()),
+    )
     monkeypatch.setattr(history, "load_scoring_data", scoring_data)
     monkeypatch.setattr(history, "record_grade", lambda manifest, scores: {})
     monkeypatch.setattr(
@@ -1306,7 +1314,11 @@ def test_an_adopted_score_is_cleared_while_its_scoring_data_fails(tmp_path, monk
             raise OSError(errno.EIO, "Input/output error")
         return object()
 
-    monkeypatch.setattr(history, "benchmark_scoring_targets", lambda root, benchmark: (root, ()))
+    monkeypatch.setattr(
+        history,
+        "benchmark_scoring_targets",
+        lambda root, benchmark: (root / "benchmarks" / benchmark, ()),
+    )
     monkeypatch.setattr(history, "load_scoring_data", scoring_data)
     monkeypatch.setattr(history, "record_grade", lambda manifest, scores: {})
     monkeypatch.setattr(
@@ -1338,7 +1350,11 @@ def test_a_benchmark_that_is_no_directory_name_never_stops_the_poll(
     host, cache = Host(tmp_path), tmp_path / "cache"
     run_dir = publish(host.repo, "r1")
     bench = _scoring_checkout(tmp_path)
-    monkeypatch.setattr(history, "benchmark_scoring_targets", lambda root, benchmark: (root, ()))
+    monkeypatch.setattr(
+        history,
+        "benchmark_scoring_targets",
+        lambda root, benchmark: (root / "benchmarks" / benchmark, ()),
+    )
     monkeypatch.setattr(history, "load_scoring_data", lambda root, targets: object())
     monkeypatch.setattr(history, "record_grade", lambda manifest, scores: {})
     monkeypatch.setattr(
@@ -1447,7 +1463,7 @@ def test_an_idle_dashboard_reports_a_header_it_cannot_read(tmp_path, monkeypatch
         dashboard.snapshot()
         assert dashboard.cache_error is None
         monkeypatch.setattr(
-            MonitorCache, "current_generation", lambda self, directory=None: disk_cache.UNREADABLE
+            MonitorCache, "probe", lambda self, directory=None: ("unreadable", None, None)
         )
         dashboard.snapshot()
         assert "unreadable" in dashboard.cache_error
@@ -1619,16 +1635,16 @@ def test_one_header_failure_clears_once_the_header_reads_again(tmp_path, monkeyp
     monitor = _monitor(host, cache)
     try:
         monitor.snapshot()
-        real = MonitorCache.current_generation
+        real = MonitorCache.probe
         failures = [True]
 
         def flaky(self, directory=None):
             if failures:
                 failures.pop()
-                return UNREADABLE
+                return "unreadable", None, None
             return real(self, directory)
 
-        monkeypatch.setattr(MonitorCache, "current_generation", flaky)
+        monkeypatch.setattr(MonitorCache, "probe", flaky)
         monitor.snapshot()
         assert monitor.cache_error == "monitor cache unreadable for a moment; trying again"
         monitor.snapshot()
@@ -1677,3 +1693,138 @@ def test_a_rebuild_adopted_during_a_save_is_served_by_history_at_once(tmp_path):
         )
     finally:
         monitor.close()
+
+
+def test_an_unreachable_checkout_spelling_gives_no_score_until_it_is_restored(
+    tmp_path, monkeypatch
+):
+    # The loader resolves the checkout itself; the configured spelling, `missing/../bench`,
+    # is one the kernel cannot traverse, so no score may come from it, or be kept.
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    bench = _scoring_checkout(tmp_path)
+    configured = tmp_path / "missing" / ".." / "bench"
+    derived: list = []
+    monkeypatch.setattr(
+        history,
+        "benchmark_scoring_targets",
+        lambda root, benchmark: (bench / "benchmarks" / benchmark, ("fdn_142",)),
+    )
+    monkeypatch.setattr(history, "load_scoring_data", lambda root, resolved: resolved)
+    monkeypatch.setattr(history, "record_grade", lambda manifest, scores: {})
+    monkeypatch.setattr(
+        history,
+        "derive",
+        lambda grade, data: derived.append(data) or {"available": False, "reason": data[0]},
+    )
+
+    def net_cards():
+        monitor = _scoring_monitor(host, configured, cache)
+        try:
+            monitor.snapshot()
+            return [run.net_card for run in monitor.history()]
+        finally:
+            monitor.close()
+
+    assert net_cards() == [None] and derived == []
+    assert net_cards() == [None] and derived == [], "nothing derived was kept to serve"
+    (tmp_path / "missing").mkdir()  # the configured spelling is reachable again
+    assert net_cards() == [{"available": False, "reason": "fdn_142"}]
+
+
+def test_a_replaced_or_removed_scoring_file_gives_the_score_a_fresh_store_would(
+    tmp_path, monkeypatch
+):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    bench = _scoring_checkout(tmp_path)
+    scoring = bench / "benchmarks" / "hob-medium"
+    scoring_file = scoring / SCORING_FILES[0]
+    scoring_file.write_text('"first"')
+
+    def load(root, targets):
+        return (Path(root) / SCORING_FILES[0]).read_text()  # raises once it is removed
+
+    monkeypatch.setattr(
+        history,
+        "benchmark_scoring_targets",
+        lambda root, benchmark: (scoring, ("fdn_142",)),
+    )
+    monkeypatch.setattr(history, "load_scoring_data", load)
+    monkeypatch.setattr(history, "record_grade", lambda manifest, scores: {})
+    monkeypatch.setattr(history, "derive", lambda grade, data: {"available": False, "reason": data})
+
+    def net_cards(directory: Path):
+        monitor = _scoring_monitor(host, bench, directory)
+        try:
+            monitor.snapshot()
+            return [run.net_card for run in monitor.history()]
+        finally:
+            monitor.close()
+
+    assert net_cards(cache) == [{"available": False, "reason": '"first"'}]
+    scoring_file.write_text('"second, and longer"')  # replaced, targets unchanged
+    assert net_cards(cache) == net_cards(tmp_path / "fresh-1")
+    assert net_cards(cache) == [{"available": False, "reason": '"second, and longer"'}]
+    scoring_file.unlink()  # removed: no score, warm or fresh
+    assert net_cards(cache) == net_cards(tmp_path / "fresh-2") == [None]
+
+
+def test_a_superseded_write_error_clears_when_another_callers_rebuild_is_adopted(tmp_path):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    _snapshot(host, cache)
+    observer = _monitor(host, cache)
+    try:
+        observer.snapshot()
+        publish(host.repo, "r2")  # the observer finds a second record while the lock is held
+        descriptor = os.open(cache / LOCK_FILE, os.O_RDWR)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            observer.history(refresh=True)
+            observer._save_cache()
+        finally:
+            os.close(descriptor)
+        assert "held by another writer" in observer.cache_error
+        _snapshot(host, cache, rebuild_cache=True)  # another caller rebuilds, seeing both
+        for _ in range(3):  # adopted with nothing later to write: the warning is gone for good
+            observer.snapshot()
+            assert observer.cache_error is None
+        assert sorted(run.run_id for run in observer.history()) == ["r1", "r2"]
+    finally:
+        observer.close()
+
+
+def test_a_corrupt_header_on_a_clean_idle_dashboard_shows_and_is_repaired(tmp_path):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    _snapshot(host, cache)
+    dashboard = _monitor(host, cache)
+    try:
+        dashboard.snapshot()
+        assert dashboard.cache_error is None
+        # Damaged behind its back while another writer holds the lock: it cannot repair yet,
+        # so the damage shows.
+        (cache / CACHE_FILE).write_bytes(b"not a header\n{}")
+        descriptor = os.open(cache / LOCK_FILE, os.O_RDWR)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            dashboard.snapshot()
+            # The waiting write's error leads, as the order of errors says; the damage itself
+            # is recorded and eligible for the identity-checked repair.
+            assert dashboard.cache_error is not None, "the dashboard shows an error"
+            assert "unreadable" in dashboard._disk.load_error
+            assert dashboard._disk.diagnosed is not None
+        finally:
+            os.close(descriptor)
+        dashboard.snapshot()  # the lock is free: the save replaces the very file it found
+        assert dashboard.cache_error is None
+        assert MonitorCache(cache).load() is not None
+        dashboard.snapshot()
+        assert dashboard.cache_error is None
+        # Damaged with nothing in the way: the same poll that finds it replaces it.
+        (cache / CACHE_FILE).write_bytes(b"not a header\n{}")
+        dashboard.snapshot()
+        assert dashboard.cache_error is None and MonitorCache(cache).load() is not None
+    finally:
+        dashboard.close()

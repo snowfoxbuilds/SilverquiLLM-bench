@@ -35,7 +35,7 @@ from silverquillm.karn.provenance import host_label as resolve_host_label
 from .containers import RUN_CONTAINER_PREFIX, RunContainer, run_containers
 from .costs import ProvisionalCost
 from .details import RecordDetail, WorkspaceView, record_detail, workspace_view
-from .disk_cache import CORRUPT, UNREADABLE, MonitorCache, new_generation
+from .disk_cache import CORRUPT, MonitorCache, new_generation
 from .estimates import WEEK, WeeklyUsage, estimated_percent
 from .gpus import GpuSlotStatus, OrphanedSchedule, gpu_slot_statuses, orphaned_gpu_schedules
 from .history import (
@@ -60,6 +60,9 @@ from .queue import QueuedBatch, batch_runs, dispatch_mode, ledger_status, queued
 from .usage import UsageInputs, accountable, canonical_login, profile_usage
 
 CODEX_READING_SECONDS = 30.0
+OUTPUT_WITHHELD = (
+    "live output withheld: this run's Login Profile cannot be read to redact it; retrying"
+)
 HISTORY_SECONDS = 10.0
 OBSERVED_PROFILES = 64
 """At most this many Login Profile windows keep a live-observed reading after their run ends."""
@@ -178,6 +181,8 @@ class _Live:
     run: LiveRun
     cost: ProvisionalCost
     follower: LogFollower | None = None
+    withheld: str | None = None
+    """Why the run's live output is not shown; the follower starts once it can redact."""
 
 
 def _filesystem_path(path: Path) -> Path:
@@ -266,6 +271,7 @@ class Monitor:
         self._generation: str | None = None
         self._force_save = False
         self._header_error: str | None = None
+        self._repair = False  # an unusable cache file seen on a poll waits to be replaced
         if self.persist_cache:
             self._open_cache()
 
@@ -289,13 +295,20 @@ class Monitor:
         self._records.adopt(loaded.payload.get("records"))
         self.history_store.adopt(loaded.payload.get("history"))
         self._history_at = float("-inf")  # serve history through the adopted entries now
+        # The adopted generation discharges what this monitor had waiting to write, and with
+        # it the error that kept it waiting; a load error was already cleared by the load.
+        self._repair = False
+        if self._disk is not None:
+            self._disk.write_error = None
 
     def _save_cache(self) -> None:
         """Keep what this poll derived, once something changed; a rebuild always writes."""
         disk = self._disk
         if disk is None:
             return
-        if not (self._force_save or self._records.changed or self.history_store.changed):
+        if not (
+            self._force_save or self._repair or self._records.changed or self.history_store.changed
+        ):
             return
         payload = {"records": self._records.export(), "history": self.history_store.export()}
         generation = self._generation or new_generation()
@@ -340,7 +353,7 @@ class Monitor:
             disk.write_error = f"monitor cache not written: {error}"
             return
         if outcome == "written":
-            self._generation, self._force_save = generation, False
+            self._generation, self._force_save, self._repair = generation, False, False
             self._records.changed = self.history_store.changed = False
 
     @property
@@ -388,12 +401,18 @@ class Monitor:
         disk = self._disk
         if disk is None or self._force_save:
             return
-        current = disk.current_generation()
-        if current is UNREADABLE:
+        kind, _, current = disk.probe()
+        if kind == "unreadable":
             self._header_error = "monitor cache unreadable for a moment; trying again"
             return
         self._header_error = None  # the header read; a pending write's error stays its own
-        if current is None or current == self._generation:
+        if kind == "unusable":
+            # Corrupt, linked, oversized or foreign: the load diagnoses this very file, its
+            # error shows, and the next save replaces it only while it is still that file.
+            disk.load()
+            self._repair = True
+            return
+        if kind == "absent" or current == self._generation:
             return
         loaded = disk.load()
         if loaded is not None:
@@ -438,10 +457,14 @@ class Monitor:
                 and run.container is not None
                 and run.stage is Stage.RUNNING
             ):
+                redactions = profile_redactions(self.path("state_root"), run.login_profile)
+                if redactions is None:
+                    # Unredacted docker logs never reach a view: wait for the stored login.
+                    entry.withheld = OUTPUT_WITHHELD
+                    continue
+                entry.withheld = None
                 entry.follower = LogFollower(
-                    RUN_CONTAINER_PREFIX + run_id,
-                    profile_redactions(self.path("state_root"), run.login_profile),
-                    popen=self.popen,
+                    RUN_CONTAINER_PREFIX + run_id, redactions, popen=self.popen
                 )
                 entry.follower.start()
                 if self._stopping:  # shutdown began while it was starting
@@ -688,6 +711,8 @@ class Monitor:
         entry = self._live.get(run_id)
         if entry is not None and entry.follower is not None:
             return entry.follower.lines_since(since, stream)
+        if entry is not None and entry.withheld:
+            return []
         run_dir = self.run_dir(run_id)
         if run_dir is None:
             return []
@@ -696,6 +721,11 @@ class Monitor:
         # Retained streams number their lines separately; together they are renumbered.
         lines = [replace(line, seq=index) for index, line in enumerate(lines, 1)]
         return [line for line in lines if line.seq > since]
+
+    def output_status(self, run_id: str) -> str | None:
+        """Why a live run's output is withheld, or None when it is shown."""
+        entry = self._live.get(run_id)
+        return entry.withheld if entry is not None else None
 
     def run_dir(self, run_id: str) -> Path | None:
         """The run's directory on this host: the live one, else under the run directory."""
