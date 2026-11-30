@@ -181,19 +181,12 @@ class _Live:
 
 
 def _filesystem_path(path: Path) -> Path:
-    """``path`` made absolute against the working directory without collapsing ``..``
-    lexically: ``a/../b`` is ``b`` beside wherever ``a`` really is, as the filesystem, and so
-    every later open, resolves it. When a component before a ``..`` is missing or
-    inaccessible the filesystem resolves nothing, so neither does this: the path stays as
-    given, and every open through it fails as the operator's own would, rather than landing in
-    a sibling the configured path cannot reach."""
-    absolute = os.path.join(os.getcwd(), path)
-    if ".." in Path(absolute).parts:
-        try:
-            return Path(os.path.realpath(absolute, strict=True))
-        except OSError:
-            return Path(absolute)
-    return Path(os.path.normpath(absolute))
+    """``path`` anchored to the working directory and otherwise used as given: never
+    normalised or canonicalised, so the kernel resolves every ``..`` and link on each open,
+    as it does for every other command. A component the configured path cannot reach (missing,
+    or without search permission) makes every open through it fail, rather than naming a
+    sibling the configured path does not reach."""
+    return Path(os.path.join(os.getcwd(), path))
 
 
 def _anchored(location: ResolvedLocation) -> ResolvedLocation:
@@ -272,6 +265,7 @@ class Monitor:
         self._disk: MonitorCache | None = None
         self._generation: str | None = None
         self._force_save = False
+        self._header_error: str | None = None
         if self.persist_cache:
             self._open_cache()
 
@@ -294,6 +288,7 @@ class Monitor:
         self._generation = loaded.generation
         self._records.adopt(loaded.payload.get("records"))
         self.history_store.adopt(loaded.payload.get("history"))
+        self._history_at = float("-inf")  # serve history through the adopted entries now
 
     def _save_cache(self) -> None:
         """Keep what this poll derived, once something changed; a rebuild always writes."""
@@ -322,7 +317,7 @@ class Monitor:
                     self._adopt(loaded)
                     return
                 if disk.load_failure != CORRUPT:
-                    disk.error = (
+                    disk.write_error = (
                         "monitor cache not written: a newer generation could not be read; "
                         "trying again"
                     )
@@ -342,7 +337,7 @@ class Monitor:
                         self._adopt(loaded)
                     return
         except Exception as error:  # noqa: BLE001 -- the cache never fails a poll
-            disk.error = f"monitor cache not written: {error}"
+            disk.write_error = f"monitor cache not written: {error}"
             return
         if outcome == "written":
             self._generation, self._force_save = generation, False
@@ -359,9 +354,10 @@ class Monitor:
         disk = self._disk
         if disk is None:
             return None
-        if self.cache_rebuild_pending and disk.error is None:
+        error = disk.write_error or self._header_error or disk.load_error
+        if self.cache_rebuild_pending and error is None:
             return f"monitor cache rebuild not written yet: {disk.lock_path}"
-        return disk.error
+        return error
 
     def _resolve(self) -> dict[str, ResolvedLocation]:
         try:
@@ -379,10 +375,10 @@ class Monitor:
         return locations
 
     def path(self, key: str) -> Path | None:
-        """A location as the absolute path of what the filesystem names (``_anchored``).
+        """A location anchored to the working directory and used as given (``_anchored``).
         Every path the monitor polls, keys records by, keeps in the Monitor Cache or acts on
         is this one, and the snapshot reports it, so a relative flag or environment variable
-        names the same files, and reuses the same cache, as an absolute one."""
+        reuses the same cache as long as the working directory is the same."""
         return self.locations[key].path
 
     def _follow_rebuild(self) -> None:
@@ -394,14 +390,14 @@ class Monitor:
             return
         current = disk.current_generation()
         if current is UNREADABLE:
-            disk.error = "monitor cache unreadable for a moment; trying again"
+            self._header_error = "monitor cache unreadable for a moment; trying again"
             return
+        self._header_error = None  # the header read; a pending write's error stays its own
         if current is None or current == self._generation:
             return
         loaded = disk.load()
         if loaded is not None:
             self._adopt(loaded)
-            self._history_at = float("-inf")  # read history through the adopted entries now
 
     def _prime_record(self, directory, identity, manifest, scores, summary: RunSummary) -> None:
         # This host's records are judged for spend (``accountable``) and for its run

@@ -22,7 +22,7 @@ from pathlib import Path
 
 from silverquillm.karn.definition import KarnError, read_regular, strict_json
 from silverquillm.karn.login import LOGIN_PLUGINS, secret_values
-from silverquillm.karn.login_pool import SECRET_FILE_LIMIT, SLOT_NAME, logins_root
+from silverquillm.karn.login_pool import SECRET_FILE_LIMIT, SLOT_NAME
 from silverquillm.karn.subscription_usage import FABLE_WINDOW, claude_reading, codex_usage
 
 from ._read import instant
@@ -54,7 +54,7 @@ def profile_redactions(state_root: Path | None, login: str | None) -> frozenset[
     plugin, _, slot = login.partition("/")
     if plugin not in LOGIN_PLUGINS or not SLOT_NAME.fullmatch(slot):
         return frozenset()
-    path = logins_root(Path(state_root)) / plugin / slot / "secret.json"
+    path = (Path(state_root) / "logins") / plugin / slot / "secret.json"
     try:
         document = strict_json(read_regular(path, limit=SECRET_FILE_LIMIT))
     except (KarnError, OSError):
@@ -437,7 +437,7 @@ def live_codex_reading(state_root: Path | None, login: str | None) -> UsageReadi
     plugin, _, slot = login.partition("/")
     if plugin != "karn-codex-login" or not SLOT_NAME.fullmatch(slot):
         return None
-    usage = codex_usage(logins_root(Path(state_root)) / plugin / slot / "plugin" / "work")
+    usage = codex_usage((Path(state_root) / "logins") / plugin / slot / "plugin" / "work")
     value = usage.get("value")
     if not isinstance(value, dict):
         return None

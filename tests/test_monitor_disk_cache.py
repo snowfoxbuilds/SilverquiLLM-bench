@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from silverquillm.monitor import Monitor, disk_cache, history, live
-from silverquillm.monitor.disk_cache import CACHE_FILE, LOCK_FILE, MonitorCache
+from silverquillm.monitor.disk_cache import CACHE_FILE, CORRUPT, LOCK_FILE, UNREADABLE, MonitorCache
 from silverquillm.net_card_score import SCORING_FILES
 
 from .test_monitor import make_run, publish, retain
@@ -996,7 +996,7 @@ def test_a_newer_generation_that_fails_to_read_is_never_overwritten(tmp_path, mo
     assert long_lived.cache_error is None
 
 
-def _scoring_monitor(host: Host, bench: Path, cache: Path) -> Monitor:
+def _scoring_monitor(host: Host, bench: Path, cache: Path, **options) -> Monitor:
     return Monitor(
         given={
             "runs_dir": host.runs,
@@ -1011,6 +1011,7 @@ def _scoring_monitor(host: Host, bench: Path, cache: Path) -> Monitor:
         follow_output=False,
         persist_cache=True,
         cache_dir=cache,
+        **options,
     )
 
 
@@ -1081,29 +1082,30 @@ def test_a_score_is_kept_only_under_the_targets_it_was_derived_from(tmp_path, mo
     monkeypatch.setattr(history, "benchmark_scoring_data", a_second_lookup, raising=False)
     monkeypatch.setattr(history, "load_scoring_data", lambda root, resolved: resolved)
     monkeypatch.setattr(history, "record_grade", lambda manifest, scores: {})
-    monkeypatch.setattr(
-        history, "derive", lambda grade, data: {"available": False, "reason": data[0]}
-    )
+    derivations: list = []
 
-    def net_cards(**options):
-        monitor = replace_monitor(_scoring_monitor(host, bench, cache), **options)
+    def derive(grade, data):
+        derivations.append(data)
+        return {"available": False, "reason": data[0]}
+
+    monkeypatch.setattr(history, "derive", derive)
+
+    def net_cards(directory: Path):
+        monitor = _scoring_monitor(host, bench, directory)
         try:
             monitor.snapshot()
             return [run.net_card for run in monitor.history()]
         finally:
             monitor.close()
 
-    derived = net_cards()
+    derived = net_cards(cache)
     padded[0] = False
-    adopted = net_cards()
-    fresh = net_cards(rebuild_cache=True)
+    derivations.clear()
+    adopted = net_cards(cache)
+    assert derivations == [], "the warm cache serves the score it keyed"
+    fresh = net_cards(tmp_path / "fresh-cache")  # no cache at all: the score is derived anew
+    assert derivations == [("fdn_142",)], "the fresh comparison really derives a score"
     assert derived == adopted == fresh == [{"available": False, "reason": "fdn_142"}]
-
-
-def replace_monitor(monitor: Monitor, **options) -> Monitor:
-    for name, value in options.items():
-        setattr(monitor, name, value)
-    return monitor
 
 
 def test_the_cache_never_follows_a_link_out_of_the_state_root(tmp_path):
@@ -1180,9 +1182,10 @@ def test_a_location_through_a_link_and_dotdot_is_the_one_the_filesystem_names(
     finally:
         monitor.close()
     target = tmp_path / "other" / "state"
-    assert monitor.path("state_root") == target
-    assert snapshot.locations["state_root"].path == target, "what the dashboard acts on"
-    assert (target / "cache" / "monitor" / CACHE_FILE).is_file()
+    given = tmp_path / "pointer" / ".." / "state"
+    assert str(monitor.path("state_root")) == str(given), "used as given, never canonicalised"
+    assert snapshot.locations["state_root"].path == monitor.path("state_root")
+    assert (target / "cache" / "monitor" / CACHE_FILE).is_file(), "the kernel resolves the link"
     assert not (host.state / "cache").exists(), "the lexical reading's directory is untouched"
 
 
@@ -1489,3 +1492,188 @@ def test_a_long_benchmark_name_the_loader_accepts_is_accepted_by_the_monitor():
     assert disk_cache._benchmark(name) == name
     for bad in ("", "../escape", "/etc", "a\x00b", ".hidden"):
         assert not is_benchmark_id(bad) and not history._benchmark_id(bad)
+
+
+def test_an_unsearchable_component_before_dotdot_names_nothing(tmp_path, monkeypatch):
+    # `locked/../state` with no search permission on `locked`: the kernel refuses every open
+    # through it, so the monitor reads no sibling's slots and writes no cache there.
+    host = Host(tmp_path)
+    publish(host.repo, "r1")
+    (tmp_path / "locked").mkdir()
+    (tmp_path / "locked").chmod(0)
+    monkeypatch.chdir(tmp_path)
+    try:
+        monitor = Monitor(
+            given={
+                "runs_dir": host.runs,
+                "results_repo": host.repo,
+                "state_root": "locked/../state",
+            },
+            environ=host.environ,
+            docker=lambda: ([], None),
+            proc_locks=host.locks,
+            clock=lambda: host.now,
+            follow_output=False,
+            persist_cache=True,
+        )
+        try:
+            snapshot = monitor.snapshot()
+        finally:
+            monitor.close()
+        assert snapshot.profiles == [], "the sibling state's enrolled slot is not this location's"
+        assert not (host.state / "cache").exists(), "nothing is written into the sibling"
+        given = tmp_path / "locked" / ".." / "state"
+        assert str(snapshot.locations["state_root"].path) == str(given), "reported as given"
+        assert monitor.cache_error is not None
+    finally:
+        (tmp_path / "locked").chmod(0o700)
+
+
+def test_a_missing_component_before_dotdot_hides_the_siblings_slots(tmp_path, monkeypatch):
+    host = Host(tmp_path)
+    publish(host.repo, "r1")
+    monkeypatch.chdir(tmp_path)
+    monitor = Monitor(
+        given={"runs_dir": host.runs, "results_repo": host.repo, "state_root": "missing/../state"},
+        environ=host.environ,
+        docker=lambda: ([], None),
+        proc_locks=host.locks,
+        clock=lambda: host.now,
+        follow_output=False,
+        persist_cache=True,
+    )
+    try:
+        snapshot = monitor.snapshot()
+    finally:
+        monitor.close()
+    assert snapshot.profiles == []
+    assert not (host.state / "cache").exists()
+
+
+def _link_cache(tmp_path: Path) -> tuple[Path, Path]:
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    target = tmp_path / "elsewhere.json"
+    target.write_bytes(b"not the cache")
+    (cache / CACHE_FILE).symlink_to(target)
+    return cache, target
+
+
+def test_a_rebuild_renamed_over_a_link_between_open_and_stat_is_read(tmp_path, monkeypatch):
+    cache, target = _link_cache(tmp_path)
+    rebuilt = tmp_path / "rebuilt"
+    assert MonitorCache(rebuilt).save({}, "rebuilt", expected=None, force=True) == "written"
+    real_open, swapped = os.open, []
+
+    def racing_open(path, flags, *args, **kwargs):
+        if path == CACHE_FILE and not swapped and flags & os.O_NOFOLLOW:
+            swapped.append(True)
+            os.replace(rebuilt / CACHE_FILE, cache / CACHE_FILE)  # another writer wins now
+            raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", racing_open)
+    disk = MonitorCache(cache)
+    loaded = disk.load()
+    assert swapped and loaded is not None and loaded.generation == "rebuilt"
+    assert disk.load_failure is None and disk.diagnosed is None
+    monkeypatch.setattr(os, "open", real_open)
+    # The rebuild stays: a writer that diagnosed nothing adopts it instead of repairing.
+    assert disk.save({}, "older", expected="stale", force=False) == "adopt"
+    assert MonitorCache(cache).current_generation() == "rebuilt"
+    assert target.read_bytes() == b"not the cache", "the old link's target is untouched"
+
+
+def test_a_link_that_stays_is_diagnosed_and_replaced_without_touching_its_target(tmp_path):
+    cache, target = _link_cache(tmp_path)
+    disk = MonitorCache(cache)
+    assert disk.load() is None and disk.load_failure == CORRUPT and disk.diagnosed is not None
+    outcome = disk.save({}, "repaired", expected=None, force=False, replace=disk.diagnosed)
+    assert outcome == "written"
+    assert not (cache / CACHE_FILE).is_symlink()
+    assert MonitorCache(cache).current_generation() == "repaired"
+    assert target.read_bytes() == b"not the cache"
+
+
+def test_a_link_that_vanishes_between_open_and_stat_is_absent(tmp_path, monkeypatch):
+    cache, target = _link_cache(tmp_path)
+    real_open = os.open
+
+    def vanishing_open(path, flags, *args, **kwargs):
+        if path == CACHE_FILE and flags & os.O_NOFOLLOW:
+            (cache / CACHE_FILE).unlink(missing_ok=True)
+            raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", vanishing_open)
+    disk = MonitorCache(cache)
+    assert disk.load() is None
+    assert disk.load_failure is None and disk.diagnosed is None and disk.error is None
+    assert target.read_bytes() == b"not the cache"
+
+
+def test_one_header_failure_clears_once_the_header_reads_again(tmp_path, monkeypatch):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    _snapshot(host, cache)
+    monitor = _monitor(host, cache)
+    try:
+        monitor.snapshot()
+        real = MonitorCache.current_generation
+        failures = [True]
+
+        def flaky(self, directory=None):
+            if failures:
+                failures.pop()
+                return UNREADABLE
+            return real(self, directory)
+
+        monkeypatch.setattr(MonitorCache, "current_generation", flaky)
+        monitor.snapshot()
+        assert monitor.cache_error == "monitor cache unreadable for a moment; trying again"
+        monitor.snapshot()
+        assert monitor.cache_error is None, "the first clean header clears it"
+        monitor.snapshot()
+        assert monitor.cache_error is None
+    finally:
+        monitor.close()
+
+
+def test_a_pending_write_error_outlives_a_clean_header(tmp_path):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    _snapshot(host, cache)
+    monitor = _monitor(host, cache)
+    try:
+        monitor.snapshot()
+        descriptor = os.open(cache / LOCK_FILE, os.O_RDWR)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            monitor.history_store.changed = True  # something of its own to save
+            monitor._save_cache()
+        finally:
+            os.close(descriptor)
+        assert monitor.cache_error is not None and "held by another writer" in monitor.cache_error
+        monitor._follow_rebuild()  # a clean header read of the same generation
+        assert monitor.cache_error is not None and "held by another writer" in monitor.cache_error
+    finally:
+        monitor.close()
+
+
+def test_a_rebuild_adopted_during_a_save_is_served_by_history_at_once(tmp_path):
+    host, cache = Host(tmp_path), tmp_path / "cache"
+    publish(host.repo, "r1")
+    _snapshot(host, cache)
+    monitor = _monitor(host, cache)
+    try:
+        monitor.snapshot()
+        assert [run.run_id for run in monitor.history()] == ["r1"]
+        publish(host.repo, "r2")
+        _snapshot(host, cache, rebuild_cache=True)  # another caller rebuilds, seeing r2
+        monitor.history_store.changed = True  # this monitor has work of its own to save
+        monitor._save_cache()  # the save finds the newer generation and adopts it
+        assert sorted(run.run_id for run in monitor.history()) == ["r1", "r2"], (
+            "history is served through the adopted generation without waiting for a refresh"
+        )
+    finally:
+        monitor.close()

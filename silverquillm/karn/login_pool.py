@@ -65,13 +65,7 @@ class LoginPoolBusyError(KarnError):
 
 
 def logins_root(state_root: Path) -> Path:
-    # A non-strict resolve() collapses `missing/..` lexically and would name a sibling the
-    # configured path cannot reach; with a missing component the path stays as given, so every
-    # open through it fails as the filesystem's would.
-    try:
-        return Path(state_root).resolve(strict=True) / "logins"
-    except OSError:
-        return Path(state_root).absolute() / "logins"
+    return Path(state_root).resolve() / "logins"
 
 
 def _fsync_directory(path: Path) -> None:

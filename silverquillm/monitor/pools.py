@@ -9,7 +9,7 @@ from pathlib import Path
 from silverquillm.karn.cooldowns import Cooldown, read_schedule
 from silverquillm.karn.login import LOGIN_PLUGINS
 from silverquillm.karn.login_block import login_block
-from silverquillm.karn.login_pool import enrolled_slots, logins_root
+from silverquillm.karn.login_pool import enrolled_slots
 from silverquillm.karn.subscription_usage import PROVIDERS
 from silverquillm.karn.usage_limit import UsageLimit, read_limit
 
@@ -74,7 +74,7 @@ def login_profiles(
     """Every enrolled Login Profile of every login plugin's pool, by plugin then slot."""
     if state_root is None:
         return []
-    root = logins_root(Path(state_root))
+    root = Path(state_root) / "logins"  # as given: the kernel resolves it
     profiles = []
     for plugin_id in sorted(LOGIN_PLUGINS):
         for slot in enrolled_slots(root / plugin_id, plugin_id):

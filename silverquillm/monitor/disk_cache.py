@@ -117,9 +117,10 @@ class MonitorCache:
         self.root = Path(root) if root is not None else None
         """The state root the cache lives under; never created here, so a mistyped or
         unmounted state root is reported instead of made."""
-        self.error: str | None = None
-        """Why the last save failed, or why the file on disk could not be used; None when
-        neither."""
+        self.load_error: str | None = None
+        """Why the last ``load`` found no generation it could use; None once one loads."""
+        self.write_error: str | None = None
+        """Why the last save wrote nothing; None once one writes or adopts."""
         self.load_failure: str | None = None
         """Why the last ``load`` found no usable generation: ``TRANSIENT``, ``CORRUPT`` or
         None (there was none, or it loaded)."""
@@ -127,6 +128,11 @@ class MonitorCache:
         """The identity (device, inode, change time, size) of the file a ``CORRUPT`` load
         found unusable, taken from the descriptor it read: a writer replaces that file only
         while the file there is still that one."""
+
+    @property
+    def error(self) -> str | None:
+        """The failure an operator should see: a write that did not happen, else a load."""
+        return self.write_error or self.load_error
 
     @property
     def path(self) -> Path:
@@ -145,13 +151,13 @@ class MonitorCache:
         try:
             directory = self._open_directory(create=False)
         except _Linked as linked:
-            self.error = f"monitor cache unreadable ({linked}), not following it"
+            self.load_error = f"monitor cache unreadable ({linked}), not following it"
             self.load_failure = CORRUPT
             return None
         except (FileNotFoundError, _Missing):
             return None
         except OSError as error:
-            self.error = f"monitor cache unreadable ({error}), rebuilding"
+            self.load_error = f"monitor cache unreadable ({error}), rebuilding"
             self.load_failure = TRANSIENT
             return None
         try:
@@ -160,11 +166,11 @@ class MonitorCache:
             except FileNotFoundError:
                 return None
             except _Refused as refused:
-                self.error = f"monitor cache unreadable ({refused}), rebuilding"
+                self.load_error = f"monitor cache unreadable ({refused}), rebuilding"
                 self.load_failure, self.diagnosed = CORRUPT, refused.identity
                 return None
             except OSError as error:
-                self.error = f"monitor cache unreadable ({error}), rebuilding"
+                self.load_error = f"monitor cache unreadable ({error}), rebuilding"
                 self.load_failure = TRANSIENT
                 return None
         finally:
@@ -173,20 +179,20 @@ class MonitorCache:
             first, _, rest = data.partition(b"\n")
             header = _header(_loads(first))
         except Exception:  # noqa: BLE001 -- a corrupt or foreign file is an empty cache
-            self.error = "monitor cache unreadable (corrupt header), rebuilding"
+            self.load_error = "monitor cache unreadable (corrupt header), rebuilding"
             self.load_failure, self.diagnosed = CORRUPT, identity
             return None
         if header["version"] != code_version():
-            self.error = "monitor cache unreadable (written by other code), rebuilding"
+            self.load_error = "monitor cache unreadable (written by other code), rebuilding"
             self.load_failure, self.diagnosed = CORRUPT, identity
             return None
         try:
             loaded = Loaded(header["generation"], _decode_payload(_loads(rest)))
         except Exception:  # noqa: BLE001
-            self.error = "monitor cache unreadable (corrupt payload), rebuilding"
+            self.load_error = "monitor cache unreadable (corrupt payload), rebuilding"
             self.load_failure, self.diagnosed = CORRUPT, identity
             return None
-        self.error = None  # a generation that loads ends any earlier failure to load one
+        self.load_error = None  # a generation that loads ends any earlier failure to load one
         return loaded
 
     def current_generation(self, directory: int | None = None) -> str | None:
@@ -253,12 +259,14 @@ class MonitorCache:
         knows it will write.
         """
         if code_changed():
-            self.error = "monitor cache not written: the bench's code changed since this started"
+            self.write_error = (
+                "monitor cache not written: the bench's code changed since this started"
+            )
             return "stale_code"
         try:
             directory = self._open_directory(create=True)
         except OSError as error:
-            self.error = f"monitor cache not written: {error}"
+            self.write_error = f"monitor cache not written: {error}"
             return "busy"
         try:
             try:
@@ -266,16 +274,16 @@ class MonitorCache:
                     LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory
                 )
             except OSError as error:
-                self.error = f"monitor cache not written: {error}"
+                self.write_error = f"monitor cache not written: {error}"
                 return "busy"
             try:
                 if not _lock(lock, wait):
-                    self.error = (
+                    self.write_error = (
                         f"monitor cache not written: {self.lock_path} is held by another writer"
                     )
                     return "busy"
                 if code_changed():
-                    self.error = (
+                    self.write_error = (
                         "monitor cache not written: the bench's code changed since this started"
                     )
                     return "stale_code"
@@ -284,7 +292,7 @@ class MonitorCache:
                     if kind == "unreadable":
                         # Something is there that could not be read for a moment: it may be
                         # another writer's rebuild, so it is kept and tried again later.
-                        self.error = (
+                        self.write_error = (
                             "monitor cache not written: its file could not be read; trying again"
                         )
                         return "busy"
@@ -292,26 +300,27 @@ class MonitorCache:
                         # Only the very file this writer found unusable is replaced; any
                         # other, a repair or a rebuild written meanwhile, is looked at again.
                         if identity != replace:
-                            self.error = None
+                            self.write_error = None
                             return "adopt"
                     elif kind == "unusable" or (kind == "usable" and current != expected):
-                        self.error = None
+                        self.write_error = None
                         return "adopt"
                 header = {"format": FORMAT, "version": code_version(), "generation": generation}
                 data = _dumps(header) + b"\n" + _dumps(_encode_payload(payload))
                 if len(data) > MAX_CACHE_BYTES:
                     # A file over the cap would never load; every later run would be cold unsaid.
-                    self.error = (
+                    self.write_error = (
                         f"monitor cache not written: {len(data) // (1024 * 1024)} MiB exceeds "
                         f"the {MAX_CACHE_BYTES // (1024 * 1024)} MiB cap"
                     )
                     return "too_large"
                 _remove_stale_temporaries(directory)
                 _replace_at(directory, data)
-                self.error = None
+                # What is on disk is now this writer's own usable file: no failure stands.
+                self.write_error = self.load_error = None
                 return "written"
             except (OSError, ValueError) as error:
-                self.error = f"monitor cache not written: {error}"
+                self.write_error = f"monitor cache not written: {error}"
                 return "busy"
             finally:
                 os.close(lock)
@@ -384,6 +393,10 @@ def _is_link(directory: int, name: str) -> bool:
         return False
 
 
+class _Changing(OSError):
+    """The cache file was replaced while it was inspected: read again later, never condemned."""
+
+
 class _Refused(OSError):
     """The cache file itself is special, linked or over the cap."""
 
@@ -398,13 +411,23 @@ def _inspect_at(directory: int, name: str, *, header_only: bool) -> tuple[tuple,
     single-linked file within the cap, never followed through a link and opened without
     blocking, so a FIFO or device at the path never hangs a read. A file that fails them
     raises ``_Refused`` carrying its identity."""
-    try:
-        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    except OSError as error:
-        if error.errno != errno.ELOOP:
-            raise
-        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-        raise _Refused(f"{name} is a link", _identity(info)) from None
+    for _attempt in range(2):
+        try:
+            descriptor = os.open(
+                name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+            )
+            break
+        except OSError as error:
+            if error.errno != errno.ELOOP:
+                raise
+            # The open saw a link, but another writer may have renamed a regular file over it
+            # since: only a link the no-follow stat still sees is diagnosed as one, so a
+            # rebuild that won meanwhile is read, never condemned. A vanished entry is absent.
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode):
+                raise _Refused(f"{name} is a link", _identity(info)) from None
+    else:
+        raise _Changing(f"{name} changed while it was read")
     try:
         info = os.fstat(descriptor)
         identity = _identity(info)
