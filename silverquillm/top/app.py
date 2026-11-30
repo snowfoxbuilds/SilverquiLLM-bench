@@ -77,6 +77,8 @@ class Polled:
     runs: list[RunSummary]
     snapshot_error: str | None = None
     """Why the Monitor Snapshot file could not be written, while it cannot."""
+    cache_error: str | None = None
+    """Why the Monitor Cache could not be written, while it cannot."""
 
 
 @dataclass(frozen=True)
@@ -86,12 +88,21 @@ class Fetched:
     requests: list
     workspace: object
     detail: object
+    output_status: str | None = None
+    """Why a live run's output is withheld (no unredacted line is ever shown)."""
+
+
+@dataclass(frozen=True)
+class Failed:
+    """A job's read raised; ``message`` says what went wrong."""
+
+    message: str
 
 
 class JobDone(Message):
     """Every started job posts exactly one of these, whether it read, skipped or failed."""
 
-    def __init__(self, kind: str, job: int, result: Polled | Fetched | None) -> None:
+    def __init__(self, kind: str, job: int, result: Polled | Fetched | Failed | None) -> None:
         super().__init__()
         self.kind, self.job, self.result = kind, job, result
 
@@ -144,6 +155,9 @@ class MonitorApp(App):
         self.clock = clock
         self.snapshot_writer = snapshot_writer
         self.snapshot_error: str | None = None
+        self.poll_error: str | None = None
+        self.cache_error: str | None = None
+        """Why the last poll failed, until one succeeds."""
         self.snapshot: MonitorSnapshot | None = None
         self.runs: list[RunSummary] = []
         # Serialises monitor calls between the poll and details workers.
@@ -238,8 +252,8 @@ class MonitorApp(App):
         try:
             if not self._shutting_down:
                 result = work()
-        except Exception:  # noqa: BLE001 - a failed read frees its slot like any other
-            result = None
+        except Exception as error:  # noqa: BLE001 - a failed read frees its slot like any other
+            result = Failed(str(error) or type(error).__name__)
         finally:
             try:
                 self.post_message(JobDone(kind, job, result))
@@ -263,8 +277,13 @@ class MonitorApp(App):
             return
         result = message.result
         if isinstance(result, Polled):
-            self.snapshot_error = result.snapshot_error
+            self.snapshot_error, self.poll_error = result.snapshot_error, None
+            self.cache_error = result.cache_error
             self._apply(result.snapshot, result.runs)
+        elif isinstance(result, Failed) and message.kind == "poll":
+            # The next poll still runs; the last good snapshot stays on screen meanwhile.
+            self.poll_error = result.message
+            self._draw_bars()
         elif isinstance(result, Fetched):
             self._fetched(result)
         self._resume(message.kind)
@@ -291,7 +310,12 @@ class MonitorApp(App):
             runs = self.monitor.history()
         # Written here, off the UI thread, from the poll the dashboard is about to draw.
         writer = self.snapshot_writer
-        return Polled(snapshot, runs, writer.offer(snapshot) if writer is not None else None)
+        return Polled(
+            snapshot,
+            runs,
+            writer.offer(snapshot) if writer is not None else None,
+            getattr(self.monitor, "cache_error", None),
+        )
 
     def _apply(self, snapshot: MonitorSnapshot, runs: list[RunSummary]) -> None:
         self.snapshot, self.runs = snapshot, runs
@@ -406,10 +430,14 @@ class MonitorApp(App):
                 return None
             lines: list[LogLine] = []
             requests: list = []
-            workspace = detail = None
+            workspace = detail = status = None
             if request.logs and not self._foreign(request):
                 lines = self.monitor.output(request.run_id, since=request.since)
                 workspace = self.monitor.workspace(request.run_id)
+                if request.live:
+                    status = getattr(self.monitor, "output_status", lambda run_id: None)(
+                        request.run_id
+                    )
             elif request.logs:
                 workspace = WorkspaceView([], [])
             if request.provisional:
@@ -419,7 +447,7 @@ class MonitorApp(App):
                     detail = self.monitor.record_detail(request.summary)
                 except Exception:  # noqa: BLE001 - an unreadable record is retried, not fatal
                     detail = None
-        return Fetched(request, lines, requests, workspace, detail)
+        return Fetched(request, lines, requests, workspace, detail, status)
 
     def _foreign(self, request: Fetch) -> bool:
         """This host's run directory under the run id belongs to another candidate's record."""
@@ -444,6 +472,7 @@ class MonitorApp(App):
     def _show_details(self, details: DetailsView, message: Fetched) -> None:
         shown, request = details.shown, message.request
         if request.logs and (request.live or not shown.retained_loaded):
+            details.show_output_status(message.output_status)
             details.append_output(message.lines)
             shown.retained_loaded = not request.live
         if message.workspace is not None:
@@ -474,14 +503,26 @@ class MonitorApp(App):
         if self.notice:
             parts.append("  " + _tag(look.style("warn"), escape(self.notice)))
         self.query_one("#topbar", Static).update("".join(parts))
-        failure = self.query_one("#snapshot-error", Static)
-        failure.display = bool(self.snapshot_error)
-        if self.snapshot_error:
-            failure.update(
-                _tag(look.style("bad", bold=True), "snapshot write failed:")
-                + " "
-                + _tag(look.style("bad"), escape(self.snapshot_error))
+        # The loading status and failures get their own row: the top bar is one line and cuts
+        # them off on a narrow terminal.
+        lines = []
+        if snapshot is None:
+            lines.append(_tag(muted, f"{look.glyph('loading')} building the monitor cache"))
+        lines += [
+            _tag(look.style(style, bold=True), label)
+            + " "
+            + _tag(look.style(style), escape(message))
+            for label, style, message in (
+                ("poll failed:", "bad", self.poll_error),
+                ("snapshot write failed:", "bad", self.snapshot_error),
+                ("monitor cache:", "warn", self.cache_error),
             )
+            if message
+        ]
+        status = self.query_one("#snapshot-error", Static)
+        status.display = bool(lines)
+        if lines:
+            status.update("\n".join(lines))
         profiles = isinstance(self.focused, PoolPanel)
         hints = {
             "dashboard": "↑↓ slot · ←→ pool · t cooldown +1h · c end now · a add · R re-enroll · D remove"

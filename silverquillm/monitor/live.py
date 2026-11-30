@@ -13,7 +13,7 @@ from pathlib import Path
 from silverquillm.karn.records import InvalidRunRecordError, KarnIdentity
 from silverquillm.karn.subscription_usage import provider_for
 
-from ._read import count, file_identity, instant, mapping, read_json
+from ._read import count, file_identity, instant, mapping, read_json, read_json_settled
 from .candidates import CandidateDisplay, candidate_display
 from .containers import RunContainer
 from .history import RunSummary, validated_summary
@@ -106,6 +106,23 @@ class RecordCache:
     _retained: dict[Path, tuple[tuple, RunSummary | None]] = field(default_factory=dict)
     _published: dict[Path, tuple[tuple, RunSummary | None]] = field(default_factory=dict)
     _applicable: dict[Path, RunSummary] = field(default_factory=dict)
+    changed: bool = False
+    """A verdict was added or dropped since the Monitor Cache last saved these."""
+
+    def export(self) -> dict:
+        """The verdicts whose files are still there, for the Monitor Cache: a run directory
+        that went away takes its verdicts with it."""
+        return {
+            "retained": {path: v for path, v in self._retained.items() if os.path.lexists(path)},
+            "published": {path: v for path, v in self._published.items() if os.path.lexists(path)},
+        }
+
+    def adopt(self, exported: object) -> None:
+        """Take verdicts a Monitor Cache kept; an entry of the wrong shape is left out."""
+        exported = exported if isinstance(exported, dict) else {}
+        self._retained = _verdicts(exported.get("retained"))
+        self._published = _verdicts(exported.get("published"))
+        self.changed = False
 
     def begin(self) -> None:
         """Start a pass; ``applicable_records`` then lists only what this pass selected."""
@@ -115,14 +132,21 @@ class RecordCache:
         """The retained record at ``path``, None when absent, or ``UNREADABLE``."""
         key = file_identity(path)
         if key is None:
-            self._retained.pop(path, None)
+            if self._retained.pop(path, None) is not None:
+                self.changed = True
             return None
         cached = self._retained.get(path)
         if cached is None or cached[0] != key:
-            document = mapping(read_json(path))
+            document, settled = read_json_settled(path)
+            document = mapping(document)
             summary = validated_summary(document.get("manifest"), document.get("scores"), path)
             cached = (key, summary)
+            if not settled:
+                # A read that failed for a moment judges nothing: the next poll reads again.
+                self._retained.pop(path, None)
+                return summary if summary is not None else UNREADABLE
             self._retained[path] = cached
+            self.changed = True
         return cached[1] if cached[1] is not None else UNREADABLE
 
     def published(self, directory: Path) -> RunSummary | str | None:
@@ -131,14 +155,21 @@ class RecordCache:
         As ``read_record`` requires, its identity must match the directory it is stored in.
         """
         if os.path.islink(directory) or not os.path.isdir(directory):
-            self._published.pop(directory, None)
+            if self._published.pop(directory, None) is not None:
+                self.changed = True
             return None
         manifest, scores = directory / "manifest.json", directory / "scores.json"
         key = (file_identity(manifest), file_identity(scores))
         cached = self._published.get(directory)
         if cached is None or cached[0] != key:
-            cached = (key, _published_summary(directory, read_json(manifest), read_json(scores)))
+            (manifest_document, manifest_settled) = read_json_settled(manifest)
+            (scores_document, scores_settled) = read_json_settled(scores)
+            cached = (key, _published_summary(directory, manifest_document, scores_document))
+            if not (manifest_settled and scores_settled):
+                self._published.pop(directory, None)
+                return cached[1] if cached[1] is not None else UNREADABLE
             self._published[directory] = cached
+            self.changed = True
         return cached[1] if cached[1] is not None else UNREADABLE
 
     def prime_published(
@@ -149,6 +180,7 @@ class RecordCache:
         cached = self._published.get(directory)
         if cached is None or cached[0] != key:
             self._published[directory] = (key, _published_summary(directory, manifest, scores))
+            self.changed = True
 
     def select(self, run_dir: Path, record: RunSummary | None) -> None:
         if record is not None:
@@ -162,6 +194,20 @@ class RecordCache:
     def applicable_by_run(self) -> dict[str, RunSummary]:
         """``applicable_records`` keyed by the run directory's name, the execution's run id."""
         return {run_dir.name: record for run_dir, record in self._applicable.items()}
+
+
+def _verdicts(value: object) -> dict[Path, tuple[tuple, RunSummary | None]]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        path: entry
+        for path, entry in value.items()
+        if isinstance(path, Path)
+        and isinstance(entry, tuple)
+        and len(entry) == 2
+        and isinstance(entry[0], tuple)
+        and (entry[1] is None or isinstance(entry[1], RunSummary))
+    }
 
 
 @dataclass(frozen=True)

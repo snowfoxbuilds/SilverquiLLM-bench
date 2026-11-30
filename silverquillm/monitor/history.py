@@ -6,6 +6,7 @@ until its files change (RUN-MONITORING.md, What the monitor reads).
 
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 from collections.abc import Callable
@@ -15,13 +16,15 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from silverquillm.karn.benchmark import is_benchmark_id
 from silverquillm.karn.exclusions import ExclusionError, load_exclusions
 from silverquillm.karn.records import InvalidRunRecordError, KarnRunRecord
 from silverquillm.net_card_score import (
     SCORING_FILES,
     ScoringData,
-    benchmark_scoring_data,
+    benchmark_scoring_targets,
     derive,
+    load_scoring_data,
     record_grade,
 )
 from silverquillm.results_repo import suite_keys
@@ -33,7 +36,7 @@ from ._read import (
     instant,
     mapping,
     number,
-    read_json,
+    read_json_settled,
     timestamp_ms,
 )
 from .candidates import CandidateDisplay, candidate_display
@@ -384,9 +387,37 @@ class HistoryStore:
         self._scoring: dict[str, tuple[tuple, ScoringData | None]] = {}
         self._scoring_checked: set[str] = set()
         """Benchmarks whose scoring files were already checked in this pass."""
+        self._scoring_failed: dict[str, tuple] = {}
+        """Benchmarks whose scoring data failed to load in this pass, with their files'
+        state; retried the next pass."""
+        self._volatile: set[Path] = set()
+        """Records summarised while their benchmark's scoring data failed to load: kept for
+        this process, never for the Monitor Cache, so another process derives them again."""
         self._exclusions: dict[str, str] = {}
         self._exclusions_key: tuple | None = None
         self.exclusion_error: str | None = None
+        self.changed = False
+        """A summary was added, replaced or dropped since the Monitor Cache last saved them."""
+
+    def export(self) -> dict:
+        """The summaries with their keys, for the Monitor Cache."""
+        return {path: entry for path, entry in self._cache.items() if path not in self._volatile}
+
+    def adopt(self, exported: object) -> None:
+        """Take summaries a Monitor Cache kept; an entry of the wrong shape is left out."""
+        exported = exported if isinstance(exported, dict) else {}
+        self._cache = {
+            path: entry
+            for path, entry in exported.items()
+            if isinstance(path, Path)
+            and isinstance(entry, tuple)
+            and len(entry) == 3
+            and isinstance(entry[0], tuple)
+            and (entry[1] is None or isinstance(entry[1], tuple))
+            and (entry[2] is None or isinstance(entry[2], RunSummary))
+        }
+        self._volatile = set()
+        self.changed = False
 
     def _record_dirs(self) -> list[Path]:
         results = self.results_repo / "results"
@@ -430,36 +461,69 @@ class HistoryStore:
         """The current scoring data of a record's benchmark, re-read only when its files
         change, keyed by their file states."""
         benchmark = summary.benchmark if summary is not None else None
-        if self.bench_root is None or benchmark is None:
+        if self.bench_root is None or not _benchmark_id(benchmark):
+            # An id that is no single directory name never builds a path: no score.
             return None, None
         cached = self._scoring.get(benchmark)
         if cached is not None and benchmark in self._scoring_checked:
             return cached
+        if benchmark in self._scoring_failed:
+            return self._scoring_failed[benchmark], None
         self._scoring_checked.add(benchmark)
-        root = self.bench_root / "benchmarks" / benchmark
-        state = tuple(_state(root / name) for name in (*SCORING_FILES, "config.json"))
+        # A score also depends on what no stat'ed file shows: the target ids the audited
+        # tests' directories give, and whether the benchmark loads at all (its workspace
+        # there). Both go into the state, so a summary outlives neither.
+        # The targets are resolved once, and that one resolution both keys the state and
+        # loads the data, so no score is kept under targets other than the ones it used. The
+        # files are stat'ed under the root the loader resolved, the one it reads.
+        resolved = None
+        try:
+            # The configured checkout must be reachable as given: the loader resolves the path
+            # itself and could otherwise read a directory the configured one cannot reach.
+            os.stat(self.bench_root / "benchmarks" / benchmark)
+            resolved = benchmark_scoring_targets(self.bench_root, benchmark)
+            inputs: tuple = ("targets", *resolved[1])
+            root = Path(resolved[0])
+        except Exception as error:  # noqa: BLE001 -- a broken checkout only hides the score.
+            inputs = ("unavailable", type(error).__name__)
+            root = self.bench_root / "benchmarks" / benchmark
+        files = tuple(file_identity(root / name) for name in (*SCORING_FILES, "config.json"))
+        state = (*files, _digest(inputs))
         if cached is None or cached[0] != state:
             try:
-                data = benchmark_scoring_data(self.bench_root, benchmark)
+                if resolved is None:
+                    raise LookupError("the benchmark's scoring targets did not resolve")
+                data = load_scoring_data(*resolved)
             except Exception:  # noqa: BLE001 -- a broken checkout only hides the score.
-                data = None
+                # Not kept: the next pass tries again, and nothing derived meanwhile is saved.
+                self._scoring.pop(benchmark, None)
+                self._scoring_failed[benchmark] = state
+                return state, None
             cached = (state, data)
             self._scoring[benchmark] = cached
         return cached
 
+    def _scoring_failed_for(self, summary: RunSummary | None) -> bool:
+        return summary is not None and summary.benchmark in self._scoring_failed
+
     def _summary(self, key: tuple, manifest: Path, scores: Path, run_dir: Path) -> tuple:
-        manifest_document, scores_document = read_json(manifest), read_json(scores)
+        """The record's entry, whether its reads were settled, and whether its benchmark's
+        scoring data failed to load."""
+        manifest_document, manifest_settled = read_json_settled(manifest)
+        scores_document, scores_settled = read_json_settled(scores)
+        settled = manifest_settled and scores_settled
         summary = summarize(manifest_document, scores_document, run_dir)
-        if self.on_read is not None and summary is not None:
+        if self.on_read is not None and summary is not None and settled:
             self.on_read(run_dir, key, manifest_document, scores_document, summary)
         state, data = self._scoring_for(summary)
+        failed = summary is not None and summary.benchmark in self._scoring_failed
         if summary is not None and data is not None:
             try:
                 net_card = derive(record_grade(manifest_document, scores_document), data)
             except RECORD_ERRORS:
                 net_card = {"available": False, "reason": "unreadable_grade"}
             summary = replace(summary, net_card=net_card)
-        return key, state, summary
+        return (key, state, summary), settled, failed
 
     def runs(self) -> list[RunSummary]:
         """Every readable record, newest first, with its Exclusion's reason when excluded."""
@@ -467,19 +531,47 @@ class HistoryStore:
             return []
         self._refresh_exclusions()
         self._scoring_checked.clear()
+        self._scoring_failed.clear()
         seen, summaries = set(), []
         for run_dir in self._record_dirs():
             manifest, scores = run_dir / "manifest.json", run_dir / "scores.json"
             key = (file_identity(manifest), file_identity(scores))
             seen.add(run_dir)
             cached = self._cache.get(run_dir)
-            if cached is None or cached[0] != key or cached[1] != self._scoring_for(cached[2])[0]:
-                cached = self._summary(key, manifest, scores, run_dir)
-                self._cache[run_dir] = cached
+            stale = cached is None or cached[0] != key
+            if not stale:
+                state, data = self._scoring_for(cached[2])
+                # A summary derived while its scoring data failed to load is derived again
+                # once the data loads.
+                stale = cached[1] != state or (run_dir in self._volatile and data is not None)
+                if not stale and data is None and self._scoring_failed_for(cached[2]):
+                    # Its scoring data failed to load this pass, with every file unchanged:
+                    # show no score, as a store reading it now would, keep that for this
+                    # process only, and derive the score again once the data loads.
+                    if cached[2].net_card is not None:
+                        cached = (cached[0], cached[1], replace(cached[2], net_card=None))
+                        self._cache[run_dir] = cached
+                        self.changed = True
+                    self._volatile.add(run_dir)
+            if stale:
+                cached, settled, failed = self._summary(key, manifest, scores, run_dir)
+                if not settled:
+                    # A read that failed for a moment judges nothing: the next pass reads again.
+                    self._cache.pop(run_dir, None)
+                    self._volatile.discard(run_dir)
+                else:
+                    self._cache[run_dir] = cached
+                    if failed:
+                        self._volatile.add(run_dir)
+                    else:
+                        self._volatile.discard(run_dir)
+                    self.changed = True
             if cached[2] is not None:
                 summaries.append(cached[2])
         for gone in set(self._cache) - seen:
             del self._cache[gone]
+            self._volatile.discard(gone)
+            self.changed = True
         result = [
             _with_exclusion(summary, self._exclusions.get(summary.run_id)) for summary in summaries
         ]
@@ -491,6 +583,17 @@ class HistoryStore:
             ),
             reverse=True,
         )
+
+
+def _benchmark_id(value: Any) -> bool:
+    """A record's benchmark as the benchmark loader accepts it: one directory name."""
+    return is_benchmark_id(value)
+
+
+def _digest(value: tuple) -> int:
+    """A short integer for a tuple of strings, so it can sit in a file-state key."""
+    text = "\0".join(str(item) for item in value)
+    return int.from_bytes(hashlib.sha256(text.encode()).digest()[:7], "big")
 
 
 def _with_exclusion(summary: RunSummary, reason: str | None) -> RunSummary:

@@ -714,3 +714,14 @@ def test_a_pool_blocked_only_by_unreadable_journals_is_pending_not_unusable(tmp_
     pend(target.slot("a"), artifact="sha256:" + "b" * 64)
     with pytest.raises(KarnError, match="login_pool_pending:karn-claude-login"):
         acquire(target, on_wait=lambda _: None)
+
+
+def test_a_state_root_under_a_linked_parent_is_created_on_first_use(tmp_path):
+    # A state root whose parent is a valid link and whose final directory does not exist yet
+    # is a supported first use: the pool resolves through the link and creates what is missing.
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "linked").symlink_to(real)
+    pool = LoginPool.of(tmp_path / "linked" / "state", "karn-claude-login")
+    assert (real / "state" / "logins" / "karn-claude-login").is_dir()
+    assert pool.root.resolve() == (real / "state" / "logins" / "karn-claude-login").resolve()

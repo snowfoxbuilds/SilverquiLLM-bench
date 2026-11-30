@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import stat
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -21,22 +22,63 @@ MAX_COUNT = 10**15
 MAX_TIMESTAMP_MS = 253_402_300_799_999
 
 
-def file_identity(path: Path) -> tuple[int, int, int] | None:
-    """A file's inode, modification time and size, never followed through a link; None when
-    it cannot be read. A record whose files keep their identity keeps its verdict."""
+def file_identity(path: Path) -> tuple[int, ...] | None:
+    """A file's device, inode, modification and change times, size, link count and whether
+    this process may read it now, never followed through a link; None when it cannot be
+    stat'ed. A record whose files keep their identity keeps its verdict.
+
+    Everything that decides whether the file can be read is in it: a second link (refused
+    by ``read_regular``), a permission or ownership change (which moves the change time) and
+    the read permission itself, so a verdict judged while the file was readable never
+    outlives its becoming unreadable."""
     try:
         info = os.stat(path, follow_symlinks=False)
     except OSError:
         return None
-    return (info.st_ino, info.st_mtime_ns, info.st_size)
+    try:
+        readable = os.access(path, os.R_OK, follow_symlinks=False)
+    except (OSError, NotImplementedError):
+        readable = False
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+        info.st_size,
+        info.st_nlink,
+        int(readable),
+    )
 
 
 def read_json(path: Path, *, limit: int = MAX_DOCUMENT) -> Any:
     """A JSON document from a regular file never followed through a link, else None."""
+    return read_json_settled(path, limit=limit)[0]
+
+
+def read_json_settled(path: Path, *, limit: int = MAX_DOCUMENT) -> tuple[Any, bool]:
+    """``read_json``'s document, and whether that outcome is settled by the file itself.
+
+    A read that failed for a moment (too many open files, an I/O error) or a file refused for
+    having another link is not settled: the same file can read differently later, so a
+    verdict drawn from it must not outlive this poll. A missing file, a special file, an
+    oversized one or bad JSON is settled for as long as the file keeps its identity.
+    """
     try:
-        return json.loads(read_regular(path, limit=limit))
-    except (KarnError, OSError, ValueError, RecursionError):
-        return None
+        data = read_regular(path, limit=limit)
+    except KarnError:
+        try:
+            info = os.stat(path, follow_symlinks=False)
+        except FileNotFoundError:
+            return None, True
+        except OSError:
+            return None, False
+        regular = stat.S_ISREG(info.st_mode)
+        settled = not regular or (info.st_nlink == 1 and info.st_size > limit)
+        return None, settled
+    try:
+        return json.loads(data), True
+    except (ValueError, RecursionError):
+        return None, True
 
 
 def instant(value: Any) -> datetime | None:

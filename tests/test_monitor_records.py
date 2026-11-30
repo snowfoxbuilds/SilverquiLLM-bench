@@ -883,3 +883,67 @@ def test_a_fable_run_recording_its_record_no_longer_holds_the_slot(tmp_path):
     assert view.run.stage is Stage.RECORDING
     [profile] = host.snapshot().profiles
     assert profile.run_id is None and not profile.shows_fable
+
+
+# Live output never reaches a view unredacted
+
+
+def test_a_run_whose_login_cannot_be_read_shows_no_live_output_until_it_can(tmp_path):
+    secret = "rt-0123456789"
+    document = json.dumps(
+        {"format": 1, "files": {"auth.json": json.dumps({"refresh_token": secret})}}
+    )
+    launched = []
+
+    def popen(arguments, **kwargs):
+        launched.append(arguments[-1])
+        return FakeProcess(
+            b"2026-10-07T11:59:00.000000001Z out " + secret.encode() + b"\n",
+            b"2026-10-07T11:59:01.000000001Z err " + secret.encode() + b"\n",
+        )
+
+    host = Host(tmp_path, popen=popen)
+    (host.login / "secret.json").write_text(json.dumps(document))
+    run = make_run(host.runs, "r1")
+    (run / "host").mkdir(exist_ok=True)
+    (run / "host/stdout.log").write_text("retained " + secret + "\n")
+    host.own(run)
+    host.containers = [container("r1")]
+    logins = host.state / "logins"
+    logins.chmod(0)
+    try:
+        assert host.snapshot().running[0].run.stage is Stage.RUNNING
+        assert launched == []  # no raw docker log follower without the redactions
+        assert host.monitor.output("r1") == []  # nor the retained log in its place
+        status = host.monitor.output_status("r1")
+        assert status is not None and "withheld" in status and secret not in status
+        host.snapshot()
+        assert launched == []  # retried on the next poll, still withheld
+    finally:
+        logins.chmod(0o700)
+
+    host.snapshot()
+    assert launched == ["sq-run-r1"]
+    assert host.monitor.output_status("r1") is None
+    deadline = time.monotonic() + 5
+    while len(host.monitor.output("r1")) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    lines = host.monitor.output("r1")
+    assert sorted(line.text for line in lines) == ["err [REDACTED]", "out [REDACTED]"]
+    assert all(secret not in line.text for line in lines)
+
+
+def test_a_run_without_a_login_profile_keeps_its_ordinary_output(tmp_path):
+    launched = []
+
+    def popen(arguments, **kwargs):
+        launched.append(arguments[-1])
+        return FakeProcess(b"2026-10-07T11:59:00.000000001Z plain\n", b"")
+
+    host = Host(tmp_path, popen=popen)
+    run = make_run(host.runs, "r1", login=None)
+    host.own(run)
+    host.containers = [container("r1")]
+    host.snapshot()
+    assert launched == ["sq-run-r1"]
+    assert host.monitor.output_status("r1") is None

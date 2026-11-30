@@ -835,14 +835,20 @@ def test_history_derives_the_score_and_follows_the_scoring_data(tmp_path, data, 
 
     calls = []
 
-    def scoring(root, benchmark):
-        calls.append(benchmark)
+    def scoring(root, targets):
+        calls.append(Path(root).name)
         return data
 
-    monkeypatch.setattr(history, "benchmark_scoring_data", scoring)
+    monkeypatch.setattr(
+        history,
+        "benchmark_scoring_targets",
+        lambda root, benchmark: (Path(root) / "benchmarks" / benchmark, ()),
+    )
+    monkeypatch.setattr(history, "load_scoring_data", scoring)
     repo, bench = tmp_path / "repo", tmp_path / "checkout"
     failing = {*ORACLE_FAILS, "test_combat.py::test_first_strike"}
     _write_record(repo / "results" / CANDIDATE / "run1", _scores(failing), _comparison(failing))
+    (bench / "benchmarks" / "bench").mkdir(parents=True)  # a benchmark loads from its directory
     store = history.HistoryStore(repo, bench)
 
     (run,) = store.runs()

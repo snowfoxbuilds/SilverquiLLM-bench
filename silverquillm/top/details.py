@@ -64,6 +64,8 @@ class Shown:
     """The Run Record's detail is shown; until then every poll asks for it again."""
     requests: list[RequestCost] = field(default_factory=list)
     workspace: WorkspaceView | None = None
+    output_status: str | None = None
+    """The live run's output-withheld notice last written to its panes."""
 
 
 def header(shown: Shown, now: datetime, theme: Theme) -> Table:
@@ -337,6 +339,17 @@ class DetailsView(Vertical):
             head.border_title = "UNRECORDED RUN"
         else:
             head.border_title = "LIVE RUN" if live else "RECORDED RUN"
+
+    def show_output_status(self, status: str | None) -> None:
+        """Write a live run's withheld-output notice once, and note when it no longer holds."""
+        if self.shown is None or status == self.shown.output_status:
+            return
+        previous, self.shown.output_status = self.shown.output_status, status
+        if status is None and previous is None:
+            return
+        text = status or "live output resumed: lines are redacted with the run's Login Profile"
+        for pane in ("#log-stderr", "#log-activity"):
+            self.query_one(pane, RichLog).write(Text(text, style=self.theme_.style("warn")))
 
     def append_output(self, lines: list[LogLine]) -> None:
         if self.shown is None or not lines:

@@ -44,22 +44,27 @@ DOCKER_STAMP = re.compile(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}(?:Z|[+-]\d\d:
 DOCKER_STAMP_MAX = 36
 
 
-def profile_redactions(state_root: Path | None, login: str | None) -> frozenset[bytes]:
+def profile_redactions(state_root: Path | None, login: str | None) -> frozenset[bytes] | None:
     """The values the login plugin redacts for this Login Profile: its stored login's leaves.
 
-    The stored login is read only to learn what to hide; nothing derived from it is shown.
+    The stored login is read only to learn what to hide; nothing derived from it is shown. It
+    is found exactly as the runner finds it (``logins_root``), so the monitor hides what the
+    run was given. None when a run names a Login Profile whose stored login cannot be read:
+    its output must not be shown unredacted.
     """
-    if state_root is None or not login:
+    if not login:
         return frozenset()
     plugin, _, slot = login.partition("/")
     if plugin not in LOGIN_PLUGINS or not SLOT_NAME.fullmatch(slot):
         return frozenset()
+    if state_root is None:
+        return None
     path = logins_root(Path(state_root)) / plugin / slot / "secret.json"
     try:
         document = strict_json(read_regular(path, limit=SECRET_FILE_LIMIT))
     except (KarnError, OSError):
-        return frozenset()
-    return frozenset(secret_values(document)) if isinstance(document, str) else frozenset()
+        return None
+    return frozenset(secret_values(document)) if isinstance(document, str) else None
 
 
 def redact(data: bytes, redactions: Iterable[bytes]) -> bytes:

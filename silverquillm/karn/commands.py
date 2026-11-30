@@ -885,11 +885,16 @@ def _monitor_location(key: str, help: str):
     is_flag=True,
     help="Print one snapshot of what the monitor shows as JSON and exit; needs no terminal.",
 )
+@click.option(
+    "--rebuild-cache",
+    is_flag=True,
+    help="With --json, rebuild the Monitor Cache from nothing instead of reusing it.",
+)
 @_monitor_location("results_repo", "The results repo clone.")
 @_monitor_location("batches_dir", "The batch queue directory.")
 @_monitor_location("runs_dir", "The run directory.")
 @_monitor_location("state_root", "The state root holding the Login Pools.")
-def top(interval, no_flair, no_mouse, as_json, **locations):
+def top(interval, no_flair, no_mouse, as_json, rebuild_cache, **locations):
     """Read-only monitor: live runs, queue, Login Profiles, history and run details.
 
     Every action has a key; press ? in the monitor for the list. q quits. With --json, one
@@ -898,7 +903,9 @@ def top(interval, no_flair, no_mouse, as_json, **locations):
     from silverquillm.top import launch, print_snapshot
 
     if as_json:
-        raise SystemExit(print_snapshot(locations))
+        raise SystemExit(print_snapshot(locations, rebuild_cache=rebuild_cache))
+    if rebuild_cache:
+        raise click.UsageError("--rebuild-cache needs --json; opening the monitor rebuilds anyway")
 
     raise SystemExit(launch(locations, interval=interval, no_flair=no_flair, mouse=not no_mouse))
 

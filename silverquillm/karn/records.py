@@ -32,6 +32,7 @@ from silverquillm.results_repo import (
     suite_keys,
 )
 
+from .benchmark import is_benchmark_id
 from .definition import (
     DIGEST,
     MAX_CACHED_INPUT,
@@ -220,9 +221,7 @@ class KarnRunRecord:
             raise InvalidRunRecordError("invalid Karn run id")
         if self.manifest["candidate_hash"] != self.candidate.hash:
             raise InvalidRunRecordError("Karn candidate hash mismatch")
-        if not isinstance(self.benchmark, str) or not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9_.-]*", self.benchmark
-        ):
+        if not is_benchmark_id(self.benchmark):
             raise InvalidRunRecordError("invalid Karn benchmark")
         if type(self.manifest["budget_seconds"]) is not int or self.manifest["budget_seconds"] < 1:
             raise InvalidRunRecordError("invalid Karn execution budget")
