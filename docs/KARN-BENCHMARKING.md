@@ -290,6 +290,7 @@ A batch whose next unstarted entry cannot claim a slot stays pending while other
 Released slots can take another entry while an earlier run is still grading, so runs can finish out of order.
 Candidates without a login plugin run at most one at a time within the scheduler.
 An optional timezone-aware `not_before` applies to a whole batch.
+An optional `slots = [6, 7, 8]` applies to a whole batch too: each of its runs takes only those slots of its own login pool (`slot-6`, `slot-7`, `slot-8`), the lowest free one as usual, and waits for one of them rather than taking another. A waiting restricted batch holds back later batches only from the slots it names. A named slot that is not enrolled is skipped with a warning; a batch naming none that is enrolled stays pending as unavailable. Runs without a login pool ignore it.
 Failed entries retain their data and the scheduler continues.
 
 `--once` fills currently eligible slots and waits for the runs it starts, refilling available slots as it goes.

@@ -93,7 +93,7 @@ _Avoid_: "Baseline Score", "zero point"
 
 **Batch** *(operations)*
 
-A group of runs queued together: one Batch TOML in the host's batch directory, holding an optional `not_before` (RFC 3339 with an offset) and an ordered list of run specs (Karn build output + construct + benchmark, with an optional budget).
+A group of runs queued together: one Batch TOML in the host's batch directory, holding an optional `not_before` (RFC 3339 with an offset), an optional `slots` (the login slots its runs may take, by number: `slots = [6, 7]` restricts each run to `slot-6` and `slot-7` of its own Login Pool) and an ordered list of run specs (Karn build output + construct + benchmark, with an optional budget).
 Historical Candidate Bundle batches (candidate ref + mode) are unsupported and never run.
 Desired state, authored by the operator or a campaign top-up, never written by the scheduler; the scheduler's observed state (pending / running / done / failed per started run, with the identity resolved at run start) lives beside it in `state/`.
 Both are host-local operational files, backed up with the host's raw data and never published; a Batch has no analytical meaning (grilling 2026-10-14).

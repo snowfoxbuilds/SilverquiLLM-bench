@@ -1045,6 +1045,46 @@ def test_a_run_spec_cannot_name_a_login(tmp_path):
         load_batch(path)
 
 
+@pytest.mark.parametrize(
+    "slots, valid",
+    [
+        ("[6, 7, 8]", True),
+        ("[1]", True),
+        ("[]", False),
+        ("[0]", False),
+        ("[-1]", False),
+        ("[2, 2]", False),
+        ('["slot-2"]', False),
+        ("[true]", False),
+        ("[1.0]", False),
+        ("3", False),
+    ],
+)
+def test_a_batch_may_name_the_login_slots_its_runs_take(tmp_path, slots, valid):
+    from silverquillm.karn.batching import load_batch, slot_names
+
+    path = tmp_path / "slots.toml"
+    path.write_text(
+        f'format="karn-v5"\nslots={slots}\n'
+        '[[runs]]\nbuild_output="b"\nconstruct="bare"\nbenchmark="example"\n'
+    )
+    if valid:
+        assert slot_names(load_batch(path)) == tuple(f"slot-{n}" for n in json.loads(slots))
+    else:
+        with pytest.raises(KarnError, match="^invalid_batch_slots:slots.toml$"):
+            load_batch(path)
+
+
+def test_a_batch_without_slots_takes_any_slot(tmp_path):
+    from silverquillm.karn.batching import load_batch, slot_names
+
+    path = tmp_path / "any.toml"
+    path.write_text(
+        'format="karn-v5"\n[[runs]]\nbuild_output="b"\nconstruct="bare"\nbenchmark="example"\n'
+    )
+    assert slot_names(load_batch(path)) is None
+
+
 def test_log_tail_redacts_a_secret_straddling_the_retention_boundary():
     from silverquillm.karn.docker import redacted_tail
 

@@ -56,6 +56,22 @@ def running_run_containers() -> tuple[list, str | None]:
     return run_containers(docker_runner(LIVE_COUNT_DOCKER_TIMEOUT), running_only=True)
 
 
+def _valid_slots(slots) -> bool:
+    """A Batch's ``slots``: distinct slot numbers, each naming ``slot-N`` of a run's pool."""
+    return (
+        isinstance(slots, list)
+        and bool(slots)
+        and all(type(slot) is int and slot >= 1 for slot in slots)
+        and len(set(slots)) == len(slots)
+    )
+
+
+def slot_names(batch: dict) -> tuple[str, ...] | None:
+    """The login slots a Batch's runs may take, as their pool names them; None for any slot."""
+    slots = batch.get("slots")
+    return None if slots is None else tuple(f"slot-{slot}" for slot in slots)
+
+
 def load_batch(path: Path) -> dict | None:
     try:
         value = tomllib.loads(path.read_text())
@@ -63,8 +79,12 @@ def load_batch(path: Path) -> dict | None:
         raise KarnError("batch_unreadable:" + path.name) from None
     if value.get("format") not in FORMATS:
         return None
-    if set(value) - {"format", "not_before", "runs"} or not isinstance(value.get("runs"), list):
+    if set(value) - {"format", "not_before", "runs", "slots"} or not isinstance(
+        value.get("runs"), list
+    ):
         raise KarnError("invalid_karn_batch:" + path.name)
+    if "slots" in value and not _valid_slots(value["slots"]):
+        raise KarnError("invalid_batch_slots:" + path.name)
     allowed = {
         "build_output",
         "construct",
@@ -831,6 +851,8 @@ class KarnScheduler:
         deferred = {}
         # The model of each deferred entry, when its worker said, for scoped Cooldowns.
         deferred_models = {}
+        # The login slots each deferred entry's Batch is restricted to, when it names some.
+        deferred_slots = {}
         count = 0
         interrupted = None
         draining = False
@@ -842,6 +864,8 @@ class KarnScheduler:
             if not login or "/" not in login:
                 return True
             plugin, slot = login.split("/", 1)
+            if deferred_slots.get(name) is not None and slot not in deferred_slots[name]:
+                return False
             directory = logins_root(self.options["state_root"]) / plugin / slot
             return held_until(directory, model=deferred_models.get(name)) is None
 
@@ -892,7 +916,9 @@ class KarnScheduler:
                 else:
                     claimable = LoginPool(
                         logins_root(self.options["state_root"]) / plugin, plugin
-                    ).has_claimable_slot(model=deferred_models.get(name))
+                    ).has_claimable_slot(
+                        model=deferred_models.get(name), slots=deferred_slots.get(name)
+                    )
                 if claimable:
                     del deferred[name]
 
@@ -978,6 +1004,7 @@ class KarnScheduler:
                     elif kind in ("busy", "unavailable"):
                         # A refusal for a closed dispatch is no pool's fault: retry on the timer.
                         deferred_models[job["name"]] = job.get("model")
+                        deferred_slots[job["name"]] = job.get("slots")
                         deferred[job["name"]] = (
                             None
                             if job.get("held")
@@ -1125,6 +1152,10 @@ class KarnScheduler:
                         allow_dirty=self.allow_dirty,
                         **self.options,
                     )
+                    slots = slot_names(batch)
+                    if slots is not None:
+                        # Only when set, so an executor that predates the key still runs.
+                        arguments["login_slots"] = slots
                     blocked = signal.pthread_sigmask(
                         signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
                     )
@@ -1137,6 +1168,7 @@ class KarnScheduler:
                             "state_path": state_path,
                             "name": path.stem,
                             "probing": True,
+                            "slots": slots,
                         }
                     finally:
                         signal.pthread_sigmask(signal.SIG_SETMASK, blocked)

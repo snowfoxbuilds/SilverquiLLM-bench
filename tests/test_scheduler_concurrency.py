@@ -102,7 +102,14 @@ def _execute(**kwargs):
             # As the runner does, a refusal names the run's model for the scheduler.
             model = FABLE if name.startswith("fable") else None
             try:
-                login = pool.ref(pool.acquire(held, wait=kwargs["login_blocking"], model=model))
+                login = pool.ref(
+                    pool.acquire(
+                        held,
+                        wait=kwargs["login_blocking"],
+                        model=model,
+                        slots=kwargs.get("login_slots"),
+                    )
+                )
             except LoginPoolBusyError as error:
                 error.model = model
                 raise
@@ -278,10 +285,11 @@ def make_scheduler(directory, state, **extra):
     )
 
 
-def _batch(directory, names, plugin=CLAUDE, batch="a"):
+def _batch(directory, names, plugin=CLAUDE, batch="a", slots=None):
     directory.mkdir(exist_ok=True)
     (directory / (batch + ".toml")).write_text(
         'format="karn-v5"\n'
+        + (f"slots={json.dumps(slots)}\n" if slots is not None else "")
         + "".join(
             f'[[runs]]\nbuild_output={json.dumps(str(directory))}\nconstruct="{name}"\n'
             f'benchmark="{plugin if isinstance(plugin, str) else plugin[index]}"\n'
@@ -1311,3 +1319,56 @@ def test_a_config_that_breaks_the_parser_interrupts_no_live_run_in_the_productio
         _wait_file(state / "count")
     assert (state / "count").read_text() == "3"
     assert not (state / "interrupted").exists()
+
+
+def test_a_batch_naming_slots_takes_only_those_and_waits_for_them(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 3)
+    _batch(directory, ["first", "second"], slots=[2])
+    with _running(directory, state):
+        _wait_file(state / "first.started")
+        assert (state / "first.started").read_text() == f"{CLAUDE}/slot-2"
+        _wait_file(state / "second.attempts")
+        time.sleep(0.6)
+        # slot-0 and slot-1 are free, but the Batch names only slot-2.
+        assert not (state / "second.started").exists()
+        (state / "first.release").touch()
+        (state / "first.grade").touch()
+        _wait_file(state / "second.started", timeout=4)
+        assert (state / "second.started").read_text() == f"{CLAUDE}/slot-2"
+        (state / "second.release").touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "2"
+
+
+def test_a_waiting_slot_restricted_batch_does_not_hold_back_other_slots(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    pool = _enroll(state, 2)
+    _batch(directory, ["restricted"], slots=[1])
+    _batch(directory, ["later"], batch="b")
+    with contextlib.ExitStack() as held:
+        external = pool.acquire(held, wait=False, slots=["slot-1"])
+        assert external.name == "slot-1"
+        with _running(directory, state):
+            # The earlier Batch waits for slot-1; the later one takes slot-0 meanwhile.
+            _wait_file(state / "later.started")
+            assert (state / "later.started").read_text() == f"{CLAUDE}/slot-0"
+            assert not (state / "restricted.started").exists()
+            held.close()
+            _wait_file(state / "restricted.started", timeout=4)
+            assert (state / "restricted.started").read_text() == f"{CLAUDE}/slot-1"
+            (state / "later.release").touch()
+            (state / "restricted.release").touch()
+            _wait_file(state / "count")
+    assert (state / "count").read_text() == "2"
+
+
+def test_a_batch_naming_only_unenrolled_slots_is_unavailable(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    _batch(directory, ["nowhere"], slots=[7])
+    with _running(directory, state):
+        _wait_file(state / "error")
+    assert (state / "error").read_text() == f"login_slots_not_enrolled:{CLAUDE}"
+    assert not (state / "nowhere.started").exists()
+    assert read_state(directory / "state/a.json", "a")["runs"] == []
