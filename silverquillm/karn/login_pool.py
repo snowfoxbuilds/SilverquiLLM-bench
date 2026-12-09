@@ -254,7 +254,17 @@ class LoginPool:
         model known, only a Cooldown that holds back every run counts. With ``slots``, only
         those slots count.
         """
+        return self.claimable_slots(model=model, slots=slots, limit=1) >= 1
+
+    def claimable_slots(
+        self, *, model: str | None = None, slots: Collection[str] | None = None, limit: int
+    ) -> int:
+        """How many slots ``has_claimable_slot`` would find claimable, counting up to ``limit``:
+        a Launch Group of k runs is retried only once k could start together."""
+        found = 0
         for name in enrolled_slots(self.root, self.plugin_id):
+            if found >= limit:
+                break
             if slots is not None and name not in slots:
                 continue
             directory = self.root / name
@@ -282,13 +292,13 @@ class LoginPool:
                 if journal.exists() or journal.is_symlink():
                     continue
                 if stored_secret_plugin(directory) == self.plugin_id:
-                    return True
+                    found += 1
             except (KarnError, OSError):
                 continue
             finally:
                 if descriptor is not None:
                     os.close(descriptor)
-        return False
+        return found
 
     def new_slot(self) -> LoginProfile:
         """Claim the lowest unused ``slot-N``; mkdir is the claim, so two enrollments never share."""

@@ -106,12 +106,15 @@ def _batch(batch: QueuedBatch) -> dict:
         "started": batch.started,
         "total": batch.total,
         "run_ids": list(batch.run_ids),
+        "slots": list(batch.slots) if batch.slots is not None else None,
+        "broken_launch_groups": list(batch.broken_launch_groups),
         "pending": [
             {
                 "index": run.index,
                 "benchmark": run.benchmark,
                 "construct": run.construct,
                 "budget_seconds": run.budget_seconds,
+                "launch_group": run.launch_group,
             }
             for run in batch.runs
         ],

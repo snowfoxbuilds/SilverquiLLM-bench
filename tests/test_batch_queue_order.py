@@ -446,3 +446,34 @@ def test_a_new_unsupported_batch_is_reported_and_admitted_once_corrected(
     (directory / "old.toml").write_text('format = "karn-v5"\n' + body)
     assert runner.run_until_idle() == 1
     assert executed == ["o1"]
+
+
+def test_the_queue_view_shows_slots_launch_groups_and_broken_groups(tmp_path):
+    from silverquillm.monitor.headless import _batch
+
+    directory = tmp_path / "batches"
+    (directory / "state").mkdir(parents=True)
+    entry = '[[runs]]\nbuild_output="b"\nconstruct="bare"\nbenchmark="example"\n'
+    (directory / "w.toml").write_text(
+        'format="karn-v5"\nslots=[6, 7]\n'
+        + "".join(entry + f'launch_group="{label}"\n' for label in ("p1", "p1", "p2", "p2"))
+    )
+    rows = [
+        {
+            "index": i,
+            "run_id": f"run-{i}",
+            "status": "failed",
+            "error": "x",
+            "spec": {"launch_group": "p1"},
+            "launch_group_broken": True,
+        }
+        for i in range(2)
+    ]
+    (directory / "state" / "w.json").write_text(
+        json.dumps({"schema_version": 2, "batch": "w", "runs": rows})
+    )
+    (batch,) = queued_batches(directory)
+    shown = _batch(batch)
+    assert shown["slots"] == [6, 7]
+    assert shown["broken_launch_groups"] == ["p1"]
+    assert [run["launch_group"] for run in shown["pending"]] == ["p2", "p2"]

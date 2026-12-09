@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from silverquillm.karn.batching import KarnScheduler, read_state
+from silverquillm.karn.batching import KarnScheduler, read_state, write_control
 from silverquillm.karn.cooldowns import add_cooldown, cooldown, end_in_force_after
 from silverquillm.karn.definition import KarnError, canonical
 from silverquillm.karn.execution import host_max_live_runs
@@ -79,6 +79,8 @@ def _execute(**kwargs):
     attempts = state / (name + ".attempts")
     # One entry's attempts run one after another, so rewriting the log whole is safe.
     _publish(attempts, (attempts.read_text() if attempts.exists() else "") + "attempt\n")
+    if name == "broken":
+        raise KarnError("fixture_prelaunch")
     with contextlib.ExitStack() as held:
         login = None
         started = None
@@ -285,7 +287,7 @@ def make_scheduler(directory, state, **extra):
     )
 
 
-def _batch(directory, names, plugin=CLAUDE, batch="a", slots=None):
+def _batch(directory, names, plugin=CLAUDE, batch="a", slots=None, groups=None):
     directory.mkdir(exist_ok=True)
     (directory / (batch + ".toml")).write_text(
         'format="karn-v5"\n'
@@ -293,6 +295,7 @@ def _batch(directory, names, plugin=CLAUDE, batch="a", slots=None):
         + "".join(
             f'[[runs]]\nbuild_output={json.dumps(str(directory))}\nconstruct="{name}"\n'
             f'benchmark="{plugin if isinstance(plugin, str) else plugin[index]}"\n'
+            + (f'launch_group="{groups[index]}"\n' if groups and groups[index] else "")
             for index, name in enumerate(names)
         )
     )
@@ -1372,3 +1375,195 @@ def test_a_batch_naming_only_unenrolled_slots_is_unavailable(tmp_path):
     assert (state / "error").read_text() == f"login_slots_not_enrolled:{CLAUDE}"
     assert not (state / "nowhere.started").exists()
     assert read_state(directory / "state/a.json", "a")["runs"] == []
+
+
+def _rows(directory, batch="a"):
+    return read_state(directory / f"state/{batch}.json", batch)["runs"]
+
+
+def _keeper(directory, state, batch="b"):
+    """A Codex run that keeps a ``--once`` scheduler serving while the entries under test wait."""
+    _enroll(state, 1, CODEX)
+    _batch(directory, ["keeper"], CODEX, batch=batch)
+
+
+def _attempts(state, name):
+    path = state / (name + ".attempts")
+    return len(path.read_text().splitlines()) if path.exists() else 0
+
+
+def test_a_launch_group_waits_until_it_can_hold_every_login_and_starts_together(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    pool = _enroll(state, 2)
+    _batch(directory, ["left", "right"], groups=["pair", "pair"])
+    _keeper(directory, state)
+    with contextlib.ExitStack() as held:
+        pool.acquire(held, wait=False, slots=["slot-1"])
+        with _running(directory, state):
+            _wait_file(state / "right.attempts")
+            time.sleep(0.6)
+            # One slot is free: neither member starts, and the group does not churn.
+            assert not (state / "left.started").exists()
+            assert _attempts(state, "left") == 1 and _attempts(state, "right") == 1
+            assert _rows(directory) == []
+            held.close()
+            _wait_file(state / "left.started")
+            _wait_file(state / "right.started")
+            # Entry order takes the slots in order.
+            assert (state / "left.started").read_text() == f"{CLAUDE}/slot-0"
+            assert (state / "right.started").read_text() == f"{CLAUDE}/slot-1"
+            rows = _rows(directory)
+            assert [row["index"] for row in rows] == [0, 1]
+            assert rows[0]["started_at"] == rows[1]["started_at"]
+            for name in ("left", "right", "keeper"):
+                (state / (name + ".release")).touch()
+            _wait_file(state / "count")
+    assert (state / "count").read_text() == "3"
+    assert not any(row.get("launch_group_broken") for row in _rows(directory))
+
+
+def test_a_waiting_launch_group_holds_later_entries_of_its_pool_back(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    pool = _enroll(state, 2)
+    _batch(directory, ["left", "right"], groups=["pair", "pair"])
+    _enroll(state, 1, CODEX)
+    _batch(directory, ["keeper", "later"], [CODEX, CLAUDE], batch="b")
+    with contextlib.ExitStack() as held:
+        pool.acquire(held, wait=False, slots=["slot-1"])
+        with _running(directory, state):
+            _wait_file(state / "later.attempts")
+            time.sleep(0.6)
+            # Queue order: the later Batch does not take the one free slot from the group.
+            assert not (state / "later.started").exists()
+            held.close()
+            _wait_file(state / "left.started")
+            _wait_file(state / "right.started")
+            assert not (state / "later.started").exists()
+            (state / "left.release").touch()
+            _wait_file(state / "later.started")
+            for name in ("right", "later", "keeper"):
+                (state / (name + ".release")).touch()
+            _wait_file(state / "count")
+    assert (state / "count").read_text() == "4"
+
+
+def test_a_cooldown_keeps_a_launch_group_waiting_until_it_ends(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    pool = _enroll(state, 2)
+    now = datetime.now(UTC)
+    add_cooldown(pool.root / "slot-1", cooldown(now, now + timedelta(hours=1), now=now), now=now)
+    _batch(directory, ["left", "right"], groups=["pair", "pair"])
+    _keeper(directory, state)
+    with _running(directory, state):
+        _wait_file(state / "left.attempts")
+        time.sleep(0.6)
+        assert not (state / "left.started").exists()
+        assert _attempts(state, "left") == 1
+        end_in_force_after(pool.root / "slot-1", timedelta(seconds=1), now=datetime.now(UTC))
+        _wait_file(state / "left.started")
+        _wait_file(state / "right.started")
+        for name in ("left", "right", "keeper"):
+            (state / (name + ".release")).touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "3"
+
+
+def test_a_pause_between_selection_and_launch_starts_no_member(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    # The keeper is queued first, so it is already running when the group is refused.
+    _keeper(directory, state, batch="a")
+    _batch(directory, ["other", "prelaunch"], batch="b", groups=["pair", "pair"])
+    with _running(directory, state):
+        # Both members hold their logins; "prelaunch" waits before asking to launch.
+        _wait_file(state / "prelaunch.claimed")
+        write_control(directory, "paused")
+        (state / "prelaunch.proceed").touch()
+        time.sleep(0.8)
+        assert not (state / "other.started").exists()
+        assert _rows(directory, "b") == []
+        (state / "prelaunch.proceed").unlink()
+        (state / "prelaunch.claimed").unlink()
+        write_control(directory, "running")
+        _wait_file(state / "prelaunch.claimed")
+        (state / "prelaunch.proceed").touch()
+        _wait_file(state / "other.started")
+        _wait_file(state / "prelaunch.started")
+        for name in ("other", "prelaunch", "keeper"):
+            (state / (name + ".release")).touch()
+        _wait_file(state / "count")
+    rows = _rows(directory, "b")
+    assert [row["status"] for row in rows] == ["done", "done"]
+    assert rows[0]["started_at"] == rows[1]["started_at"]
+
+
+def test_a_member_failing_before_launch_records_the_group_failed_and_the_batch_goes_on(
+    tmp_path,
+):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    _batch(directory, ["early", "broken", "after"], groups=["pair", "pair", None])
+    with _running(directory, state):
+        _wait_file(state / "after.started")
+        # The member that held its login never started.
+        assert not (state / "early.started").exists()
+        (state / "after.release").touch()
+        _wait_file(state / "count")
+    rows = _rows(directory)
+    assert [(row["status"], row.get("error")) for row in rows] == [
+        ("failed", "launch_group_member_failed"),
+        ("failed", "fixture_prelaunch"),
+        ("done", None),
+    ]
+    assert [row.get("launch_group_broken") for row in rows] == [True, True, None]
+    assert _attempts(state, "early") == 1
+
+
+def test_a_member_failing_after_launch_leaves_its_partner_running_and_the_group_broken(
+    tmp_path,
+):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    _batch(directory, ["fine", "failure"], groups=["pair", "pair"])
+    with _running(directory, state):
+        _wait_file(state / "fine.started")
+        _wait_file(state / "failure.started")
+        (state / "failure.release").touch()
+        _wait_file(state / "failure.released")
+        time.sleep(0.5)
+        rows = _rows(directory)
+        assert rows[0]["status"] == "running" and rows[1]["status"] == "failed"
+        assert rows[0]["launch_group_broken"] and rows[1]["launch_group_broken"]
+        (state / "fine.release").touch()
+        _wait_file(state / "count")
+    assert [row["status"] for row in _rows(directory)] == ["done", "failed"]
+
+
+def test_a_launch_group_across_two_pools_is_refused_whole(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 1)
+    _enroll(state, 1, CODEX)
+    _batch(directory, ["claude", "codex", "next"], [CLAUDE, CODEX, CLAUDE], groups=["g", "g", None])
+    with _running(directory, state):
+        _wait_file(state / "next.started")
+        (state / "next.release").touch()
+        _wait_file(state / "count")
+    rows = _rows(directory)
+    assert [row.get("error") for row in rows[:2]] == ["launch_group_mixed_pools"] * 2
+    assert not (state / "claude.started").exists() and not (state / "codex.started").exists()
+
+
+def test_a_launch_group_takes_only_its_batchs_slots(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 3)
+    _batch(directory, ["left", "right"], slots=[1, 2], groups=["pair", "pair"])
+    with _running(directory, state):
+        _wait_file(state / "left.started")
+        _wait_file(state / "right.started")
+        assert {(state / n).read_text() for n in ("left.started", "right.started")} == {
+            f"{CLAUDE}/slot-1",
+            f"{CLAUDE}/slot-2",
+        }
+        (state / "left.release").touch()
+        (state / "right.release").touch()
+        _wait_file(state / "count")

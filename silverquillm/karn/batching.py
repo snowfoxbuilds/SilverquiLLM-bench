@@ -66,6 +66,45 @@ def _valid_slots(slots) -> bool:
     )
 
 
+LAUNCH_GROUP_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+
+
+def _valid_launch_groups(specs: list[dict], slots) -> bool:
+    """Each label names one run of two or more contiguous entries, no more than the slots the
+    Batch allows: a group that could never hold its logins at once would wait forever."""
+    seen = set()
+    for label, members in _group_runs(specs):
+        if label is None:
+            continue
+        # A label met again after other entries is a group split in two.
+        if label in seen or len(members) < 2:
+            return False
+        if slots is not None and len(members) > len(slots):
+            return False
+        seen.add(label)
+    return True
+
+
+def _group_runs(specs: list[dict]) -> list[tuple[str | None, list[int]]]:
+    """The entries in order, as runs of consecutive entries sharing a launch group label."""
+    runs: list[tuple[str | None, list[int]]] = []
+    for index, spec in enumerate(specs):
+        label = spec.get("launch_group")
+        if label is not None and runs and runs[-1][0] == label:
+            runs[-1][1].append(index)
+        else:
+            runs.append((label, [index]))
+    return runs
+
+
+def launch_group_members(batch: dict, index: int) -> list[int]:
+    """The entries that launch together with entry ``index``: its Launch Group, or itself."""
+    for label, members in _group_runs(batch["runs"]):
+        if index in members:
+            return members if label is not None else [index]
+    raise IndexError(index)
+
+
 def slot_names(batch: dict) -> tuple[str, ...] | None:
     """The login slots a Batch's runs may take, as their pool names them; None for any slot."""
     slots = batch.get("slots")
@@ -91,6 +130,7 @@ def load_batch(path: Path) -> dict | None:
         "benchmark",
         "budget_seconds",
         "native_telemetry",
+        "launch_group",
     }
     for spec in value["runs"]:
         if (
@@ -103,8 +143,17 @@ def load_batch(path: Path) -> dict | None:
             or type(spec.get("budget_seconds", 86400)) is not int
             or spec.get("budget_seconds", 86400) < 1
             or spec.get("native_telemetry", "auto") not in NATIVE_TELEMETRY
+            or (
+                "launch_group" in spec
+                and not (
+                    isinstance(spec["launch_group"], str)
+                    and LAUNCH_GROUP_LABEL.fullmatch(spec["launch_group"])
+                )
+            )
         ):
             raise KarnError("invalid_karn_run_spec:" + path.name)
+    if not _valid_launch_groups(value["runs"], value.get("slots")):
+        raise KarnError("invalid_launch_group:" + path.name)
     due = value.get("not_before")
     if due is not None and (not isinstance(due, datetime) or due.tzinfo is None):
         raise KarnError("batch_not_before_requires_timezone")
@@ -426,6 +475,26 @@ def _link_recovery(row: dict, record) -> None:
         _recovered(row, record)
 
 
+def mark_broken_launch_groups(state: dict) -> None:
+    """Mark every row of a Launch Group one of whose members failed without running.
+
+    A member that never produced a run record (its row failed with no ``execution_status``:
+    refused with its group, failed before its run started, or found never launched by
+    recovery) leaves its partners unpaired, whether they ran or not.
+    """
+    groups: dict[str, list[dict]] = {}
+    for row in state["runs"]:
+        label = row["spec"].get("launch_group")
+        if label is not None:
+            groups.setdefault(label, []).append(row)
+    for rows in groups.values():
+        if len(rows) > 1 and any(
+            row["status"] == "failed" and "execution_status" not in row for row in rows
+        ):
+            for row in rows:
+                row["launch_group_broken"] = True
+
+
 def _published(row: dict) -> None:
     row.pop("record_write_pending", None)
     if row.get("error") == "record_write_pending":
@@ -500,6 +569,7 @@ class KarnScheduler:
             logging.getLogger(__name__).warning("%s", message)
 
     def _save(self, path, state):
+        mark_broken_launch_groups(state)
         path.parent.mkdir(parents=True, exist_ok=True)
         _write_atomically(
             path, json.dumps(state, sort_keys=True, indent=2) + "\n", prefix=".karn-state-"
@@ -669,8 +739,9 @@ class KarnScheduler:
             return len(own)
         return len(own | {container.run_id for container in containers if container.running})
 
-    def _under_live_run_cap(self, live: set[str]) -> bool:
-        """Whether one more run may start beside the ``live`` run ids; each change is logged once.
+    def _under_live_run_cap(self, live: set[str], need: int = 1) -> bool:
+        """Whether ``need`` more runs may start beside the ``live`` run ids; each change is
+        logged once.
 
         The cap counts ``live`` together with the host's running run containers, each run once;
         with no cap, Docker is not asked. An unreadable host configuration starts nothing, as a damaged
@@ -684,7 +755,7 @@ class KarnScheduler:
             self.dispatch_blocked = state
         else:
             state = None
-            if cap is not None and self._host_live_runs(live) >= cap:
+            if cap is not None and self._host_live_runs(live) + need > cap:
                 state = f"max_live_runs {cap} reached"
         if state != self.cap_state:
             self.cap_state = state
@@ -853,6 +924,11 @@ class KarnScheduler:
         deferred_models = {}
         # The login slots each deferred entry's Batch is restricted to, when it names some.
         deferred_slots = {}
+        # How many slots each deferred entry needs at once: k for a Launch Group of k runs.
+        deferred_need = {}
+        # Entries whose pool freed up, until dispatch reaches them: they keep their place in
+        # queue order, so an entry of a later Batch probing meanwhile cannot take the slot.
+        retrying = {}
         count = 0
         interrupted = None
         draining = False
@@ -914,13 +990,19 @@ class KarnScheduler:
                 elif plugin == ANTHROPIC_RELAY_POOL:
                     claimable = self._relay_slot_claimable()
                 else:
-                    claimable = LoginPool(
-                        logins_root(self.options["state_root"]) / plugin, plugin
-                    ).has_claimable_slot(
-                        model=deferred_models.get(name), slots=deferred_slots.get(name)
+                    need = deferred_need.get(name, 1)
+                    claimable = (
+                        LoginPool(
+                            logins_root(self.options["state_root"]) / plugin, plugin
+                        ).claimable_slots(
+                            model=deferred_models.get(name),
+                            slots=deferred_slots.get(name),
+                            limit=need,
+                        )
+                        >= need
                     )
                 if claimable:
-                    del deferred[name]
+                    retrying[name] = deferred.pop(name)
 
         def save(path, state):
             try:
@@ -947,6 +1029,168 @@ class KarnScheduler:
                 state["runs"].append(row)
                 save(state_path, state)
 
+        def new_row(batch, index):
+            return {
+                "index": index,
+                "run_id": uuid.uuid4().hex,
+                "spec": dict(batch["runs"][index]),
+                "status": "running",
+            }
+
+        def spawn(name, batch, state, state_path, index, group=None):
+            """Start the worker of entry ``index``; it probes for its login before launching."""
+            row = new_row(batch, index)
+            spec = row["spec"]
+            build = Path(spec["build_output"])
+            if not build.is_absolute():
+                build = self.options["bench_root"] / build
+            arguments = dict(
+                build_output=build,
+                construct=spec["construct"],
+                benchmark_id=spec["benchmark"],
+                budget_seconds=spec.get("budget_seconds", 86400),
+                native_telemetry=spec.get("native_telemetry", "auto"),
+                run_id=row["run_id"],
+                allow_dirty=self.allow_dirty,
+                **self.options,
+            )
+            slots = slot_names(batch)
+            if slots is not None:
+                # Only when set, so an executor that predates the key still runs.
+                arguments["login_slots"] = slots
+            blocked = signal.pthread_sigmask(
+                signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+            )
+            try:
+                worker = self.worker_factory(self.executor, arguments)
+                job = {
+                    "worker": worker,
+                    "row": row,
+                    "state": state,
+                    "state_path": state_path,
+                    "name": name,
+                    "probing": True,
+                    "slots": slots,
+                    "group": group,
+                }
+                active[row["run_id"]] = job
+                if group is not None:
+                    group["jobs"].append(job)
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+
+        # A Launch Group's members probe one after another, in entry order, each holding its
+        # login unanswered until all hold one; then all are admitted, and at launch all start
+        # in one step or none does. Its phase is ``selecting``, ``launching``, ``launched``,
+        # ``refused`` (its members release their logins and the group waits) or ``aborted``
+        # (a member cannot run: every member's row is recorded failed and the Batch goes on).
+
+        def answer(member, admitted):
+            """Answer a member waiting on its ``selected`` or ``launch`` request."""
+            if member.get("asked"):
+                acknowledge(member["worker"], admitted)
+                member["asked"] = None
+
+        def refuse_group(group):
+            if group["phase"] in ("selecting", "launching"):
+                group["phase"] = "refused"
+                for member in group["jobs"]:
+                    answer(member, False)
+
+        def queued_first(name, plugin, login):
+            """Whether an entry queued before ``name``, waiting for ``plugin``, could take
+            ``login``: then queue order gives it the slot."""
+            return any(
+                queued_before(other, name) and pool == plugin and could_take(other, login)
+                for other, pool in (*deferred.items(), *retrying.items())
+            )
+
+        def fifo_admits(member):
+            return not queued_first(member["name"], member["plugin"], member["login"])
+
+        def group_selected(job, value):
+            group = job["group"]
+            job["login"], job["asked"] = value, "selected"
+            if group["phase"] != "selecting" or interrupted is not None:
+                refuse_group(group)
+                answer(job, False)
+                return
+            if not value or "/" not in value or "gpu_slot" in job or "relay_slot" in job:
+                abort_group(group, "launch_group_requires_login_pool")
+                return
+            job["plugin"] = value.split("/", 1)[0]
+            if any(member.get("plugin") not in (None, job["plugin"]) for member in group["jobs"]):
+                abort_group(group, "launch_group_mixed_pools")
+                return
+            if len(group["jobs"]) < len(group["members"]):
+                next_index = group["members"][len(group["jobs"])]
+                spawn(
+                    group["name"],
+                    group["batch"],
+                    group["state"],
+                    group["state_path"],
+                    next_index,
+                    group,
+                )
+                return
+            admitted = all(fifo_admits(member) for member in group["jobs"])
+            if admitted and not self._dispatch_open():
+                # A paused group stays pending: it retries once dispatch reopens.
+                for member in group["jobs"]:
+                    member["held"] = True
+                admitted = False
+            if not admitted:
+                refuse_group(group)
+                return
+            group["phase"] = "launching"
+            for member in group["jobs"]:
+                answer(member, True)
+
+        def group_launch(job):
+            group = job["group"]
+            job["asked"], job["probing"] = "launch", False
+            if group["phase"] != "launching" or interrupted is not None:
+                refuse_group(group)
+                answer(job, False)
+                return
+            if any(member.get("asked") != "launch" for member in group["jobs"]):
+                return
+            admitted = self._dispatch_open()
+            if admitted:
+                now = datetime.now(UTC).isoformat()
+                for member in group["jobs"]:
+                    member["row"].update(
+                        started_at=now, worker=member["worker"].owner, login=member["login"]
+                    )
+                    group["state"]["runs"].append(member["row"])
+                # One save: a crash leaves the group recorded whole or not at all.
+                save(group["state_path"], group["state"])
+                group["phase"] = "launched"
+            else:
+                for member in group["jobs"]:
+                    member["held"] = True
+                group["phase"] = "refused"
+            for member in group["jobs"]:
+                answer(member, admitted)
+
+        def abort_group(group, error, failed=None, result=None):
+            """Record every member failed, ``failed`` with its own ``result``; none ran."""
+            group["phase"] = "aborted"
+            for member in group["jobs"]:
+                answer(member, False)
+            now = datetime.now(UTC).isoformat()
+            for position, index in enumerate(group["members"]):
+                member = group["jobs"][position] if position < len(group["jobs"]) else None
+                row = member["row"] if member else new_row(group["batch"], index)
+                if member is not None and member is failed:
+                    row.update(started_at=now, worker=member["worker"].owner)
+                    row.update(result, finished_at=now)
+                else:
+                    row.update(status="failed", error=error, finished_at=now)
+                group["state"]["runs"].append(row)
+            save(group["state_path"], group["state"])
+            deferred.pop(group["name"], None)
+
         def events():
             nonlocal count, interrupted
             changed = False
@@ -972,6 +1216,10 @@ class KarnScheduler:
                         job["gpu_slot"] = value
                     elif kind == "relay_slot":
                         job["relay_slot"] = value
+                    elif kind == "selected" and job["group"] is not None:
+                        group_selected(job, value)
+                    elif kind == "launch" and job["group"] is not None:
+                        group_launch(job)
                     elif kind == "selected":
                         job["login"] = value
                         if "gpu_slot" in job:
@@ -980,12 +1228,7 @@ class KarnScheduler:
                             plugin = ANTHROPIC_RELAY_POOL
                         else:
                             plugin = value.split("/", 1)[0] if value else "unpooled"
-                        admitted = not any(
-                            queued_before(name, job["name"])
-                            and pool == plugin
-                            and could_take(name, value)
-                            for name, pool in deferred.items()
-                        )
+                        admitted = not queued_first(job["name"], plugin, value)
                         if plugin == "unpooled":
                             admitted = admitted and not unpooled_live()
                         if admitted and interrupted is None and not self._dispatch_open():
@@ -1001,7 +1244,18 @@ class KarnScheduler:
                             job["held"] = True
                         acknowledge(worker, admitted)
                         job["probing"] = False
+                    elif (
+                        kind in ("busy", "unavailable")
+                        and (job["group"] or {}).get("phase") == "aborted"
+                    ):
+                        # Its row is recorded with its group's: it neither waits nor retries.
+                        terminal = True
                     elif kind in ("busy", "unavailable"):
+                        group = job["group"]
+                        if group is not None:
+                            # One member cannot hold a login: every member lets go of its own.
+                            refuse_group(group)
+                        deferred_need[job["name"]] = len(group["members"]) if group else 1
                         # A refusal for a closed dispatch is no pool's fault: retry on the timer.
                         deferred_models[job["name"]] = job.get("model")
                         deferred_slots[job["name"]] = job.get("slots")
@@ -1023,6 +1277,14 @@ class KarnScheduler:
                             SystemExit(value) if value is not None else KeyboardInterrupt()
                         )
                         terminal = True
+                    elif kind == "result" and (job["group"] or {}).get("phase", "launched") != (
+                        "launched"
+                    ):
+                        # A member failed before its group launched: none of them runs.
+                        released = terminal = True
+                        if job["group"]["phase"] != "aborted":
+                            abort_group(job["group"], "launch_group_member_failed", job, value)
+                            count += 1
                     elif kind == "result":
                         released = True
                         launch(job)
@@ -1042,8 +1304,15 @@ class KarnScheduler:
                         # A dead worker leaves its launched row for ordinary recovery.
                         if job["row"].get("started_at"):
                             self._warn(f"{job['name']}: worker exited; recovery required")
-                        else:
+                        elif (job["group"] or {}).get("phase") != "aborted":
+                            if job["group"] is not None:
+                                refuse_group(job["group"])
                             deferred[job["name"]] = None
+            if interrupted is not None:
+                # No member may wait for an answer that will never come.
+                for job in list(active.values()):
+                    if job["group"] is not None:
+                        refuse_group(job["group"])
             if released:
                 retry_claimable()
             return changed
@@ -1102,6 +1371,8 @@ class KarnScheduler:
                 path = self.directory / (name + ".toml")
                 if path.stem in deferred:
                     continue
+                # Reached in queue order: it starts now, or has nothing to start.
+                retrying.pop(name, None)
                 try:
                     batch = load_batch(path)
                     if batch is None:
@@ -1132,46 +1403,23 @@ class KarnScheduler:
                         continue
                     if batch.get("not_before") and batch["not_before"] > datetime.now(UTC):
                         continue
-                    spec = dict(batch["runs"][len(state["runs"])])
-                    row = {
-                        "index": len(state["runs"]),
-                        "run_id": uuid.uuid4().hex,
-                        "spec": spec,
-                        "status": "running",
-                    }
-                    build = Path(spec["build_output"])
-                    if not build.is_absolute():
-                        build = self.options["bench_root"] / build
-                    arguments = dict(
-                        build_output=build,
-                        construct=spec["construct"],
-                        benchmark_id=spec["benchmark"],
-                        budget_seconds=spec.get("budget_seconds", 86400),
-                        native_telemetry=spec.get("native_telemetry", "auto"),
-                        run_id=row["run_id"],
-                        allow_dirty=self.allow_dirty,
-                        **self.options,
-                    )
-                    slots = slot_names(batch)
-                    if slots is not None:
-                        # Only when set, so an executor that predates the key still runs.
-                        arguments["login_slots"] = slots
-                    blocked = signal.pthread_sigmask(
-                        signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-                    )
-                    try:
-                        worker = self.worker_factory(self.executor, arguments)
-                        active[row["run_id"]] = {
-                            "worker": worker,
-                            "row": row,
+                    index = len(state["runs"])
+                    # A group edited in around the cursor starts from the cursor.
+                    members = [i for i in launch_group_members(batch, index) if i >= index]
+                    group = None
+                    if len(members) > 1:
+                        if not self._under_live_run_cap(live_runs(), need=len(members)):
+                            return False
+                        group = {
+                            "name": path.stem,
+                            "batch": batch,
                             "state": state,
                             "state_path": state_path,
-                            "name": path.stem,
-                            "probing": True,
-                            "slots": slots,
+                            "members": members,
+                            "jobs": [],
+                            "phase": "selecting",
                         }
-                    finally:
-                        signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+                    spawn(path.stem, batch, state, state_path, index, group)
                     return True
                 except KarnError as error:
                     self._warn(str(error))

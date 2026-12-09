@@ -93,7 +93,7 @@ _Avoid_: "Baseline Score", "zero point"
 
 **Batch** *(operations)*
 
-A group of runs queued together: one Batch TOML in the host's batch directory, holding an optional `not_before` (RFC 3339 with an offset), an optional `slots` (the login slots its runs may take, by number: `slots = [6, 7]` restricts each run to `slot-6` and `slot-7` of its own Login Pool) and an ordered list of run specs (Karn build output + construct + benchmark, with an optional budget).
+A group of runs queued together: one Batch TOML in the host's batch directory, holding an optional `not_before` (RFC 3339 with an offset), an optional `slots` (the login slots its runs may take, by number: `slots = [6, 7]` restricts each run to `slot-6` and `slot-7` of its own Login Pool) and an ordered list of run specs (Karn build output + construct + benchmark, with an optional budget and an optional `launch_group` label making contiguous specs a Launch Group).
 Historical Candidate Bundle batches (candidate ref + mode) are unsupported and never run.
 Desired state, authored by the operator or a campaign top-up, never written by the scheduler; the scheduler's observed state (pending / running / done / failed per started run, with the identity resolved at run start) lives beside it in `state/`.
 Both are host-local operational files, backed up with the host's raw data and never published; a Batch has no analytical meaning (grilling 2026-10-14).
@@ -474,6 +474,17 @@ The host-only, benchmark-independent workspace holding the Known-Best Engine, th
 A benchmark is built by porting a copy of it.
 
 _Avoid_: "master workspace", "reference workspace"
+
+**Launch Group** *(operations)*
+
+Entries of one Batch that start together or not at all: contiguous run specs sharing a `launch_group` label, two or more, all on one Login Pool (bench-results weekly degradation check, grilling 2026-12-09).
+The scheduler gives the group every login before it launches any member: the members probe one after another in entry order, each holding its login unanswered until all hold one, so slots are taken in entry order; if any member cannot get one, all let go and the group waits until its pool has as many claimable slots as it has members.
+All members are then admitted and launched in one step, so a pause or drain never splits a group.
+A member that cannot run before the launch (its preflight fails, or the group spans pools or has no Login Pool) fails the whole group: every member's row is recorded failed and the Batch goes on.
+A group one of whose members failed without running (no run record) is marked `launch_group_broken` on every member's row; members that launched keep running.
+While a group waits, later entries of its pool wait behind it for the slots it could take, as queue order holds for any deferred entry.
+
+_Avoid_: "pair" for the mechanism (a pair is one use, k = 2), "gang"
 
 **Login Block** *(operations)*
 

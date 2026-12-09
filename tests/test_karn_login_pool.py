@@ -210,6 +210,17 @@ def test_named_slots_restrict_acquisition_and_the_capacity_probe(tmp_path):
             target.acquire(held, wait=False, slots=("slot-2", "slot-3"))
 
 
+def test_claimable_slots_counts_up_to_its_limit(tmp_path):
+    target = pool(tmp_path)
+    for name in ("slot-1", "slot-2", "slot-3"):
+        slot(target, name)
+    assert target.claimable_slots(limit=5) == 3
+    assert target.claimable_slots(limit=2) == 2
+    with target.slot("slot-1").exclusive():
+        assert target.claimable_slots(limit=5) == 2
+        assert target.claimable_slots(limit=5, slots=("slot-1", "slot-2")) == 1
+
+
 def test_a_named_slot_that_is_not_enrolled_is_skipped_or_refuses(tmp_path):
     target = pool(tmp_path)
     slot(target, "slot-1")
