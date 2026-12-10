@@ -210,15 +210,23 @@ def test_named_slots_restrict_acquisition_and_the_capacity_probe(tmp_path):
             target.acquire(held, wait=False, slots=("slot-2", "slot-3"))
 
 
-def test_claimable_slots_counts_up_to_its_limit(tmp_path):
+def test_claimable_slots_lists_up_to_its_limit_under_a_models_cooldowns(tmp_path):
     target = pool(tmp_path)
     for name in ("slot-1", "slot-2", "slot-3"):
         slot(target, name)
-    assert target.claimable_slots(limit=5) == 3
-    assert target.claimable_slots(limit=2) == 2
+    assert target.claimable_slots() == ["slot-1", "slot-2", "slot-3"]
+    assert target.claimable_slots(limit=2) == ["slot-1", "slot-2"]
     with target.slot("slot-1").exclusive():
-        assert target.claimable_slots(limit=5) == 2
-        assert target.claimable_slots(limit=5, slots=("slot-1", "slot-2")) == 1
+        assert target.claimable_slots() == ["slot-2", "slot-3"]
+        assert target.claimable_slots(slots=("slot-1", "slot-2")) == ["slot-2"]
+    now = datetime.now(UTC)
+    add_cooldown(
+        target.root / "slot-2",
+        cooldown(now, now + timedelta(hours=1), now=now, scope="fable"),
+        now=now,
+    )
+    assert target.claimable_slots(model="claude-fable-5-2") == ["slot-1", "slot-3"]
+    assert target.claimable_slots(model="claude-opus-5-5") == ["slot-1", "slot-2", "slot-3"]
 
 
 def test_a_named_slot_that_is_not_enrolled_is_skipped_or_refuses(tmp_path):

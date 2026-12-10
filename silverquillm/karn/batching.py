@@ -24,8 +24,8 @@ from .cooldowns import held_until
 from .definition import KarnError
 from .execution import NATIVE_TELEMETRY, host_max_live_runs, host_model_server, run_benchmark
 from .grader import DEFAULT_GRADING_TIMEOUT
-from .login import LoginInUseError
-from .login_pool import LoginPool, LoginPoolUnavailableError, logins_root
+from .login import LOGIN_PLUGINS, LoginInUseError
+from .login_pool import LoginPool, LoginPoolUnavailableError, enrolled_slots, logins_root
 from .model_server import (
     DEFAULT_ANTHROPIC_CONCURRENCY,
     ModelServerHost,
@@ -561,6 +561,8 @@ class KarnScheduler:
         self.dispatch_mode = "running"
         # Login pools that could serve no entry during the latest pass, by batch.
         self.unavailable_logins: dict[str, str] = {}
+        # Launch Groups the latest pass refused because they could never start.
+        self.refused_groups: list[str] = []
 
     def _warn(self, message: str) -> None:
         """Log each distinct problem once per scheduler; the file itself is never rewritten."""
@@ -818,6 +820,9 @@ class KarnScheduler:
         if self.dispatch_blocked:
             # Idle because the ledger stopped every dispatch is not idle: --once must fail.
             raise KarnError(self.dispatch_blocked)
+        if self.refused_groups:
+            # A Launch Group that can never start was recorded failed: --once must say so.
+            raise KarnError(self.refused_groups[0])
         if not count and self.unavailable_logins:
             raise LoginPoolUnavailableError(min(self.unavailable_logins.values()))
         return count
@@ -916,12 +921,17 @@ class KarnScheduler:
         # --replay-without-state acknowledges one start from entry zero: never a later loss.
         self.replay -= set(states)
         self.unavailable_logins = {}
+        self.refused_groups = []
         self.dispatch_blocked = None
         self.drained = False
         active = {}
         deferred = {}
-        # The model of each deferred entry, when its worker said, for scoped Cooldowns.
+        # The model of each deferred entry, when its worker said, for scoped Cooldowns; for a
+        # Launch Group, a tuple with each member's.
         deferred_models = {}
+        # The slot each member of a retried Launch Group is to take, by Batch: an assignment
+        # under every member's own model's Cooldowns, so a group that can start does.
+        group_plans = {}
         # The login slots each deferred entry's Batch is restricted to, when it names some.
         deferred_slots = {}
         # How many slots each deferred entry needs at once: k for a Launch Group of k runs.
@@ -943,7 +953,12 @@ class KarnScheduler:
             if deferred_slots.get(name) is not None and slot not in deferred_slots[name]:
                 return False
             directory = logins_root(self.options["state_root"]) / plugin / slot
-            return held_until(directory, model=deferred_models.get(name)) is None
+            models = deferred_models.get(name)
+            # A Launch Group could take the slot when any of its members could.
+            return any(
+                held_until(directory, model=model) is None
+                for model in (models if isinstance(models, tuple) else (models,))
+            )
 
         def queued_before(name, other):
             order = queue_order((name, other), ledger)
@@ -990,19 +1005,43 @@ class KarnScheduler:
                 elif plugin == ANTHROPIC_RELAY_POOL:
                     claimable = self._relay_slot_claimable()
                 else:
-                    need = deferred_need.get(name, 1)
-                    claimable = (
-                        LoginPool(
-                            logins_root(self.options["state_root"]) / plugin, plugin
-                        ).claimable_slots(
-                            model=deferred_models.get(name),
-                            slots=deferred_slots.get(name),
-                            limit=need,
+                    pool = LoginPool(logins_root(self.options["state_root"]) / plugin, plugin)
+                    models = deferred_models.get(name)
+                    if isinstance(models, tuple):
+                        plan = assign_slots(pool, models, deferred_slots.get(name))
+                        claimable = plan is not None
+                        if claimable:
+                            group_plans[name] = plan
+                        elif len(enrolled(plugin, deferred_slots.get(name))) < len(models):
+                            # Too few slots to ever start: dispatch it again to be refused.
+                            claimable = True
+                    else:
+                        claimable = pool.has_claimable_slot(
+                            model=models, slots=deferred_slots.get(name)
                         )
-                        >= need
-                    )
                 if claimable:
                     retrying[name] = deferred.pop(name)
+
+        def enrolled(plugin, slots):
+            names = enrolled_slots(logins_root(self.options["state_root"]) / plugin, plugin)
+            return [name for name in names if slots is None or name in slots]
+
+        def assign_slots(pool, models, slots):
+            """A distinct claimable slot for each member under its own model, or None: the
+            earliest member takes the lowest slot that still leaves every later one a slot."""
+            choices = [pool.claimable_slots(model=model, slots=slots) for model in models]
+
+            def place(position, taken):
+                if position == len(choices):
+                    return []
+                for name in choices[position]:
+                    if name not in taken:
+                        rest = place(position + 1, taken | {name})
+                        if rest is not None:
+                            return [name, *rest]
+                return None
+
+            return place(0, frozenset())
 
         def save(path, state):
             try:
@@ -1055,7 +1094,10 @@ class KarnScheduler:
                 **self.options,
             )
             slots = slot_names(batch)
-            if slots is not None:
+            if group is not None and group["plan"] is not None:
+                # The member's slot from the group's assignment, inside the Batch's slots.
+                arguments["login_slots"] = (group["plan"][len(group["jobs"])],)
+            elif slots is not None:
                 # Only when set, so an executor that predates the key still runs.
                 arguments["login_slots"] = slots
             blocked = signal.pthread_sigmask(
@@ -1191,6 +1233,33 @@ class KarnScheduler:
             save(group["state_path"], group["state"])
             deferred.pop(group["name"], None)
 
+        def refuse_for_good(group, error, message):
+            """Record a group that can never start failed, warn, and fail ``--once``."""
+            label = group["batch"]["runs"][group["members"][0]]["launch_group"]
+            self._warn(f"{group['name']}: launch_group {label} {message}; recorded failed")
+            self.refused_groups.append(f"{error}:{group['name']}:{label}")
+            abort_group(group, error)
+
+        def group_refused_for_good(job, value):
+            """Whether ``job``'s group is already recorded failed, or is now because it needs
+            more slots than its pool has enrolled (of the Batch's ``slots``): such a group can
+            never start, so it is refused rather than left waiting."""
+            group = job["group"]
+            if group is None or group["phase"] == "aborted":
+                return group is not None
+            plugin = job.get("plugin") or value.rsplit(":", 1)[-1]
+            if plugin not in LOGIN_PLUGINS:
+                return False
+            found = len(enrolled(plugin, job["slots"]))
+            if found >= len(group["members"]):
+                return False
+            refuse_for_good(
+                group,
+                "launch_group_exceeds_pool",
+                f"needs {len(group['members'])} slots of {plugin}, {found} enrolled",
+            )
+            return True
+
         def events():
             nonlocal count, interrupted
             changed = False
@@ -1244,11 +1313,8 @@ class KarnScheduler:
                             job["held"] = True
                         acknowledge(worker, admitted)
                         job["probing"] = False
-                    elif (
-                        kind in ("busy", "unavailable")
-                        and (job["group"] or {}).get("phase") == "aborted"
-                    ):
-                        # Its row is recorded with its group's: it neither waits nor retries.
+                    elif kind in ("busy", "unavailable") and group_refused_for_good(job, value):
+                        # Recorded failed with its group: it neither waits nor retries.
                         terminal = True
                     elif kind in ("busy", "unavailable"):
                         group = job["group"]
@@ -1257,7 +1323,12 @@ class KarnScheduler:
                             refuse_group(group)
                         deferred_need[job["name"]] = len(group["members"]) if group else 1
                         # A refusal for a closed dispatch is no pool's fault: retry on the timer.
-                        deferred_models[job["name"]] = job.get("model")
+                        deferred_models[job["name"]] = (
+                            tuple(member.get("model") for member in group["jobs"])
+                            + (None,) * (len(group["members"]) - len(group["jobs"]))
+                            if group is not None
+                            else job.get("model")
+                        )
                         deferred_slots[job["name"]] = job.get("slots")
                         deferred[job["name"]] = (
                             None
@@ -1266,6 +1337,9 @@ class KarnScheduler:
                             if value == "model_server_busy"
                             else ANTHROPIC_RELAY_POOL
                             if value == "anthropic_relay_busy"
+                            # A member refused at launch names no pool: its own login does.
+                            else job["plugin"]
+                            if job.get("plugin")
                             else value.rsplit(":", 1)[-1]
                         )
                         if kind == "unavailable":
@@ -1408,8 +1482,6 @@ class KarnScheduler:
                     members = [i for i in launch_group_members(batch, index) if i >= index]
                     group = None
                     if len(members) > 1:
-                        if not self._under_live_run_cap(live_runs(), need=len(members)):
-                            return False
                         group = {
                             "name": path.stem,
                             "batch": batch,
@@ -1418,7 +1490,22 @@ class KarnScheduler:
                             "members": members,
                             "jobs": [],
                             "phase": "selecting",
+                            "plan": group_plans.pop(path.stem, None),
                         }
+                        try:
+                            cap = self.live_run_cap()
+                        except Exception:  # noqa: BLE001 - read just above; never escape dispatch
+                            cap = None
+                        if cap is not None and len(members) > cap:
+                            refuse_for_good(
+                                group,
+                                "launch_group_exceeds_max_live_runs",
+                                f"needs {len(members)} live runs, max_live_runs is {cap}",
+                            )
+                            # Nothing started: go on with this Batch's next entry.
+                            return dispatch()
+                        if not self._under_live_run_cap(live_runs(), need=len(members)):
+                            return False
                     spawn(path.stem, batch, state, state_path, index, group)
                     return True
                 except KarnError as error:

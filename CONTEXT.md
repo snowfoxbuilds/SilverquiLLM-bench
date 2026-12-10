@@ -478,7 +478,8 @@ _Avoid_: "master workspace", "reference workspace"
 **Launch Group** *(operations)*
 
 Entries of one Batch that start together or not at all: contiguous run specs sharing a `launch_group` label, two or more, all on one Login Pool (bench-results weekly degradation check, grilling 2026-12-09).
-The scheduler gives the group every login before it launches any member: the members probe one after another in entry order, each holding its login unanswered until all hold one, so slots are taken in entry order; if any member cannot get one, all let go and the group waits until its pool has as many claimable slots as it has members.
+The scheduler gives the group every login before it launches any member: the members probe one after another in entry order, each holding its login unanswered until all hold one, so slots are taken in entry order; if any member cannot get one, all let go and the group waits until each member could take a different slot under its own model's Cooldowns, and is then retried with each member restricted to such a slot.
+A group needing more slots than its pool has enrolled (of the Batch's `slots`), or more live runs than the host's `max_live_runs`, can never start: it is recorded failed (`launch_group_exceeds_pool`, `launch_group_exceeds_max_live_runs`) with a warning, later entries go on, and `scheduler --once` fails.
 All members are then admitted and launched in one step, so a pause or drain never splits a group.
 A member that cannot run before the launch (its preflight fails, or the group spans pools or has no Login Pool) fails the whole group: every member's row is recorded failed and the Batch goes on.
 A group one of whose members failed without running (no run record) is marked `launch_group_broken` on every member's row; members that launched keep running.

@@ -115,7 +115,12 @@ def _execute(**kwargs):
             except LoginPoolBusyError as error:
                 error.model = model
                 raise
-        kwargs["on_login_selected"](login)
+        try:
+            kwargs["on_login_selected"](login)
+        except LoginPoolBusyError as error:
+            # As the runner does, a refusal of the selected login names the run's model.
+            error.model = FABLE if name.startswith("fable") else None
+            raise
         if name == "prelaunch":
             (state / "prelaunch.claimed").touch()
             _wait_file(state / "prelaunch.proceed")
@@ -1567,3 +1572,88 @@ def test_a_launch_group_takes_only_its_batchs_slots(tmp_path):
         (state / "left.release").touch()
         (state / "right.release").touch()
         _wait_file(state / "count")
+
+
+def _fable_cooldown(pool, slot):
+    now = datetime.now(UTC)
+    window = cooldown(now, now + timedelta(hours=1), now=now, scope="fable")
+    add_cooldown(pool.root / slot, window, now=now)
+
+
+def test_a_mixed_model_launch_group_takes_the_slots_each_member_can_use(tmp_path):
+    # slot-1 is closed to Fable only. In entry order the first member would take slot-0,
+    # the one slot the Fable member can use; the retry assigns each member a slot it can use.
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    pool = _enroll(state, 2)
+    _fable_cooldown(pool, "slot-1")
+    _batch(directory, ["opus", "fable-b"], groups=["pair", "pair"])
+    _keeper(directory, state)
+    with _running(directory, state):
+        _wait_file(state / "opus.started")
+        _wait_file(state / "fable-b.started")
+        assert (state / "fable-b.started").read_text() == f"{CLAUDE}/slot-0"
+        assert (state / "opus.started").read_text() == f"{CLAUDE}/slot-1"
+        # One attempt in entry order, then one with the assignment: no churn.
+        assert _attempts(state, "opus") == 2 and _attempts(state, "fable-b") == 2
+        for name in ("opus", "fable-b", "keeper"):
+            (state / (name + ".release")).touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "3"
+
+
+def test_a_launch_group_that_no_assignment_fits_waits_without_churn(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    pool = _enroll(state, 2)
+    _fable_cooldown(pool, "slot-1")
+    _batch(directory, ["fable-left", "fable-right"], groups=["pair", "pair"])
+    _keeper(directory, state)
+    with _running(directory, state):
+        _wait_file(state / "keeper.started")
+        _wait_file(state / "fable-right.attempts")
+        time.sleep(1.5)
+        assert _attempts(state, "fable-left") == 1 and _attempts(state, "fable-right") == 1
+        end_in_force_after(pool.root / "slot-1", timedelta(seconds=1), now=datetime.now(UTC))
+        _wait_file(state / "fable-left.started")
+        _wait_file(state / "fable-right.started")
+        for name in ("fable-left", "fable-right", "keeper"):
+            (state / (name + ".release")).touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "3"
+
+
+@pytest.mark.parametrize("slots", [None, [1, 2]])
+def test_a_launch_group_larger_than_its_enrolled_slots_is_refused_not_left_waiting(tmp_path, slots):
+    # One slot enrolled, or of the Batch's slots only slot-1: two members can never start.
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 1 if slots is None else 2)
+    _batch(directory, ["left", "right"], slots=slots, groups=["pair", "pair"])
+    _batch(directory, ["later"], batch="b")
+    (state / "later.release").touch()
+    with _running(directory, state):
+        _wait_file(state / "error")
+    # The later Batch is not held back by a group that can never start, and --once fails.
+    assert (state / "error").read_text() == "launch_group_exceeds_pool:a:pair"
+    assert [row["error"] for row in _rows(directory)] == ["launch_group_exceeds_pool"] * 2
+    assert _rows(directory, "b")[0]["status"] == "done"
+    assert not (state / "left.started").exists()
+
+
+def test_a_launch_group_larger_than_max_live_runs_is_refused_and_the_queue_goes_on(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 3)
+    state.mkdir(exist_ok=True)
+    (state / "max-live-runs").write_text("1")
+    _batch(directory, ["left", "right", "after"], groups=["pair", "pair", None])
+    _batch(directory, ["later"], batch="b")
+    for name in ("after", "later"):
+        (state / (name + ".release")).touch()
+    with _running(directory, state):
+        _wait_file(state / "error")
+    assert (state / "error").read_text() == "launch_group_exceeds_max_live_runs:a:pair"
+    assert [row.get("error") for row in _rows(directory)] == [
+        "launch_group_exceeds_max_live_runs",
+        "launch_group_exceeds_max_live_runs",
+        None,
+    ]
+    assert _rows(directory, "b")[0]["status"] == "done"
+    assert _attempts(state, "left") == 0
