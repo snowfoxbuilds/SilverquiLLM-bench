@@ -1259,8 +1259,9 @@ def test_a_mistyped_host_config_interrupts_no_live_run_and_fixing_it_resumes(tmp
     with _running(directory, state) as process:
         _wait_file(state / "one.started")
         _wait_file(state / "two.started")
-        # `~name` has no home directory: Path.expanduser raises RuntimeError.
-        config.write_text(good + 'runs_dir = "~raw-bench-results/runs"\n')
+        # `~name` has no home directory: Path.expanduser raises RuntimeError. Each rewrite is
+        # atomic: a poll reading a truncated, empty file would see no cap and start a run.
+        _publish(config, good + 'runs_dir = "~raw-bench-results/runs"\n')
         (state / "one.release").touch()
         _wait_file(state / "one.finished")
         time.sleep(0.6)
@@ -1269,7 +1270,7 @@ def test_a_mistyped_host_config_interrupts_no_live_run_and_fixing_it_resumes(tmp
         assert not (state / "two.finished").exists()
         # The finished run's slot is free, yet nothing starts while the file is unreadable.
         assert not (state / "three.attempts").exists()
-        config.write_text(good)
+        _publish(config, good)
         _wait_file(state / "three.started")
         (state / "two.release").touch()
         (state / "three.release").touch()
@@ -1302,7 +1303,7 @@ def test_a_config_that_breaks_the_parser_interrupts_no_live_run_in_the_productio
     with _running(directory, state) as process:
         _wait_file(state / "one.started")
         _wait_file(state / "two.started")
-        config.write_text(broken)
+        _publish(config, broken)
         (state / "one.release").touch()
         _wait_file(state / "one.finished")
         time.sleep(0.6)
@@ -1312,7 +1313,7 @@ def test_a_config_that_breaks_the_parser_interrupts_no_live_run_in_the_productio
         assert not (state / "error").exists()
         assert not (state / "two.finished").exists()
         assert not (state / "three.attempts").exists()
-        config.write_text(good)
+        _publish(config, good)
         _wait_file(state / "three.started")
         (state / "two.release").touch()
         (state / "three.release").touch()
