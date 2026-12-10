@@ -379,6 +379,7 @@ def run_benchmark(
     login_poll_seconds: float = DEFAULT_POLL_SECONDS,
     login_wait=None,
     login_blocking: bool = True,
+    login_slots: tuple[str, ...] | None = None,
     on_launch=None,
     on_login_selected=None,
     on_login_released=None,
@@ -389,8 +390,8 @@ def run_benchmark(
 ) -> KarnRunRecord:
     """Refuse what cannot run before any evidence exists, then collect under both locks.
 
-    A run takes any free slot of its login plugin's pool and holds it until its login is
-    harvested; while every usable slot is busy it waits, before creating any run directory.
+    A run takes any free slot of its login plugin's pool, or of ``login_slots`` when its
+    Batch names them, and holds it until its login is harvested; while every usable slot is busy it waits, before creating any run directory.
     ``on_launch`` is called once the run holds its login and is about to create evidence,
     so a caller can count the run as started only from then. Bench code or data with
     uncommitted changes is refused unless ``allow_dirty``; a candidate built from an
@@ -448,6 +449,7 @@ def run_benchmark(
                     on_wait=login_wait,
                     wait=login_blocking,
                     model=candidate.model,
+                    slots=login_slots,
                 )
                 login = pool.ref(selected_login)
             if on_login_selected is not None:

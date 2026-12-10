@@ -1045,6 +1045,134 @@ def test_a_run_spec_cannot_name_a_login(tmp_path):
         load_batch(path)
 
 
+@pytest.mark.parametrize(
+    "slots, valid",
+    [
+        ("[6, 7, 8]", True),
+        ("[1]", True),
+        ("[]", False),
+        ("[0]", False),
+        ("[-1]", False),
+        ("[2, 2]", False),
+        ('["slot-2"]', False),
+        ("[true]", False),
+        ("[1.0]", False),
+        ("3", False),
+        # The last number whose slot-N fits a 64-character slot name, and the first that not.
+        (f"[{10**59 - 1}]", True),
+        (f"[{10**59}]", False),
+    ],
+)
+def test_a_batch_may_name_the_login_slots_its_runs_take(tmp_path, slots, valid):
+    from silverquillm.karn.batching import load_batch, slot_names
+    from silverquillm.karn.login_pool import SLOT_NAME
+
+    path = tmp_path / "slots.toml"
+    path.write_text(
+        f'format="karn-v5"\nslots={slots}\n'
+        '[[runs]]\nbuild_output="b"\nconstruct="bare"\nbenchmark="example"\n'
+    )
+    if valid:
+        names = slot_names(load_batch(path))
+        assert names == tuple(f"slot-{n}" for n in json.loads(slots))
+        assert all(SLOT_NAME.fullmatch(name) for name in names)
+    else:
+        with pytest.raises(KarnError, match="^invalid_batch_slots:slots.toml$"):
+            load_batch(path)
+
+
+def test_a_batch_without_slots_takes_any_slot(tmp_path):
+    from silverquillm.karn.batching import load_batch, slot_names
+
+    path = tmp_path / "any.toml"
+    path.write_text(
+        'format="karn-v5"\n[[runs]]\nbuild_output="b"\nconstruct="bare"\nbenchmark="example"\n'
+    )
+    assert slot_names(load_batch(path)) is None
+
+
+def _grouped_batch(tmp_path, labels, slots=None):
+    entry = '[[runs]]\nbuild_output="b"\nconstruct="bare"\nbenchmark="example"\n'
+    path = tmp_path / "groups.toml"
+    path.write_text(
+        'format="karn-v5"\n'
+        + (f"slots={slots}\n" if slots else "")
+        + "".join(
+            entry + (f'launch_group="{label}"\n' if label is not None else "") for label in labels
+        )
+    )
+    return path
+
+
+@pytest.mark.parametrize(
+    "labels, slots, error",
+    [
+        (["p1", "p1", "p2", "p2", None], None, None),
+        (["p1", "p1", "p1"], "[1, 2, 3]", None),
+        (["p1", "p1", "p2", "p1"], None, "invalid_launch_group"),
+        (["p1", None, "p1"], None, "invalid_launch_group"),
+        (["p1"], None, "invalid_launch_group"),
+        (["p1", "p1", "p1"], "[6, 7]", "invalid_launch_group"),
+        (["-bad", "-bad"], None, "invalid_karn_run_spec"),
+        (["", ""], None, "invalid_karn_run_spec"),
+    ],
+)
+def test_a_launch_group_is_contiguous_and_fits_the_batchs_slots(tmp_path, labels, slots, error):
+    from silverquillm.karn.batching import launch_group_members, load_batch
+
+    path = _grouped_batch(tmp_path, labels, slots)
+    if error is None:
+        batch = load_batch(path)
+        assert launch_group_members(batch, 0) == [i for i, l in enumerate(labels) if l == "p1"]
+        assert launch_group_members(batch, len(labels) - 1) in ([len(labels) - 1], [0, 1, 2])
+    else:
+        with pytest.raises(KarnError, match=f"^{error}:groups.toml$"):
+            load_batch(path)
+
+
+def test_a_launch_group_is_broken_when_a_member_failed_without_running():
+    from silverquillm.karn.batching import mark_broken_launch_groups
+
+    def row(index, label, status, **extra):
+        return {"index": index, "spec": {"launch_group": label}, "status": status, **extra}
+
+    state = {
+        "runs": [
+            row(0, "ran", "done", execution_status="completed"),
+            row(1, "ran", "failed", execution_status="failed"),
+            row(2, "broke", "running"),
+            row(3, "broke", "failed", error="interrupted_before_launch"),
+            {"index": 4, "spec": {}, "status": "failed", "error": "x"},
+        ]
+    }
+    mark_broken_launch_groups(state)
+    assert [r.get("launch_group_broken") for r in state["runs"]] == [None, None, True, True, None]
+
+
+def test_a_launch_group_is_identified_by_its_label_and_first_entry():
+    from silverquillm.karn.batching import mark_broken_launch_groups
+
+    def row(index, start, status, **extra):
+        found = {"index": index, "spec": {"launch_group": "p"}, "status": status, **extra}
+        if start is not None:
+            found["launch_group_start"] = start
+        return found
+
+    state = {
+        "runs": [
+            row(0, None, "done", execution_status="completed"),
+            row(1, None, "done", execution_status="completed"),
+            row(2, 2, "done", execution_status="completed"),
+            row(3, 2, "done", execution_status="completed"),
+            row(4, 4, "running"),
+            row(5, 4, "failed", error="worker_exited_before_launch"),
+        ]
+    }
+    mark_broken_launch_groups(state)
+    # Only the group starting at entry 4 broke; neither the legacy rows nor the pair at 2 did.
+    assert [r.get("launch_group_broken") for r in state["runs"]] == [None] * 4 + [True, True]
+
+
 def test_log_tail_redacts_a_secret_straddling_the_retention_boundary():
     from silverquillm.karn.docker import redacted_tail
 

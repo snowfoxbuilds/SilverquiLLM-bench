@@ -8,7 +8,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from silverquillm.karn.batching import LEDGER_FILENAME, KarnScheduler, queue_rows, read_ledger
+from silverquillm.karn.batching import (
+    LEDGER_FILENAME,
+    KarnScheduler,
+    queue_rows,
+    read_ledger,
+    read_state,
+)
 from silverquillm.karn.definition import KarnError
 from silverquillm.monitor.queue import queued_batches
 
@@ -446,3 +452,114 @@ def test_a_new_unsupported_batch_is_reported_and_admitted_once_corrected(
     (directory / "old.toml").write_text('format = "karn-v5"\n' + body)
     assert runner.run_until_idle() == 1
     assert executed == ["o1"]
+
+
+def test_the_queue_view_shows_slots_launch_groups_and_broken_groups(tmp_path):
+    from silverquillm.monitor.headless import _batch
+
+    directory = tmp_path / "batches"
+    (directory / "state").mkdir(parents=True)
+    entry = '[[runs]]\nbuild_output="b"\nconstruct="bare"\nbenchmark="example"\n'
+    (directory / "w.toml").write_text(
+        'format="karn-v5"\nslots=[6, 7]\n'
+        + "".join(entry + f'launch_group="{label}"\n' for label in ("p1", "p1", "p2", "p2"))
+    )
+    rows = [
+        {
+            "index": i,
+            "run_id": f"run-{i}",
+            "status": "failed",
+            "error": "x",
+            "spec": {"launch_group": "p1"},
+            "launch_group_broken": True,
+        }
+        for i in range(2)
+    ]
+    (directory / "state" / "w.json").write_text(
+        json.dumps({"schema_version": 2, "batch": "w", "runs": rows})
+    )
+    (batch,) = queued_batches(directory)
+    shown = _batch(batch)
+    assert shown["slots"] == [6, 7]
+    assert shown["broken_launch_groups"] == ["p1"]
+    assert [run["launch_group"] for run in shown["pending"]] == ["p2", "p2"]
+
+
+def test_the_queue_view_names_each_broken_group_by_its_first_entry(tmp_path):
+    from silverquillm.monitor.headless import _batch
+
+    directory = tmp_path / "batches"
+    (directory / "state").mkdir(parents=True)
+    entry = '[[runs]]\nbuild_output="b"\nconstruct="bare"\nbenchmark="example"\n'
+    (directory / "w.toml").write_text('format="karn-v5"\n' + entry * 7)
+
+    def row(index, start):
+        found = {
+            "index": index,
+            "run_id": f"run-{index}",
+            "status": "failed",
+            "error": "x",
+            "spec": {"launch_group": "p"},
+            "launch_group_broken": True,
+        }
+        if start is not None:
+            found["launch_group_start"] = start
+        return found
+
+    rows = [row(0, None), row(1, None), row(2, 2), row(3, 2), row(4, 4), row(5, 4)]
+    rows.append({"index": 6, "run_id": "run-6", "status": "done", "spec": {}})
+    (directory / "state" / "w.json").write_text(
+        json.dumps({"schema_version": 2, "batch": "w", "runs": rows})
+    )
+    (batch,) = queued_batches(directory)
+    shown = _batch(batch)
+    assert shown["broken_launch_groups"] == ["p"]
+    assert shown["broken_launch_group_starts"] == [
+        {"launch_group": "p", "launch_group_start": 2},
+        {"launch_group": "p", "launch_group_start": 4},
+        {"launch_group": "p", "launch_group_start": None},
+    ]
+
+
+@pytest.mark.parametrize(
+    "start, valid",
+    [(None, True), (0, True), (3, True), ([2], False), (-1, False), (True, False), ("2", False)],
+)
+def test_a_recorded_group_identity_is_checked_when_state_is_read(tmp_path, start, valid):
+    row = {"index": 0, "run_id": "run-0", "status": "done", "spec": {"launch_group": "p"}}
+    if start is not None:
+        row["launch_group_start"] = start
+    path = tmp_path / "w.json"
+    path.write_text(json.dumps({"schema_version": 2, "batch": "w", "runs": [row]}))
+    if valid:
+        assert read_state(path, "w")["runs"] == [row]
+    else:
+        with pytest.raises(KarnError, match="^batch_state_invalid:w$"):
+            read_state(path, "w")
+
+
+def test_a_damaged_group_identity_costs_the_queue_view_only_its_batch(tmp_path):
+    directory = tmp_path / "batches"
+    (directory / "state").mkdir(parents=True)
+    entry = '[[runs]]\nbuild_output="b"\nconstruct="bare"\nbenchmark="example"\n'
+    for name in ("damaged", "fine"):
+        (directory / f"{name}.toml").write_text('format="karn-v5"\n' + entry * 2)
+    row = {
+        "index": 0,
+        "run_id": "run-0",
+        "status": "failed",
+        "error": "x",
+        "spec": {"launch_group": "p"},
+        "launch_group_broken": True,
+        "launch_group_start": [0],
+    }
+    (directory / "state" / "damaged.json").write_text(
+        json.dumps({"schema_version": 2, "batch": "damaged", "runs": [row]})
+    )
+    (directory / "state" / "fine.json").write_text(
+        json.dumps({"schema_version": 2, "batch": "fine", "runs": []})
+    )
+    shown = {batch.batch: batch for batch in queued_batches(directory)}
+    assert shown["damaged"].status == "error"
+    assert shown["damaged"].error == "batch_state_invalid:damaged"
+    assert shown["fine"].status != "error"

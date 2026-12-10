@@ -93,7 +93,7 @@ _Avoid_: "Baseline Score", "zero point"
 
 **Batch** *(operations)*
 
-A group of runs queued together: one Batch TOML in the host's batch directory, holding an optional `not_before` (RFC 3339 with an offset) and an ordered list of run specs (Karn build output + construct + benchmark, with an optional budget).
+A group of runs queued together: one Batch TOML in the host's batch directory, holding an optional `not_before` (RFC 3339 with an offset), an optional `slots` (the login slots its runs may take, by number: `slots = [6, 7]` restricts each run to `slot-6` and `slot-7` of its own Login Pool) and an ordered list of run specs (Karn build output + construct + benchmark, with an optional budget and an optional `launch_group` label making contiguous specs a Launch Group).
 Historical Candidate Bundle batches (candidate ref + mode) are unsupported and never run.
 Desired state, authored by the operator or a campaign top-up, never written by the scheduler; the scheduler's observed state (pending / running / done / failed per started run, with the identity resolved at run start) lives beside it in `state/`.
 Both are host-local operational files, backed up with the host's raw data and never published; a Batch has no analytical meaning (grilling 2026-10-14).
@@ -474,6 +474,21 @@ The host-only, benchmark-independent workspace holding the Known-Best Engine, th
 A benchmark is built by porting a copy of it.
 
 _Avoid_: "master workspace", "reference workspace"
+
+**Launch Group** *(operations)*
+
+Entries of one Batch that start together or not at all: contiguous run specs sharing a `launch_group` label, two or more, all on one Login Pool (bench-results weekly degradation check, grilling 2026-12-09).
+The scheduler gives the group every login before it launches any member: the members probe one after another in entry order, each holding its login unanswered until all hold one, so slots are taken in entry order; if any member cannot get one, all let go and the group waits until each member could take a different slot under its own model's Cooldowns, leaving the slots an entry queued earlier could take, and is then retried with each member restricted to such a slot; the retry is made before the scheduler goes idle, not only on its next poll.
+A group needing more slots than its pool has enrolled (of the Batch's `slots`), or more live runs than the host's `max_live_runs`, can never start: it is recorded failed (`launch_group_exceeds_pool`, `launch_group_exceeds_max_live_runs`) with a warning, later entries go on, and `scheduler --once` fails.
+All members are then admitted and launched in one step, so a pause or drain never splits a group.
+A member that cannot run before the launch (its preflight fails, its worker exits, or a selected login or a refusal shows the group spans pools or has no Login Pool) fails the whole group: every member's row is recorded failed and the Batch goes on.
+A group that fits `max_live_runs` but not the places left waits for them while later Batches use the places that remain; it claims the slots its members could take only when its pool can be read from its build's Construct Definition (a member whose model neither its worker nor its definition names, a definition naming no model included, claims none), and a cap lowered below its size while it waits is noticed only once the Batch is edited or the scheduler restarts.
+Editing a Batch while it has a pending Launch Group is unsupported: a waiting group is re-read before its next attempt, but a group whose members are already acquiring logins launches, or is recorded failed, on the slots and entries it was started with; the safe way to change one is to drain the scheduler, edit, resume and restart it.
+A label that includes an entry already started leaves the group's unstarted entries pending (`launch_group_spans_started_entries`) until the Batch is edited again, and started rows are never changed.
+A group one of whose members failed without running (no run record) is marked `launch_group_broken` on every row of that group; members that launched keep running. A group is its label together with its first member's entry index, recorded on each of its rows as `launch_group_start`, so a label reused by a later group never marks an earlier one (rows written before that field mark only one another).
+While a group waits, later entries of its pool wait behind it for the slots it could take, as queue order holds for any deferred entry, except that after an edit to an earlier entry's `slots` a later entry or group already starting may take a newly eligible slot first; a later single entry whose lowest free slot is one the group could take waits too, even when another slot it may take is free.
+
+_Avoid_: "pair" for the mechanism (a pair is one use, k = 2), "gang"
 
 **Login Block** *(operations)*
 

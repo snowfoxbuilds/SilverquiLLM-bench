@@ -194,6 +194,65 @@ def test_a_busy_slot_is_skipped_for_a_free_one(tmp_path):
     hold.close()
 
 
+def test_named_slots_restrict_acquisition_and_the_capacity_probe(tmp_path):
+    target = pool(tmp_path)
+    for name in ("slot-1", "slot-2", "slot-3"):
+        slot(target, name)
+    hold, profile = acquire(target, slots=("slot-3", "slot-2"))
+    # The lowest free slot among those named, as without a restriction.
+    assert profile.name == "slot-2"
+    hold.close()
+    with target.slot("slot-2").exclusive(), target.slot("slot-3").exclusive():
+        assert target.has_claimable_slot()
+        assert not target.has_claimable_slot(slots=("slot-2", "slot-3"))
+        with contextlib.ExitStack() as held, pytest.raises(LoginPoolBusyError):
+            # slot-1 is free, but it is not one of the named slots.
+            target.acquire(held, wait=False, slots=("slot-2", "slot-3"))
+
+
+def test_claimable_slots_lists_up_to_its_limit_under_a_models_cooldowns(tmp_path):
+    target = pool(tmp_path)
+    for name in ("slot-1", "slot-2", "slot-3"):
+        slot(target, name)
+    assert target.claimable_slots() == ["slot-1", "slot-2", "slot-3"]
+    assert target.claimable_slots(limit=2) == ["slot-1", "slot-2"]
+    with target.slot("slot-1").exclusive():
+        assert target.claimable_slots() == ["slot-2", "slot-3"]
+        assert target.claimable_slots(slots=("slot-1", "slot-2")) == ["slot-2"]
+    now = datetime.now(UTC)
+    add_cooldown(
+        target.root / "slot-2",
+        cooldown(now, now + timedelta(hours=1), now=now, scope="fable"),
+        now=now,
+    )
+    assert target.claimable_slots(model="claude-fable-5-2") == ["slot-1", "slot-3"]
+    assert target.claimable_slots(model="claude-opus-5-5") == ["slot-1", "slot-2", "slot-3"]
+
+
+def test_a_named_slot_that_is_not_enrolled_is_skipped_or_refuses(tmp_path):
+    target = pool(tmp_path)
+    slot(target, "slot-1")
+    messages = []
+    hold, profile = acquire(target, slots=("slot-9", "slot-1"), on_wait=messages.append)
+    assert profile.name == "slot-1"
+    assert messages == ["skipping login slot karn-claude-login/slot-9: login_slot_not_enrolled"]
+    hold.close()
+    with pytest.raises(KarnError, match="^login_slots_not_enrolled:karn-claude-login$"):
+        acquire(target, slots=("slot-9",))
+
+
+def test_an_empty_pool_names_the_slots_a_restricted_run_asked_for(tmp_path):
+    target = pool(tmp_path)
+    messages = []
+    with pytest.raises(KarnError, match="^login_slots_not_enrolled:karn-claude-login$"):
+        acquire(target, slots=("slot-6", "slot-7"), on_wait=messages.append)
+    assert messages == [
+        f"skipping login slot karn-claude-login/slot-{n}: login_slot_not_enrolled" for n in (6, 7)
+    ]
+    with pytest.raises(KarnError, match="^login_pool_empty:karn-claude-login$"):
+        acquire(target)
+
+
 def test_the_run_waits_while_every_usable_slot_is_busy(tmp_path):
     target = pool(tmp_path)
     only = slot(target, "a")

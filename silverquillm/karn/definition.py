@@ -430,6 +430,17 @@ def _plugin(root: Path, construct: Path, row: dict) -> PluginArtifact:
     return artifact
 
 
+CONSTRUCT_NAME = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
+
+
+def construct_definition_path(build_output: Path | str, construct_name: object) -> Path:
+    """The checked path of a construct's built definition: a valid construct name, inside the
+    build output, with no symlinked component between them."""
+    if not isinstance(construct_name, str) or not CONSTRUCT_NAME.fullmatch(construct_name):
+        raise KarnError("invalid_construct_name")
+    return inside(Path(build_output).resolve(), f"constructs/{construct_name}/definition.json")
+
+
 def load_candidate(
     build_output: Path | str,
     construct_name: str,
@@ -438,9 +449,7 @@ def load_candidate(
 ) -> KarnCandidate:
     """Consume a completed build and a locally present exact image, without building/pulling."""
     root = Path(build_output).resolve()
-    if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", construct_name):
-        raise KarnError("invalid_construct_name")
-    definition_path = inside(root, f"constructs/{construct_name}/definition.json")
+    definition_path = construct_definition_path(root, construct_name)
     document = decode_definition(read_regular(definition_path))
     encoded = canonical(document)
     inspection = image_inspector(document["image"])

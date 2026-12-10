@@ -18,7 +18,7 @@ import shutil
 import stat
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -245,13 +245,32 @@ class LoginPool:
                 names.append(entry.name)
         return names
 
-    def has_claimable_slot(self, *, model: str | None = None) -> bool:
+    def has_claimable_slot(
+        self, *, model: str | None = None, slots: Collection[str] | None = None
+    ) -> bool:
         """Read-only admission hint for settled slots; acquisition remains authoritative.
 
         A slot with a Cooldown in force for a run of ``model`` is not claimable; with no
-        model known, only a Cooldown that holds back every run counts.
+        model known, only a Cooldown that holds back every run counts. With ``slots``, only
+        those slots count.
         """
+        return bool(self.claimable_slots(model=model, slots=slots, limit=1))
+
+    def claimable_slots(
+        self,
+        *,
+        model: str | None = None,
+        slots: Collection[str] | None = None,
+        limit: int | None = None,
+    ) -> list[str]:
+        """The slots ``has_claimable_slot`` would find claimable, in slot order, at most
+        ``limit``: a Launch Group is retried only once each member could take one of them."""
+        found: list[str] = []
         for name in enrolled_slots(self.root, self.plugin_id):
+            if limit is not None and len(found) >= limit:
+                break
+            if slots is not None and name not in slots:
+                continue
             directory = self.root / name
             descriptor = None
             try:
@@ -277,13 +296,13 @@ class LoginPool:
                 if journal.exists() or journal.is_symlink():
                     continue
                 if stored_secret_plugin(directory) == self.plugin_id:
-                    return True
+                    found.append(name)
             except (KarnError, OSError):
                 continue
             finally:
                 if descriptor is not None:
                     os.close(descriptor)
-        return False
+        return found
 
     def new_slot(self) -> LoginProfile:
         """Claim the lowest unused ``slot-N``; mkdir is the claim, so two enrollments never share."""
@@ -363,6 +382,7 @@ class LoginPool:
         on_wait: Callable[[str], None] | None = None,
         wait: bool = True,
         model: str | None = None,
+        slots: Collection[str] | None = None,
     ) -> LoginProfile:
         """Lock a free slot into ``hold``, waiting while every usable slot is busy.
 
@@ -377,6 +397,10 @@ class LoginPool:
         Block until it is re-enrolled or unblocked, so a run waits for it rather than refusing. With no
         slot enrolled, or none usable and none busy, cooling down or blocked, waiting could
         never end, so those refuse instead.
+
+        With ``slots``, only those slots are considered, so a Batch restricted to some slots
+        waits for one of them rather than taking another. A named slot that is not enrolled
+        is reported once and skipped; when none of them is enrolled, the run is refused.
         """
         report = on_wait or _announce
         announced, skipped = False, set()
@@ -389,7 +413,15 @@ class LoginPool:
 
         while True:
             names = self.enrolled()
-            if not names:
+            if slots is not None:
+                # Checked on an empty pool too, so the refusal names the slots asked for.
+                for name in slots:
+                    if name not in names:
+                        skip(name, KarnError("login_slot_not_enrolled"))
+                names = [name for name in names if name in slots]
+                if not names:
+                    raise LoginPoolUnavailableError("login_slots_not_enrolled:" + self.plugin_id)
+            elif not names:
                 raise LoginPoolUnavailableError("login_pool_empty:" + self.plugin_id)
             busy = cooling = blocked = damaged_logins = 0
             # Every lock taken while choosing is released here unless handed to ``hold``.

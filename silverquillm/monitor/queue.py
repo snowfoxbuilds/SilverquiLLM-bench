@@ -35,6 +35,7 @@ class QueuedRun:
     build_output: str
     budget_seconds: int
     candidate: CandidateDisplay
+    launch_group: str | None = None
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,13 @@ class QueuedBatch:
     error: str | None = None
     run_ids: tuple[str, ...] = ()
     """The run id of every entry the batch has started, in entry order."""
+    slots: tuple[int, ...] | None = None
+    """The login slots the batch's runs may take, when it names them."""
+    broken_launch_groups: tuple[str, ...] = ()
+    """The labels of the Launch Groups one of whose members failed without running."""
+    broken_launch_group_starts: tuple[tuple[str, int | None], ...] = ()
+    """Each such group as its label and recorded first entry (``launch_group_start``; None for
+    rows written before it was recorded): a label reused by a later group stays two groups."""
 
     @property
     def needs_ack(self) -> bool:
@@ -138,6 +146,15 @@ def batch_runs(batches_dir: Path | None) -> dict[str, tuple[str, int] | None]:
     return found
 
 
+def _broken_groups(state: dict | None) -> set[tuple[str, int | None]]:
+    """The broken Launch Groups of a Batch's state, as label and recorded first entry."""
+    return {
+        (row["spec"].get("launch_group"), row.get("launch_group_start"))
+        for row in (state["runs"] if state else ())
+        if row.get("launch_group_broken")
+    }
+
+
 def queued_batches(batches_dir: Path | None) -> list[QueuedBatch]:
     """Batches in queue order, each with the run specs its state has not started yet."""
     if batches_dir is None:
@@ -182,12 +199,15 @@ def queued_batches(batches_dir: Path | None) -> list[QueuedBatch]:
                 spec["build_output"],
                 spec.get("budget_seconds", 86400),
                 _candidate(spec["build_output"], spec["construct"]),
+                spec.get("launch_group"),
             )
             for index, spec in enumerate(specs)
             if index >= started
         )
         if state is None:
-            status = "pending" if stateless_status(batch_id, ledger) == "pending" else "missing_state"
+            status = (
+                "pending" if stateless_status(batch_id, ledger) == "pending" else "missing_state"
+            )
         elif any(row["status"] == "running" for row in state["runs"]):
             status = "running"
         else:
@@ -206,6 +226,14 @@ def queued_batches(batches_dir: Path | None) -> list[QueuedBatch]:
                 runs,
                 error,
                 run_ids,
+                tuple(batch["slots"]) if "slots" in batch else None,
+                tuple(sorted({label for label, _ in _broken_groups(state)})),
+                tuple(
+                    sorted(
+                        _broken_groups(state),
+                        key=lambda group: (group[0], group[1] is None, group[1] or 0),
+                    )
+                ),
             )
         )
     return found
