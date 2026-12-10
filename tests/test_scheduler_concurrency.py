@@ -2201,3 +2201,51 @@ def test_the_definition_lookup_reads_only_checked_metadata(tmp_path):
     assert facts({"runtime": []}) is None
     assert facts('{"runtime": 1, "runtime": 2}') is None
     assert facts({"runtime": runtime}, construct="../c") is None
+    assert facts({"runtime": runtime}, construct="C") is None
+    # A symlinked parent directory is refused, as the worker's own loader refuses it.
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "c").mkdir(parents=True)
+    (elsewhere / "c" / "definition.json").write_text(json.dumps({"runtime": runtime}))
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (linked / "constructs").symlink_to(elsewhere)
+    assert spec_definition_facts({"build_output": str(linked), "construct": "c"}, tmp_path) is None
+
+
+@pytest.mark.parametrize("wait", ["places", "cooldown"])
+def test_a_member_whose_definition_names_no_model_reserves_nothing(tmp_path, wait):
+    # The partner's build names its pool but no model: that member's model is unknown, so the
+    # pair holds no claim on slot-1 (closed to its Fable member) and the later Opus run starts.
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    pool = _enroll(state, 3)
+    _declare(directory, {"fable-a": FABLE, "plain-b": None})
+    if wait == "places":
+        _fable_cooldown(pool, "slot-1")
+        (state / "max-live-runs").write_text("2")
+        (state / "containers").write_text("1")
+    else:
+        for slot in ("slot-1", "slot-2"):
+            _fable_cooldown(pool, slot)
+    _batch(directory, ["fable-a", "plain-b"], slots=[1, 2], groups=["pair", "pair"])
+    _batch(directory, ["opus-single"], batch="b", slots=[1])
+    with _running(directory, state):
+        _wait_file(state / "opus-single.started")
+        assert (state / "opus-single.started").read_text() == f"{CLAUDE}/slot-1"
+        assert _rows(directory) == []
+        # Then the pair's wait ends, and it still launches.
+        if wait == "places":
+            (state / "containers").write_text("0")
+        else:
+            for slot in ("slot-1", "slot-2"):
+                end_in_force_after(pool.root / slot, timedelta(seconds=1), now=datetime.now(UTC))
+            # Over before the single ends, so the one-shot pass does not go idle first.
+            time.sleep(1.5)
+        (state / "opus-single.release").touch()
+        _wait_file(state / "fable-a.started")
+        _wait_file(state / "plain-b.started")
+        for name in ("fable-a", "plain-b"):
+            (state / (name + ".release")).touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "3"
+    if wait == "places":
+        assert (state / "fable-a.started").read_text() == f"{CLAUDE}/slot-2"

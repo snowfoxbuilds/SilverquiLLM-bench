@@ -22,7 +22,7 @@ from silverquillm.queue_state import SchedulerLock, _write_atomically
 
 from . import provenance
 from .cooldowns import held_until
-from .definition import KarnError, read_regular, strict_json
+from .definition import KarnError, construct_definition_path, read_regular, strict_json
 from .execution import NATIVE_TELEMETRY, host_max_live_runs, host_model_server, run_benchmark
 from .grader import DEFAULT_GRADING_TIMEOUT
 from .login import LOGIN_PLUGINS, LoginInUseError
@@ -160,13 +160,12 @@ def spec_definition_facts(spec: dict, bench_root: Path) -> tuple[str, str | None
     regular file of bounded size, without blocking, and every field is checked.
     """
     try:
-        construct = spec["construct"]
-        if not isinstance(construct, str) or "/" in construct or construct.startswith("."):
-            return None
         build = Path(spec["build_output"])
         if not build.is_absolute():
             build = bench_root / build
-        document = strict_json(read_regular(build / "constructs" / construct / "definition.json"))
+        # The worker's own checks: a valid construct name, inside the build, no symlinks.
+        path = construct_definition_path(build, spec["construct"])
+        document = strict_json(read_regular(path))
         runtime = document["runtime"]
         ids = [plugin["id"] for plugin in runtime["plugins"]]
         if len(ids) != 1 or not isinstance(ids[0], str) or ids[0] not in LOGIN_PLUGINS:
@@ -259,6 +258,12 @@ def read_state(path: Path, batch_id: str) -> dict | None:
             if not isinstance(row["run_id"], str) or not isinstance(row["spec"], dict):
                 raise TypeError
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", row["run_id"]):
+                raise ValueError
+            # A Launch Group's recorded identity: its label and first entry, when present.
+            start = row.get("launch_group_start", 0)
+            if type(start) is not int or not isinstance(row["spec"].get("launch_group", ""), str):
+                raise TypeError
+            if start < 0:
                 raise ValueError
         return value
     except (OSError, ValueError, KeyError, TypeError):
@@ -1475,8 +1480,9 @@ class KarnScheduler:
                 if model is None and previous[position] is not UNKNOWN_MODEL:
                     model = previous[position]
                 if model is None:
+                    # A definition naming no model tells nothing about the run's model: unknown.
                     facts = spec_definition_facts(batch["runs"][index], self.options["bench_root"])
-                    model = facts[1] if facts is not None else UNKNOWN_MODEL
+                    model = facts[1] if facts is not None and facts[1] else UNKNOWN_MODEL
                 models.append(model)
             return tuple(models)
 
