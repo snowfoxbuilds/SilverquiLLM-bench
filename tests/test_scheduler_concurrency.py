@@ -1995,3 +1995,53 @@ def test_a_member_dying_before_launch_fails_its_group_and_releases_its_partner(t
     assert not (state / "holder.started").exists()
     with contextlib.ExitStack() as held:
         assert {pool.acquire(held, wait=False).name for _ in range(2)} == {"slot-0", "slot-1"}
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["recorded_start", "legacy_rows"])
+@pytest.mark.parametrize("earlier_broken", [False, True], ids=["later_fails", "earlier_failed"])
+def test_a_reused_label_never_marks_the_other_group_of_that_name(tmp_path, legacy, earlier_broken):
+    # Entries 0 and 1 ran as pair "p"; an edit removed their labels and appended a new pair
+    # under the same label. A failure in either group must leave the other's rows as they are.
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    names = ["old-a", "old-b"] + (["left", "right"] if earlier_broken else ["early", "broken"])
+    _batch(directory, names, groups=[None, None, "p", "p"])
+
+    def old_row(index):
+        row = {
+            "index": index,
+            "run_id": f"r{index}",
+            "spec": {
+                "build_output": str(directory),
+                "construct": names[index],
+                "benchmark": CLAUDE,
+                "launch_group": "p",
+            },
+            "status": "done",
+            "execution_status": "completed",
+        }
+        if earlier_broken:
+            row.update(status="failed", error="launch_group_member_failed")
+            del row["execution_status"]
+            row["launch_group_broken"] = True
+        if not legacy:
+            row["launch_group_start"] = 0
+        return row
+
+    history = [old_row(0), old_row(1)]
+    (directory / "state").mkdir()
+    (directory / "state/a.json").write_text(
+        json.dumps({"schema_version": 2, "batch": "a", "runs": history})
+    )
+    for name in ("left", "right"):
+        (state / (name + ".release")).touch()
+    with _running(directory, state):
+        _wait_file(state / "count")
+    rows = _rows(directory)
+    assert rows[:2] == history
+    assert [row["launch_group_start"] for row in rows[2:]] == [2, 2]
+    if earlier_broken:
+        assert [row["status"] for row in rows[2:]] == ["done", "done"]
+        assert not any(row.get("launch_group_broken") for row in rows[2:])
+    else:
+        assert [row.get("launch_group_broken") for row in rows[2:]] == [True, True]

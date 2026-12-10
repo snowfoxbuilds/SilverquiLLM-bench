@@ -1149,6 +1149,30 @@ def test_a_launch_group_is_broken_when_a_member_failed_without_running():
     assert [r.get("launch_group_broken") for r in state["runs"]] == [None, None, True, True, None]
 
 
+def test_a_launch_group_is_identified_by_its_label_and_first_entry():
+    from silverquillm.karn.batching import mark_broken_launch_groups
+
+    def row(index, start, status, **extra):
+        found = {"index": index, "spec": {"launch_group": "p"}, "status": status, **extra}
+        if start is not None:
+            found["launch_group_start"] = start
+        return found
+
+    state = {
+        "runs": [
+            row(0, None, "done", execution_status="completed"),
+            row(1, None, "done", execution_status="completed"),
+            row(2, 2, "done", execution_status="completed"),
+            row(3, 2, "done", execution_status="completed"),
+            row(4, 4, "running"),
+            row(5, 4, "failed", error="worker_exited_before_launch"),
+        ]
+    }
+    mark_broken_launch_groups(state)
+    # Only the group starting at entry 4 broke; neither the legacy rows nor the pair at 2 did.
+    assert [r.get("launch_group_broken") for r in state["runs"]] == [None] * 4 + [True, True]
+
+
 def test_log_tail_redacts_a_secret_straddling_the_retention_boundary():
     from silverquillm.karn.docker import redacted_tail
 

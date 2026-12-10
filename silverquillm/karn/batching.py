@@ -545,12 +545,17 @@ def mark_broken_launch_groups(state: dict) -> None:
     A member that never produced a run record (its row failed with no ``execution_status``:
     refused with its group, failed before its run started, or found never launched by
     recovery) leaves its partners unpaired, whether they ran or not.
+
+    A group is its label together with ``launch_group_start``, the entry index its first
+    member had, recorded on every grouped row: an edit may reuse a label for a later group,
+    which must never mark an earlier one. Rows written before that field existed have none
+    and form groups by label among themselves only.
     """
-    groups: dict[str, list[dict]] = {}
+    groups: dict[tuple, list[dict]] = {}
     for row in state["runs"]:
         label = row["spec"].get("launch_group")
         if label is not None:
-            groups.setdefault(label, []).append(row)
+            groups.setdefault((label, row.get("launch_group_start")), []).append(row)
     for rows in groups.values():
         if len(rows) > 1 and any(
             row["status"] == "failed" and "execution_status" not in row for row in rows
@@ -1333,7 +1338,10 @@ class KarnScheduler:
                 now = datetime.now(UTC).isoformat()
                 for member in group["jobs"]:
                     member["row"].update(
-                        started_at=now, worker=member["worker"].owner, login=member["login"]
+                        started_at=now,
+                        worker=member["worker"].owner,
+                        login=member["login"],
+                        launch_group_start=group["members"][0],
                     )
                     group["state"]["runs"].append(member["row"])
                 # One save: a crash leaves the group recorded whole or not at all.
@@ -1355,6 +1363,7 @@ class KarnScheduler:
             for position, index in enumerate(group["members"]):
                 member = group["jobs"][position] if position < len(group["jobs"]) else None
                 row = member["row"] if member else new_row(group["batch"], index)
+                row["launch_group_start"] = group["members"][0]
                 if member is not None and member is failed:
                     row.update(started_at=now, worker=member["worker"].owner)
                     row.update(result, finished_at=now)
