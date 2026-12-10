@@ -222,6 +222,18 @@ def test_a_named_slot_that_is_not_enrolled_is_skipped_or_refuses(tmp_path):
         acquire(target, slots=("slot-9",))
 
 
+def test_an_empty_pool_names_the_slots_a_restricted_run_asked_for(tmp_path):
+    target = pool(tmp_path)
+    messages = []
+    with pytest.raises(KarnError, match="^login_slots_not_enrolled:karn-claude-login$"):
+        acquire(target, slots=("slot-6", "slot-7"), on_wait=messages.append)
+    assert messages == [
+        f"skipping login slot karn-claude-login/slot-{n}: login_slot_not_enrolled" for n in (6, 7)
+    ]
+    with pytest.raises(KarnError, match="^login_pool_empty:karn-claude-login$"):
+        acquire(target)
+
+
 def test_the_run_waits_while_every_usable_slot_is_busy(tmp_path):
     target = pool(tmp_path)
     only = slot(target, "a")
