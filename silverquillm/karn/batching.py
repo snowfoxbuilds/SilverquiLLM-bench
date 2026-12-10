@@ -1052,8 +1052,15 @@ class KarnScheduler:
             state = states.get(name)
             try:
                 batch = load_batch(self.directory / (name + ".toml"))
-            except (KarnError, OSError):
-                return None  # dispatch reports a Batch it cannot read
+            except (KarnError, OSError) as error:
+                # Dispatch skips a deferred Batch unread, so its invalid edit is reported
+                # here, once, as dispatch reports any Batch it cannot read.
+                self._warn(
+                    _failure_reason(error)
+                    if isinstance(error, KarnError)
+                    else f"batch_unreadable:{name}.toml"
+                )
+                return None
             if batch is None or state is None or len(state["runs"]) >= len(batch["runs"]):
                 return None
             index = len(state["runs"])
