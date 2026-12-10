@@ -1438,3 +1438,37 @@ def test_a_restricted_entry_on_an_empty_pool_waits_until_a_named_slot_is_enrolle
     with _running(directory, state):
         _wait_file(state / "count")
     assert (state / "restricted.started").read_text() == f"{CLAUDE}/slot-3"
+
+
+def test_an_invalid_edit_to_a_waiting_batch_is_reported_once(tmp_path):
+    import threading
+
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    _batch(directory, ["first", "second"], slots=[1])
+    scheduler = make_scheduler(directory, state, slot_poll_seconds=0.1)
+    result = {}
+    thread = threading.Thread(target=lambda: result.update(count=scheduler.run_until_idle()))
+    thread.start()
+    try:
+        _wait_file(state / "first.started")
+        _wait_file(state / "second.attempts")
+        path = directory / "a.toml"
+        valid = path.read_text()
+        # While slot-1 stays busy the waiting entry is never dispatched, so only the deferred
+        # refresh reads the edit: it must still reach the log.
+        _publish(path, valid.replace("slots=[1]\n", "slots=[0]\n"))
+        until = time.monotonic() + 15
+        while "invalid_batch_slots:a.toml" not in scheduler.warnings:
+            assert time.monotonic() < until, scheduler.warnings
+            time.sleep(0.05)
+        time.sleep(0.5)
+        assert scheduler.warnings.count("invalid_batch_slots:a.toml") == 1
+        assert _attempts(state, "second") == 1
+        _publish(path, valid)
+        for name in ("first", "second"):
+            (state / (name + ".release")).touch()
+        (state / "first.grade").touch()
+    finally:
+        thread.join(60)
+    assert result["count"] == 2

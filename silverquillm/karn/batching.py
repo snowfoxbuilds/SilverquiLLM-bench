@@ -881,15 +881,23 @@ class KarnScheduler:
             return held_until(directory, model=deferred_models.get(name)) is None
 
         def refresh_restrictions():
-            """Re-read each deferred login entry's Batch: an edit to ``slots`` applies to runs
-            not yet started, so a changed restriction replaces the one it was refused under."""
+            """Re-read each deferred login entry's Batch: an edit to ``slots`` reaches entries
+            waiting for a slot, so a changed restriction replaces the one it was refused under.
+            A run already dispatched keeps the restriction its worker was started with."""
             for name, pool in deferred.items():
                 if pool in (None, "unpooled", MODEL_SERVER_POOL, ANTHROPIC_RELAY_POOL):
                     continue
                 try:
                     batch = load_batch(self.directory / (name + ".toml"))
-                except (KarnError, OSError):
-                    continue  # dispatch reports a Batch it cannot read
+                except (KarnError, OSError) as error:
+                    # Dispatch skips a deferred Batch unread, so its invalid edit is reported
+                    # here, once, as dispatch reports any Batch it cannot read.
+                    self._warn(
+                        _failure_reason(error)
+                        if isinstance(error, KarnError)
+                        else f"batch_unreadable:{name}.toml"
+                    )
+                    continue
                 if batch is not None and slot_names(batch) != deferred_slots.get(name):
                     deferred_slots[name] = slot_names(batch)
                     reconsider.add(name)
