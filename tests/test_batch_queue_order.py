@@ -477,3 +477,39 @@ def test_the_queue_view_shows_slots_launch_groups_and_broken_groups(tmp_path):
     assert shown["slots"] == [6, 7]
     assert shown["broken_launch_groups"] == ["p1"]
     assert [run["launch_group"] for run in shown["pending"]] == ["p2", "p2"]
+
+
+def test_the_queue_view_names_each_broken_group_by_its_first_entry(tmp_path):
+    from silverquillm.monitor.headless import _batch
+
+    directory = tmp_path / "batches"
+    (directory / "state").mkdir(parents=True)
+    entry = '[[runs]]\nbuild_output="b"\nconstruct="bare"\nbenchmark="example"\n'
+    (directory / "w.toml").write_text('format="karn-v5"\n' + entry * 7)
+
+    def row(index, start):
+        found = {
+            "index": index,
+            "run_id": f"run-{index}",
+            "status": "failed",
+            "error": "x",
+            "spec": {"launch_group": "p"},
+            "launch_group_broken": True,
+        }
+        if start is not None:
+            found["launch_group_start"] = start
+        return found
+
+    rows = [row(0, None), row(1, None), row(2, 2), row(3, 2), row(4, 4), row(5, 4)]
+    rows.append({"index": 6, "run_id": "run-6", "status": "done", "spec": {}})
+    (directory / "state" / "w.json").write_text(
+        json.dumps({"schema_version": 2, "batch": "w", "runs": rows})
+    )
+    (batch,) = queued_batches(directory)
+    shown = _batch(batch)
+    assert shown["broken_launch_groups"] == ["p"]
+    assert shown["broken_launch_group_starts"] == [
+        {"launch_group": "p", "launch_group_start": 2},
+        {"launch_group": "p", "launch_group_start": 4},
+        {"launch_group": "p", "launch_group_start": None},
+    ]

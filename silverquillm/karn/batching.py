@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -21,7 +22,7 @@ from silverquillm.queue_state import SchedulerLock, _write_atomically
 
 from . import provenance
 from .cooldowns import held_until
-from .definition import KarnError
+from .definition import KarnError, read_regular, strict_json
 from .execution import NATIVE_TELEMETRY, host_max_live_runs, host_model_server, run_benchmark
 from .grader import DEFAULT_GRADING_TIMEOUT
 from .login import LOGIN_PLUGINS, LoginInUseError
@@ -146,20 +147,35 @@ def match_slots(choices: list[list[str]]) -> list[str] | None:
     return plan
 
 
-def spec_login_plugin(spec: dict, bench_root: Path) -> str | None:
-    """The login pool a run spec's candidate uses, read from its built Construct Definition
-    without inspecting the image; None when it cannot be told."""
-    build = Path(spec["build_output"])
-    if not build.is_absolute():
-        build = bench_root / build
+# A Launch Group member whose model neither its worker nor its build has told: it reserves
+# no slot, rather than standing for every model.
+UNKNOWN_MODEL = object()
+
+
+def spec_definition_facts(spec: dict, bench_root: Path) -> tuple[str, str | None] | None:
+    """The login pool and model a run spec's candidate uses, read from its built Construct
+    Definition as metadata only (no image is inspected), or None when they cannot be told.
+
+    The lookup is optional, so any failure means unknown: the file is read only if it is a
+    regular file of bounded size, without blocking, and every field is checked.
+    """
     try:
-        document = json.loads(
-            (build / "constructs" / spec["construct"] / "definition.json").read_text()
-        )
-        ids = [plugin["id"] for plugin in document["runtime"]["plugins"]]
-    except (OSError, ValueError, KeyError, TypeError):
+        construct = spec["construct"]
+        if not isinstance(construct, str) or "/" in construct or construct.startswith("."):
+            return None
+        build = Path(spec["build_output"])
+        if not build.is_absolute():
+            build = bench_root / build
+        document = strict_json(read_regular(build / "constructs" / construct / "definition.json"))
+        runtime = document["runtime"]
+        ids = [plugin["id"] for plugin in runtime["plugins"]]
+        if len(ids) != 1 or not isinstance(ids[0], str) or ids[0] not in LOGIN_PLUGINS:
+            return None
+        environment = runtime.get("environment")
+        model = environment.get("CONSTRUCT_MODEL") if isinstance(environment, dict) else None
+        return ids[0], model if isinstance(model, str) and model else None
+    except Exception:  # noqa: BLE001 - optional metadata: a damaged build only means unknown
         return None
-    return ids[0] if len(ids) == 1 and ids[0] in LOGIN_PLUGINS else None
 
 
 def group_key(batch: dict, index: int, members: list[int]) -> tuple:
@@ -1041,10 +1057,14 @@ class KarnScheduler:
                 return False
             directory = logins_root(self.options["state_root"]) / plugin / slot
             models = deferred_models.get(name)
-            # A Launch Group could take the slot when any of its members could.
+            if not isinstance(models, tuple):
+                return held_until(directory, model=models) is None
+            # A Launch Group could take the slot when any member whose model is known could;
+            # a member of unknown model reserves nothing.
             return any(
                 held_until(directory, model=model) is None
-                for model in (models if isinstance(models, tuple) else (models,))
+                for model in models
+                if model is not UNKNOWN_MODEL
             )
 
         def current_key(name):
@@ -1110,13 +1130,14 @@ class KarnScheduler:
                 for row in state["runs"]
             )
 
-        def has_room(need):
-            """Whether the host's ``max_live_runs`` leaves ``need`` places now."""
+        def remaining_places():
+            """The places ``max_live_runs`` leaves now: unlimited without a cap, none when the
+            host configuration cannot be read (dispatch reports it)."""
             try:
                 cap = self.live_run_cap()
             except Exception:  # noqa: BLE001 - dispatch reports it; never escape the loop
-                return False
-            return cap is None or cap - self._host_live_runs(live_runs()) >= need
+                return 0
+            return math.inf if cap is None else cap - self._host_live_runs(live_runs())
 
         def retry_claimable(*, retry_dead_workers=False, at_idle=False):
             """Move each deferred entry that could start now to ``retrying``; True if any moved.
@@ -1125,8 +1146,10 @@ class KarnScheduler:
             unchanged deferral, so a refusal that would repeat ends the pass instead of looping.
             """
             moved = False
-            # One nvidia-smi reading per pass, however many entries wait for a GPU Slot.
+            # One nvidia-smi reading per pass, however many entries wait for a GPU Slot, and one
+            # reading of the host's places per scan, however many groups wait for them.
             gpu_claimable = None
+            places = None
             for name, plugin in list(deferred.items()):
                 plan = None
                 if plugin is None:
@@ -1147,7 +1170,9 @@ class KarnScheduler:
                     slots = deferred_slots.get(name)
                     if isinstance(models, tuple):
                         plan = assign_slots(name, pool, plugin, models, slots)
-                        claimable = plan is not None and has_room(len(models))
+                        if plan is not None and places is None:
+                            places = remaining_places()
+                        claimable = plan is not None and places >= len(models)
                         if claimable:
                             group_plans[name] = (deferred_keys.get(name), plan)
                         elif len(enrolled(plugin, slots)) < len(models):
@@ -1177,7 +1202,9 @@ class KarnScheduler:
             choices = [
                 [
                     slot
-                    for slot in pool.claimable_slots(model=model, slots=slots)
+                    for slot in pool.claimable_slots(
+                        model=None if model is UNKNOWN_MODEL else model, slots=slots
+                    )
                     if not queued_first(name, plugin, f"{plugin}/{slot}")
                 ]
                 for model in models
@@ -1435,21 +1462,38 @@ class KarnScheduler:
             if code not in self.refused_groups:
                 self.refused_groups.append(code)
 
+        def member_models(name, batch, members, key, reported=()):
+            """Each member's model: what its worker reported, else what this group's earlier
+            deferral knew for the same submission, else its build's Construct Definition, else
+            unknown."""
+            previous = deferred_models.get(name)
+            if deferred_keys.get(name) != key or not isinstance(previous, tuple):
+                previous = (UNKNOWN_MODEL,) * len(members)
+            models = []
+            for position, index in enumerate(members):
+                model = reported[position] if position < len(reported) else None
+                if model is None and previous[position] is not UNKNOWN_MODEL:
+                    model = previous[position]
+                if model is None:
+                    facts = spec_definition_facts(batch["runs"][index], self.options["bench_root"])
+                    model = facts[1] if facts is not None else UNKNOWN_MODEL
+                models.append(model)
+            return tuple(models)
+
         def hold_for_room(name, batch, members, key):
             """Defer a group that fits ``max_live_runs`` but not the places left now: it keeps
             its place in queue order for the slots it could take while later Batches go on."""
-            plugins = {
-                spec_login_plugin(batch["runs"][i], self.options["bench_root"]) for i in members
-            }
+            facts = [
+                spec_definition_facts(batch["runs"][i], self.options["bench_root"]) for i in members
+            ]
+            plugins = {fact[0] if fact is not None else None for fact in facts}
             plugin = plugins.pop() if len(plugins) == 1 else None
             if plugin is None:
                 return  # its pool cannot be told before a worker loads it: nothing to reserve
-            previous = deferred_models.get(name)
-            if deferred_keys.get(name) != key or not isinstance(previous, tuple):
-                previous = (None,) * len(members)
+            models = member_models(name, batch, members, key)
             deferred[name] = plugin
             deferred_need[name] = len(members)
-            deferred_models[name] = previous
+            deferred_models[name] = models
             deferred_slots[name] = slot_names(batch)
             deferred_keys[name] = key
 
@@ -1519,8 +1563,13 @@ class KarnScheduler:
                         deferred_need[job["name"]] = len(group["members"]) if group else 1
                         # A refusal for a closed dispatch is no pool's fault: retry on the timer.
                         deferred_models[job["name"]] = (
-                            tuple(member.get("model") for member in group["jobs"])
-                            + (None,) * (len(group["members"]) - len(group["jobs"]))
+                            member_models(
+                                job["name"],
+                                group["batch"],
+                                group["members"],
+                                group["key"],
+                                [member.get("model") for member in group["jobs"]],
+                            )
                             if group is not None
                             else job.get("model")
                         )

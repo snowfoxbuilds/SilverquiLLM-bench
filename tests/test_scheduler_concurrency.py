@@ -37,6 +37,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CLAUDE = "karn-claude-login"
 CODEX = "karn-codex-login"
 FABLE = "claude-fable-5-2"
+# The model every other fixture entry runs: a run always names its model, as runs do.
+OPUS = "claude-opus-5-5"
 # Entries whose benchmark is "gpu" stand for model-server runs on two GPU Slots, and those
 # whose benchmark is "relay" for Anthropic-engine runs on two relay slots.
 GPU_SLOTS = ("0", "1")
@@ -105,7 +107,7 @@ def _execute(**kwargs):
                 time.sleep(0.5)
             pool = LoginPool.of(state, plugin)
             # As the runner does, a refusal names the run's model for the scheduler.
-            model = FABLE if name.startswith("fable") else None
+            model = FABLE if name.startswith("fable") else OPUS
             try:
                 login = pool.ref(
                     pool.acquire(
@@ -122,7 +124,7 @@ def _execute(**kwargs):
             kwargs["on_login_selected"](login)
         except LoginPoolBusyError as error:
             # As the runner does, a refusal of the selected login names the run's model.
-            error.model = FABLE if name.startswith("fable") else None
+            error.model = FABLE if name.startswith("fable") else OPUS
             raise
         if name == "prelaunch":
             (state / "prelaunch.claimed").touch()
@@ -2079,3 +2081,123 @@ def test_an_invalid_edit_to_a_waiting_batch_is_reported_once(tmp_path):
     finally:
         thread.join(60)
     assert result["count"] == 2
+
+
+def _declare(directory, models, plugin=CLAUDE):
+    """Built Construct Definitions naming each entry's login plugin and model."""
+    for name, model in models.items():
+        path = directory / "constructs" / name / "definition.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        environment = {"CONSTRUCT_MODEL": model} if model else {}
+        path.write_text(
+            json.dumps({"runtime": {"plugins": [{"id": plugin}], "environment": environment}})
+        )
+
+
+def test_a_cooled_group_reserves_no_slot_its_members_models_cannot_use(tmp_path):
+    # Both members are Fable and both of the group's slots are closed to Fable: the group's
+    # unprobed partner is known from its build, so the group holds no claim on slot-1 and a
+    # non-Fable entry restricted to slot-1 starts.
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    pool = _enroll(state, 3)
+    for slot in ("slot-1", "slot-2"):
+        _fable_cooldown(pool, slot)
+    _declare(directory, {"fable-a": FABLE, "fable-b": FABLE})
+    _batch(directory, ["fable-a", "fable-b"], slots=[1, 2], groups=["pair", "pair"])
+    _batch(directory, ["opus-single"], batch="b", slots=[1])
+    (state / "opus-single.release").touch()
+    with _running(directory, state):
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "1"
+    assert (state / "opus-single.started").read_text() == f"{CLAUDE}/slot-1"
+    assert _rows(directory) == []
+
+
+def _waiting_for_places(state, directory):
+    """Two Claude slots and slot-1 closed to Fable, with one host place left of two."""
+    pool = _enroll(state, 3)
+    _fable_cooldown(pool, "slot-1")
+    (state / "max-live-runs").write_text("2")
+    (state / "containers").write_text("1")
+
+
+def test_a_group_waiting_for_places_reserves_only_slots_its_members_could_use(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _waiting_for_places(state, directory)
+    _declare(directory, {"fable-a": FABLE, "fable-b": FABLE})
+    _batch(directory, ["fable-a", "fable-b"], groups=["pair", "pair"])
+    _batch(directory, ["opus-single"], batch="b", slots=[1])
+    (state / "opus-single.release").touch()
+    with _running(directory, state):
+        _wait_file(state / "count")
+    assert (state / "opus-single.started").read_text() == f"{CLAUDE}/slot-1"
+    assert _rows(directory) == []
+
+
+def test_a_mixed_model_group_keeps_its_claim_and_starts_when_places_return(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _waiting_for_places(state, directory)
+    _declare(directory, {"opus-a": "claude-opus-5-5", "fable-b": FABLE})
+    _batch(directory, ["opus-a", "fable-b"], groups=["pair", "pair"])
+    _batch(directory, ["opus-single"], batch="b", slots=[1])
+    with _running(directory, state):
+        _wait_file(state / "count")
+    # The Opus member could take slot-1, so the group, queued first, keeps it.
+    assert (state / "count").read_text() == "0"
+    assert not (state / "opus-single.started").exists()
+    (state / "count").unlink()
+    (state / "containers").write_text("0")
+    for name in ("opus-a", "fable-b", "opus-single"):
+        (state / (name + ".release")).touch()
+    with _running(directory, state):
+        _wait_file(state / "count")
+    assert [row["status"] for row in _rows(directory)] == ["done", "done"]
+    assert (state / "fable-b.started").read_text() != f"{CLAUDE}/slot-1"
+
+
+@pytest.mark.parametrize("damage", ["missing", "malformed", "unhashable_id", "fifo"])
+def test_a_damaged_definition_only_costs_a_waiting_group_its_reservation(tmp_path, damage):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    _enroll(state, 1, CODEX)
+    (state / "max-live-runs").write_text("2")
+    (state / "containers").write_text("1")
+    for name in ("left", "right"):
+        path = directory / "constructs" / name / "definition.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if damage == "malformed":
+            path.write_text('{"runtime": {"plugins": [{"id": ')
+        elif damage == "unhashable_id":
+            path.write_text(json.dumps({"runtime": {"plugins": [{"id": ["karn-claude-login"]}]}}))
+        elif damage == "fifo":
+            os.mkfifo(path)
+    _batch(directory, ["left", "right"], groups=["pair", "pair"])
+    _batch(directory, ["single"], CODEX, batch="b")
+    (state / "single.release").touch()
+    with _running(directory, state):
+        _wait_file(state / "count", timeout=30)
+    # The unrelated run finished, nothing was interrupted, and the group still waits.
+    assert (state / "count").read_text() == "1"
+    assert not (state / "interrupted").exists()
+    assert _rows(directory) == []
+
+
+def test_the_definition_lookup_reads_only_checked_metadata(tmp_path):
+    from silverquillm.karn.batching import spec_definition_facts
+
+    def facts(document=None, construct="c"):
+        path = tmp_path / "constructs" / "c" / "definition.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(document if isinstance(document, str) else json.dumps(document))
+        return spec_definition_facts(
+            {"build_output": str(tmp_path), "construct": construct}, tmp_path
+        )
+
+    runtime = {"plugins": [{"id": CLAUDE}], "environment": {"CONSTRUCT_MODEL": FABLE}}
+    assert facts({"runtime": runtime}) == (CLAUDE, FABLE)
+    assert facts({"runtime": {"plugins": [{"id": CLAUDE}]}}) == (CLAUDE, None)
+    assert facts({"runtime": {"plugins": [{"id": {"a": 1}}]}}) is None
+    assert facts({"runtime": {"plugins": [{"id": "other-plugin"}]}}) is None
+    assert facts({"runtime": []}) is None
+    assert facts('{"runtime": 1, "runtime": 2}') is None
+    assert facts({"runtime": runtime}, construct="../c") is None
