@@ -56,12 +56,20 @@ def running_run_containers() -> tuple[list, str | None]:
     return run_containers(docker_runner(LIVE_COUNT_DOCKER_TIMEOUT), running_only=True)
 
 
+# ``slot-N`` must fit a Login Pool slot name's 64 characters: N has at most 59 digits.
+MAX_SLOT_NUMBER = 10**59 - 1
+
+
 def _valid_slots(slots) -> bool:
-    """A Batch's ``slots``: distinct slot numbers, each naming ``slot-N`` of a run's pool."""
+    """A Batch's ``slots``: distinct slot numbers, each naming ``slot-N`` of a run's pool.
+
+    TOML integers have no size limit here, so the bound is an integer comparison made before
+    any number is turned into text.
+    """
     return (
         isinstance(slots, list)
         and bool(slots)
-        and all(type(slot) is int and slot >= 1 for slot in slots)
+        and all(type(slot) is int and 1 <= slot <= MAX_SLOT_NUMBER for slot in slots)
         and len(set(slots)) == len(slots)
     )
 
@@ -939,6 +947,9 @@ class KarnScheduler:
         # Entries whose pool freed up, until dispatch reaches them: they keep their place in
         # queue order, so an entry of a later Batch probing meanwhile cannot take the slot.
         retrying = {}
+        # Deferred entries whose Batch's restriction was edited since they were refused: they
+        # are reconsidered at their place in queue order instead of waiting for capacity.
+        reconsider = set()
         count = 0
         interrupted = None
         draining = False
@@ -959,6 +970,22 @@ class KarnScheduler:
                 held_until(directory, model=model) is None
                 for model in (models if isinstance(models, tuple) else (models,))
             )
+
+        def refresh_restrictions():
+            """Re-read each deferred login entry's Batch: an edit to ``slots`` applies to runs
+            not yet started, so a changed restriction replaces the one it was refused under."""
+            for name, pool in deferred.items():
+                if pool in (None, "unpooled", MODEL_SERVER_POOL, ANTHROPIC_RELAY_POOL):
+                    continue
+                try:
+                    batch = load_batch(self.directory / (name + ".toml"))
+                except (KarnError, OSError):
+                    continue  # dispatch reports a Batch it cannot read
+                if batch is not None and slot_names(batch) != deferred_slots.get(name):
+                    deferred_slots[name] = slot_names(batch)
+                    # A Launch Group's slot assignment was made under the old restriction.
+                    group_plans.pop(name, None)
+                    reconsider.add(name)
 
         def queued_before(name, other):
             order = queue_order((name, other), ledger)
@@ -1021,6 +1048,7 @@ class KarnScheduler:
                         )
                 if claimable:
                     retrying[name] = deferred.pop(name)
+                    reconsider.discard(name)
 
         def enrolled(plugin, slots):
             names = enrolled_slots(logins_root(self.options["state_root"]) / plugin, plugin)
@@ -1290,6 +1318,8 @@ class KarnScheduler:
                     elif kind == "launch" and job["group"] is not None:
                         group_launch(job)
                     elif kind == "selected":
+                        # Queue order is judged on the restrictions the Batches hold now.
+                        refresh_restrictions()
                         job["login"] = value
                         if "gpu_slot" in job:
                             plugin = MODEL_SERVER_POOL
@@ -1441,10 +1471,15 @@ class KarnScheduler:
             recorded = {entry["batch"] for entry in ledger} | set(states)
             # A file that appeared since the sync is recorded by the next one.
             names = {path.stem for path in self.directory.glob("*.toml")} & recorded | set(states)
+            refresh_restrictions()
             for name in queue_order(names, ledger):
                 path = self.directory / (name + ".toml")
                 if path.stem in deferred:
-                    continue
+                    if path.stem not in reconsider:
+                        continue
+                    # Its restriction changed: it is tried again before any later Batch.
+                    del deferred[path.stem]
+                    reconsider.discard(path.stem)
                 # Reached in queue order: it starts now, or has nothing to start.
                 retrying.pop(name, None)
                 try:

@@ -1657,3 +1657,88 @@ def test_a_launch_group_larger_than_max_live_runs_is_refused_and_the_queue_goes_
     ]
     assert _rows(directory, "b")[0]["status"] == "done"
     assert _attempts(state, "left") == 0
+
+
+@pytest.mark.parametrize("edited, eligible", [("slots=[3]\n", "slot-3"), ("", "slot-0")])
+def test_editing_a_waiting_batchs_slots_applies_to_its_unstarted_entry(tmp_path, edited, eligible):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 4)
+    _batch(directory, ["first", "second"], slots=[2])
+    with _running(directory, state):
+        _wait_file(state / "first.started")
+        assert (state / "first.started").read_text() == f"{CLAUDE}/slot-2"
+        _wait_file(state / "second.attempts")
+        time.sleep(1)
+        # An unchanged restriction that stays blocked spawns no worker on later polls.
+        assert _attempts(state, "second") == 1
+        path = directory / "a.toml"
+        _publish(path, path.read_text().replace("slots=[2]\n", edited))
+        _wait_file(state / "second.started")
+        # The run that started under the old restriction keeps its slot.
+        assert (state / "second.started").read_text() == f"{CLAUDE}/{eligible}"
+        assert not (state / "first.released").exists()
+        assert _attempts(state, "second") == 2
+        for name in ("first", "second"):
+            (state / (name + ".release")).touch()
+        (state / "first.grade").touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "2"
+
+
+def test_a_batch_naming_an_unrepresentable_slot_is_refused_and_interrupts_nothing(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 1)
+    _batch(directory, ["first"])
+    with _running(directory, state):
+        _wait_file(state / "first.started")
+        _batch(directory, ["oversized"], batch="b", slots=[10**59])
+        time.sleep(1)
+        assert not (state / "first.released").exists()
+        (state / "first.release").touch()
+        (state / "first.grade").touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "1"
+    assert read_state(directory / "state/a.json", "a")["runs"][0]["status"] == "done"
+    assert not (state / "oversized.attempts").exists()
+    assert not (directory / "state/b.json").exists()
+
+
+def test_a_restricted_entry_on_an_empty_pool_waits_until_a_named_slot_is_enrolled(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    LoginPool.of(state, CLAUDE)
+    _batch(directory, ["restricted"], slots=[3])
+    with _running(directory, state):
+        _wait_file(state / "error")
+    assert (state / "error").read_text() == f"login_slots_not_enrolled:{CLAUDE}"
+    assert read_state(directory / "state/a.json", "a")["runs"] == []
+    (state / "error").unlink()
+    _enroll(state, 4)
+    (state / "restricted.release").touch()
+    with _running(directory, state):
+        _wait_file(state / "count")
+    assert (state / "restricted.started").read_text() == f"{CLAUDE}/slot-3"
+
+
+def test_editing_a_waiting_launch_groups_slots_starts_it_on_the_new_slots(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 4)
+    _batch(directory, ["first", "left", "right"], slots=[1, 2], groups=[None, "pair", "pair"])
+    with _running(directory, state):
+        _wait_file(state / "first.started")
+        assert (state / "first.started").read_text() == f"{CLAUDE}/slot-1"
+        _wait_file(state / "right.attempts")
+        time.sleep(1)
+        # One of its two slots is taken: the group waits, and does not churn.
+        assert _attempts(state, "left") == 1 and _attempts(state, "right") == 1
+        path = directory / "a.toml"
+        _publish(path, path.read_text().replace("slots=[1, 2]\n", "slots=[2, 3]\n"))
+        _wait_file(state / "left.started")
+        _wait_file(state / "right.started")
+        assert (state / "left.started").read_text() == f"{CLAUDE}/slot-2"
+        assert (state / "right.started").read_text() == f"{CLAUDE}/slot-3"
+        assert not (state / "first.released").exists()
+        for name in ("first", "left", "right"):
+            (state / (name + ".release")).touch()
+        (state / "first.grade").touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "3"

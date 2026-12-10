@@ -1058,10 +1058,14 @@ def test_a_run_spec_cannot_name_a_login(tmp_path):
         ("[true]", False),
         ("[1.0]", False),
         ("3", False),
+        # The last number whose slot-N fits a 64-character slot name, and the first that not.
+        (f"[{10**59 - 1}]", True),
+        (f"[{10**59}]", False),
     ],
 )
 def test_a_batch_may_name_the_login_slots_its_runs_take(tmp_path, slots, valid):
     from silverquillm.karn.batching import load_batch, slot_names
+    from silverquillm.karn.login_pool import SLOT_NAME
 
     path = tmp_path / "slots.toml"
     path.write_text(
@@ -1069,7 +1073,9 @@ def test_a_batch_may_name_the_login_slots_its_runs_take(tmp_path, slots, valid):
         '[[runs]]\nbuild_output="b"\nconstruct="bare"\nbenchmark="example"\n'
     )
     if valid:
-        assert slot_names(load_batch(path)) == tuple(f"slot-{n}" for n in json.loads(slots))
+        names = slot_names(load_batch(path))
+        assert names == tuple(f"slot-{n}" for n in json.loads(slots))
+        assert all(SLOT_NAME.fullmatch(name) for name in names)
     else:
         with pytest.raises(KarnError, match="^invalid_batch_slots:slots.toml$"):
             load_batch(path)

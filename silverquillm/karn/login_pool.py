@@ -413,15 +413,16 @@ class LoginPool:
 
         while True:
             names = self.enrolled()
-            if not names:
-                raise LoginPoolUnavailableError("login_pool_empty:" + self.plugin_id)
             if slots is not None:
+                # Checked on an empty pool too, so the refusal names the slots asked for.
                 for name in slots:
                     if name not in names:
                         skip(name, KarnError("login_slot_not_enrolled"))
                 names = [name for name in names if name in slots]
                 if not names:
                     raise LoginPoolUnavailableError("login_slots_not_enrolled:" + self.plugin_id)
+            elif not names:
+                raise LoginPoolUnavailableError("login_pool_empty:" + self.plugin_id)
             busy = cooling = blocked = damaged_logins = 0
             # Every lock taken while choosing is released here unless handed to ``hold``.
             with contextlib.ExitStack() as candidates:
