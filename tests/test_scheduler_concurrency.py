@@ -81,6 +81,9 @@ def _execute(**kwargs):
     _publish(attempts, (attempts.read_text() if attempts.exists() else "") + "attempt\n")
     if name == "broken":
         raise KarnError("fixture_prelaunch")
+    if name == "die":
+        # An unexplained worker exit before the run selects a login.
+        os._exit(7)
     with contextlib.ExitStack() as held:
         login = None
         started = None
@@ -1742,3 +1745,252 @@ def test_editing_a_waiting_launch_groups_slots_starts_it_on_the_new_slots(tmp_pa
         (state / "first.grade").touch()
         _wait_file(state / "count")
     assert (state / "count").read_text() == "3"
+
+
+def _declare_pool(directory, names, plugin=CLAUDE):
+    """Built Construct Definitions naming each entry's login plugin, as a real build has."""
+    for name in names:
+        path = directory / "constructs" / name / "definition.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"runtime": {"plugins": [{"id": plugin}]}}))
+
+
+def test_a_waiting_group_whose_slots_are_edited_starts_only_on_the_new_slots(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    pool = _enroll(state, 5)
+    _batch(directory, ["left", "right"], slots=[1, 2], groups=["pair", "pair"])
+    _keeper(directory, state)
+    with contextlib.ExitStack() as held:
+        # Both of the group's slots stay busy throughout.
+        pool.acquire(held, wait=False, slots=["slot-1"])
+        pool.acquire(held, wait=False, slots=["slot-2"])
+        with _running(directory, state):
+            _wait_file(state / "left.attempts")
+            time.sleep(0.6)
+            path = directory / "a.toml"
+            _publish(path, path.read_text().replace("slots=[1, 2]\n", "slots=[3, 4]\n"))
+            _wait_file(state / "left.started")
+            _wait_file(state / "right.started")
+            assert (state / "left.started").read_text() == f"{CLAUDE}/slot-3"
+            assert (state / "right.started").read_text() == f"{CLAUDE}/slot-4"
+            for name in ("left", "right", "keeper"):
+                (state / (name + ".release")).touch()
+            _wait_file(state / "count")
+
+
+def test_a_waiting_group_edited_into_other_entries_starts_those_entries(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    pool = _enroll(state, 2)
+    _batch(directory, ["left", "right"], groups=["pair", "pair"])
+    _keeper(directory, state)
+    with contextlib.ExitStack() as held:
+        pool.acquire(held, wait=False, slots=["slot-1"])
+        with _running(directory, state):
+            _wait_file(state / "right.attempts")
+            time.sleep(0.6)
+            # Other candidates, and a group of one entry fewer: the edit replaces them.
+            entry = f'[[runs]]\nbuild_output={json.dumps(str(directory))}\nbenchmark="{CLAUDE}"\n'
+            _publish(directory / "a.toml", 'format="karn-v5"\n' + entry + 'construct="solo"\n')
+            _wait_file(state / "solo.started")
+            assert (state / "solo.started").read_text() == f"{CLAUDE}/slot-0"
+            for name in ("solo", "keeper"):
+                (state / (name + ".release")).touch()
+            _wait_file(state / "count")
+    assert not (state / "left.started").exists() and not (state / "right.started").exists()
+    assert [row["spec"]["construct"] for row in _rows(directory)] == ["solo"]
+
+
+def test_a_group_spanning_a_started_entry_stays_pending_and_other_batches_go_on(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    # Restart with the cursor inside the group: entry 0 ran before the label was added.
+    _batch(directory, ["first", "second"], groups=["pair", "pair"])
+    _batch(directory, ["other"], batch="b")
+    done = {
+        "index": 0,
+        "run_id": "r0",
+        "spec": {"build_output": str(directory), "construct": "first", "benchmark": CLAUDE},
+        "status": "done",
+        "execution_status": "completed",
+    }
+    (directory / "state").mkdir()
+    (directory / "state/a.json").write_text(
+        json.dumps({"schema_version": 2, "batch": "a", "runs": [done]})
+    )
+    (state / "other.release").touch()
+    with _running(directory, state):
+        _wait_file(state / "error")
+    assert (state / "error").read_text() == "launch_group_spans_started_entries:a:pair"
+    assert _rows(directory) == [done]
+    assert not (state / "second.attempts").exists()
+    assert _rows(directory, "b")[0]["status"] == "done"
+
+
+def _in_process(directory, state, **extra):
+    """A scheduler in this process whose capacity poll never comes in time to matter."""
+    return make_scheduler(directory, state, slot_poll_seconds=60, **extra)
+
+
+@pytest.mark.parametrize("mode", ["once", "serve"])
+def test_a_lone_group_that_fits_in_another_order_starts_without_waiting_for_a_poll(tmp_path, mode):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    pool = _enroll(state, 2)
+    _fable_cooldown(pool, "slot-1")
+    _batch(directory, ["opus", "fable-b"], groups=["pair", "pair"])
+    for name in ("opus", "fable-b"):
+        (state / (name + ".release")).touch()
+    scheduler = _in_process(directory, state)
+    started = time.monotonic()
+    if mode == "once":
+        assert scheduler.run_until_idle() == 2
+    else:
+
+        class Served(Exception):
+            pass
+
+        def stop(_seconds):
+            raise Served
+
+        scheduler._pause = stop
+        with pytest.raises(Served):
+            scheduler.serve()
+    assert time.monotonic() - started < 30
+    assert [row["status"] for row in _rows(directory)] == ["done", "done"]
+    assert (state / "fable-b.started").read_text() == f"{CLAUDE}/slot-0"
+
+
+def test_a_group_that_cannot_fit_ends_a_one_shot_pass_promptly_with_its_logins_free(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    pool = _enroll(state, 2)
+    _fable_cooldown(pool, "slot-1")
+    _batch(directory, ["fable-left", "fable-right"], groups=["pair", "pair"])
+    started = time.monotonic()
+    assert _in_process(directory, state).run_until_idle() == 0
+    assert time.monotonic() - started < 30
+    assert _attempts(state, "fable-left") == 1
+    assert _rows(directory) == []
+    with contextlib.ExitStack() as held:
+        assert {pool.acquire(held, wait=False).name for _ in range(2)} == {"slot-0", "slot-1"}
+
+
+def test_a_later_group_matches_around_the_slots_an_earlier_group_waits_for(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    pool = _enroll(state, 5)
+    _batch(directory, ["a-left", "a-right"], slots=[1, 2], groups=["a", "a"])
+    _batch(directory, ["b-left", "b-right"], batch="b", slots=[2, 3, 4], groups=["b", "b"])
+    with contextlib.ExitStack() as held:
+        pool.acquire(held, wait=False, slots=["slot-1"])
+        with _running(directory, state):
+            _wait_file(state / "b-left.started")
+            _wait_file(state / "b-right.started")
+            # Slot 2 stays reserved for the earlier group, which stays blocked.
+            assert (state / "b-left.started").read_text() == f"{CLAUDE}/slot-3"
+            assert (state / "b-right.started").read_text() == f"{CLAUDE}/slot-4"
+            assert not (state / "a-left.started").exists()
+            held.close()
+            _wait_file(state / "a-left.started")
+            _wait_file(state / "a-right.started")
+            for name in ("a-left", "a-right", "b-left", "b-right"):
+                (state / (name + ".release")).touch()
+            _wait_file(state / "count")
+    assert (state / "count").read_text() == "4"
+
+
+def test_slot_matching_is_lowest_in_entry_order_and_refuses_a_large_misfit_fast():
+    from silverquillm.karn.batching import match_slots
+
+    assert match_slots([["s1", "s2"], ["s1"]]) == ["s2", "s1"]
+    assert match_slots([["s1", "s2"], ["s1", "s2"]]) == ["s1", "s2"]
+    assert match_slots([["s1"], ["s1"]]) is None
+    slots = [f"slot-{n}" for n in range(10)]
+    started = time.perf_counter()
+    assert match_slots([list(slots) for _ in range(11)]) is None
+    assert time.perf_counter() - started < 0.1
+
+
+def test_a_group_waiting_for_host_places_lets_a_later_batch_use_one(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    _enroll(state, 1, CODEX)
+    state.mkdir(exist_ok=True)
+    (state / "max-live-runs").write_text("2")
+    (state / "containers").write_text("1")
+    _declare_pool(directory, ["left", "right"])
+    _batch(directory, ["left", "right"], groups=["pair", "pair"])
+    _batch(directory, ["single"], CODEX, batch="b")
+    with _running(directory, state):
+        # One place left: the pair waits for two, the Codex single takes the one.
+        _wait_file(state / "single.started")
+        assert not (state / "left.attempts").exists()
+        (state / "containers").write_text("0")
+        (state / "single.release").touch()
+        _wait_file(state / "left.started")
+        _wait_file(state / "right.started")
+        for name in ("left", "right"):
+            (state / (name + ".release")).touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "3"
+
+
+@pytest.mark.parametrize("host, outcome", [("2", "count"), ("invalid", "error")])
+def test_a_full_or_unreadable_host_starts_neither_a_group_nor_a_later_entry(
+    tmp_path, host, outcome
+):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 3)
+    state.mkdir(exist_ok=True)
+    (state / "max-live-runs").write_text("2" if host == "2" else "invalid")
+    (state / "containers").write_text("2")
+    _batch(directory, ["left", "right"], groups=["pair", "pair"])
+    _batch(directory, ["later"], batch="b")
+    with _running(directory, state):
+        _wait_file(state / outcome)
+    assert not (state / "left.attempts").exists() and not (state / "later.attempts").exists()
+    if outcome == "error":
+        assert (state / "error").read_text().startswith("max_live_runs unreadable")
+
+
+@pytest.mark.parametrize("pool_kind", ["login", "gpu", "relay"])
+def test_a_group_refused_by_a_busy_pool_it_cannot_use_fails_and_the_batch_goes_on(
+    tmp_path, pool_kind
+):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 1)
+    with contextlib.ExitStack() as held:
+        if pool_kind == "login":
+            # A Claude member and a Codex member, the Codex pool busy.
+            _enroll(state, 1, CODEX).acquire(held, wait=False)
+            plugins, error = [CLAUDE, CODEX, CLAUDE], "launch_group_mixed_pools"
+        elif pool_kind == "gpu":
+            for _ in GPU_SLOTS:
+                held.callback(claim_gpu_slot(gpu_slots(state, GPU_SLOTS), _no_gpus).release)
+            plugins, error = ["gpu", "gpu", CLAUDE], "launch_group_requires_login_pool"
+        else:
+            for _ in range(RELAY_SLOTS):
+                held.callback(claim_relay_slot(state, RELAY_SLOTS).release)
+            plugins, error = ["relay", "relay", CLAUDE], "launch_group_requires_login_pool"
+        _batch(directory, ["one", "two", "after"], plugins, groups=["g", "g", None])
+        (state / "after.release").touch()
+        with _running(directory, state):
+            _wait_file(state / "count")
+    rows = _rows(directory)
+    assert [row.get("error") for row in rows[:2]] == [error, error]
+    assert rows[2]["status"] == "done"
+
+
+def test_a_member_dying_before_launch_fails_its_group_and_releases_its_partner(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    pool = _enroll(state, 2)
+    _batch(directory, ["holder", "die", "after"], groups=["pair", "pair", None])
+    (state / "after.release").touch()
+    with _running(directory, state):
+        _wait_file(state / "count")
+    rows = _rows(directory)
+    assert [(row["status"], row.get("error")) for row in rows] == [
+        ("failed", "launch_group_member_failed"),
+        ("failed", "worker_exited_before_launch"),
+        ("done", None),
+    ]
+    assert not (state / "holder.started").exists()
+    with contextlib.ExitStack() as held:
+        assert {pool.acquire(held, wait=False).name for _ in range(2)} == {"slot-0", "slot-1"}

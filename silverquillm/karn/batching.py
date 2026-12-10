@@ -113,6 +113,62 @@ def launch_group_members(batch: dict, index: int) -> list[int]:
     raise IndexError(index)
 
 
+def match_slots(choices: list[list[str]]) -> list[str] | None:
+    """A different slot for each member from its own ``choices`` (each in slot order), or None.
+
+    Each member in entry order takes the lowest of its choices that still leaves every later
+    member a slot, judged by bipartite matching with augmenting paths: polynomial in members
+    and slots, so a large group that cannot fit is refused at once.
+    """
+
+    def fits(start: int, taken: frozenset[str]) -> bool:
+        holder: dict[str, int] = {}
+
+        def augment(member: int, seen: set[str]) -> bool:
+            for slot in choices[member]:
+                if slot in taken or slot in seen:
+                    continue
+                seen.add(slot)
+                if slot not in holder or augment(holder[slot], seen):
+                    holder[slot] = member
+                    return True
+            return False
+
+        return all(augment(member, set()) for member in range(start, len(choices)))
+
+    if not fits(0, frozenset()):
+        return None
+    plan: list[str] = []
+    for member, options in enumerate(choices):
+        plan.append(
+            next(s for s in options if s not in plan and fits(member + 1, frozenset(plan + [s])))
+        )
+    return plan
+
+
+def spec_login_plugin(spec: dict, bench_root: Path) -> str | None:
+    """The login pool a run spec's candidate uses, read from its built Construct Definition
+    without inspecting the image; None when it cannot be told."""
+    build = Path(spec["build_output"])
+    if not build.is_absolute():
+        build = bench_root / build
+    try:
+        document = json.loads(
+            (build / "constructs" / spec["construct"] / "definition.json").read_text()
+        )
+        ids = [plugin["id"] for plugin in document["runtime"]["plugins"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return ids[0] if len(ids) == 1 and ids[0] in LOGIN_PLUGINS else None
+
+
+def group_key(batch: dict, index: int, members: list[int]) -> tuple:
+    """What a deferral or a slot assignment was made for: the cursor, the specs of the
+    entries it starts and the Batch's slots. Any edit to these makes it stale."""
+    specs = tuple(json.dumps(batch["runs"][i], sort_keys=True, default=str) for i in members)
+    return index, specs, slot_names(batch)
+
+
 def slot_names(batch: dict) -> tuple[str, ...] | None:
     """The login slots a Batch's runs may take, as their pool names them; None for any slot."""
     slots = batch.get("slots")
@@ -749,15 +805,21 @@ class KarnScheduler:
             return len(own)
         return len(own | {container.run_id for container in containers if container.running})
 
-    def _under_live_run_cap(self, live: set[str], need: int = 1) -> bool:
-        """Whether ``need`` more runs may start beside the ``live`` run ids; each change is
-        logged once.
+    def _under_live_run_cap(self, live: set[str]) -> bool:
+        """Whether one more run may start beside the ``live`` run ids."""
+        return self._live_run_capacity(live)[0]
+
+    def _live_run_capacity(self, live: set[str]) -> tuple[bool, int | None, int | None]:
+        """One reading of the host's capacity for a dispatch pass: whether any run may start
+        beside the ``live`` run ids, the cap, and the places left (None without a cap). Each
+        change of whether runs may start is logged once.
 
         The cap counts ``live`` together with the host's running run containers, each run once;
         with no cap, Docker is not asked. An unreadable host configuration starts nothing, as a damaged
         control file pauses, and blocks dispatch so ``--once`` fails. Any ``Exception`` counts
         as unreadable: one that escaped the scheduling loop would interrupt every live run.
         """
+        cap = room = None
         try:
             cap = self.live_run_cap()
         except Exception as error:  # noqa: BLE001 - any failure to read the cap must not reach the interrupt handler
@@ -765,8 +827,10 @@ class KarnScheduler:
             self.dispatch_blocked = state
         else:
             state = None
-            if cap is not None and self._host_live_runs(live) + need > cap:
-                state = f"max_live_runs {cap} reached"
+            if cap is not None:
+                room = cap - self._host_live_runs(live)
+                if room <= 0:
+                    state = f"max_live_runs {cap} reached"
         if state != self.cap_state:
             self.cap_state = state
             if state is None:
@@ -777,7 +841,7 @@ class KarnScheduler:
                     " configuration changes",
                     state,
                 )
-        return state is None
+        return state is None, cap, room
 
     def _finish_drain(self) -> None:
         """A drain whose in-flight runs have all finished stays paused across restarts.
@@ -937,8 +1001,9 @@ class KarnScheduler:
         # The model of each deferred entry, when its worker said, for scoped Cooldowns; for a
         # Launch Group, a tuple with each member's.
         deferred_models = {}
-        # The slot each member of a retried Launch Group is to take, by Batch: an assignment
-        # under every member's own model's Cooldowns, so a group that can start does.
+        # The slot each member of a retried Launch Group is to take, by Batch, with the
+        # ``group_key`` it was made for: an assignment under every member's own model's
+        # Cooldowns and queue order, so a group that can start does.
         group_plans = {}
         # The login slots each deferred entry's Batch is restricted to, when it names some.
         deferred_slots = {}
@@ -947,9 +1012,15 @@ class KarnScheduler:
         # Entries whose pool freed up, until dispatch reaches them: they keep their place in
         # queue order, so an entry of a later Batch probing meanwhile cannot take the slot.
         retrying = {}
-        # Deferred entries whose Batch's restriction was edited since they were refused: they
-        # are reconsidered at their place in queue order instead of waiting for capacity.
+        # Deferred entries whose Batch was edited since they were refused: they are
+        # reconsidered at their place in queue order instead of waiting for capacity.
         reconsider = set()
+        # What each deferral, and each group's slot assignment, was made for (``group_key``):
+        # an edit to the cursor, the entries' specs or the slots makes it stale.
+        deferred_keys = {}
+        # The deferral each entry was last retried for when the scheduler was about to go idle,
+        # so an unchanged refusal is not retried in a loop.
+        idle_tried = {}
         count = 0
         interrupted = None
         draining = False
@@ -971,20 +1042,32 @@ class KarnScheduler:
                 for model in (models if isinstance(models, tuple) else (models,))
             )
 
-        def refresh_restrictions():
-            """Re-read each deferred login entry's Batch: an edit to ``slots`` applies to runs
-            not yet started, so a changed restriction replaces the one it was refused under."""
-            for name, pool in deferred.items():
-                if pool in (None, "unpooled", MODEL_SERVER_POOL, ANTHROPIC_RELAY_POOL):
+        def current_key(name):
+            """The ``group_key`` of the Batch's next entry as its file reads now, or None."""
+            state = states.get(name)
+            try:
+                batch = load_batch(self.directory / (name + ".toml"))
+            except (KarnError, OSError):
+                return None  # dispatch reports a Batch it cannot read
+            if batch is None or state is None or len(state["runs"]) >= len(batch["runs"]):
+                return None
+            index = len(state["runs"])
+            return group_key(batch, index, launch_group_members(batch, index)), batch
+
+        def refresh_deferrals():
+            """Re-read each waiting entry's Batch: an edit applies to runs not yet started, so
+            a deferral or slot assignment made for another cursor, other specs or other slots
+            is dropped, and a deferred entry is reconsidered at its place in queue order."""
+            for name in {*deferred, *retrying, *group_plans}:
+                if name in deferred and deferred[name] is None:
+                    continue  # held or orphaned: retried on the timer whatever it reads
+                found = current_key(name)
+                if found is not None and found[0] == deferred_keys.get(name):
                     continue
-                try:
-                    batch = load_batch(self.directory / (name + ".toml"))
-                except (KarnError, OSError):
-                    continue  # dispatch reports a Batch it cannot read
-                if batch is not None and slot_names(batch) != deferred_slots.get(name):
-                    deferred_slots[name] = slot_names(batch)
-                    # A Launch Group's slot assignment was made under the old restriction.
-                    group_plans.pop(name, None)
+                group_plans.pop(name, None)
+                if name in deferred:
+                    if found is not None:
+                        deferred_slots[name] = slot_names(found[1])
                     reconsider.add(name)
 
         def queued_before(name, other):
@@ -1015,10 +1098,25 @@ class KarnScheduler:
                 for row in state["runs"]
             )
 
-        def retry_claimable(*, retry_dead_workers=False):
+        def has_room(need):
+            """Whether the host's ``max_live_runs`` leaves ``need`` places now."""
+            try:
+                cap = self.live_run_cap()
+            except Exception:  # noqa: BLE001 - dispatch reports it; never escape the loop
+                return False
+            return cap is None or cap - self._host_live_runs(live_runs()) >= need
+
+        def retry_claimable(*, retry_dead_workers=False, at_idle=False):
+            """Move each deferred entry that could start now to ``retrying``; True if any moved.
+
+            ``at_idle``, just before the scheduler would go idle, retries an entry only once per
+            unchanged deferral, so a refusal that would repeat ends the pass instead of looping.
+            """
+            moved = False
             # One nvidia-smi reading per pass, however many entries wait for a GPU Slot.
             gpu_claimable = None
             for name, plugin in list(deferred.items()):
+                plan = None
                 if plugin is None:
                     if retry_dead_workers:
                         del deferred[name]
@@ -1034,42 +1132,45 @@ class KarnScheduler:
                 else:
                     pool = LoginPool(logins_root(self.options["state_root"]) / plugin, plugin)
                     models = deferred_models.get(name)
+                    slots = deferred_slots.get(name)
                     if isinstance(models, tuple):
-                        plan = assign_slots(pool, models, deferred_slots.get(name))
-                        claimable = plan is not None
+                        plan = assign_slots(name, pool, plugin, models, slots)
+                        claimable = plan is not None and has_room(len(models))
                         if claimable:
-                            group_plans[name] = plan
-                        elif len(enrolled(plugin, deferred_slots.get(name))) < len(models):
+                            group_plans[name] = (deferred_keys.get(name), plan)
+                        elif len(enrolled(plugin, slots)) < len(models):
                             # Too few slots to ever start: dispatch it again to be refused.
-                            claimable = True
+                            claimable, plan = True, None
                     else:
-                        claimable = pool.has_claimable_slot(
-                            model=models, slots=deferred_slots.get(name)
-                        )
-                if claimable:
-                    retrying[name] = deferred.pop(name)
-                    reconsider.discard(name)
+                        claimable = pool.has_claimable_slot(model=models, slots=slots)
+                if not claimable:
+                    continue
+                if at_idle:
+                    tried = (deferred_keys.get(name), deferred_models.get(name), plan)
+                    if idle_tried.get(name) == tried:
+                        continue
+                    idle_tried[name] = tried
+                retrying[name] = deferred.pop(name)
+                reconsider.discard(name)
+                moved = True
+            return moved
 
         def enrolled(plugin, slots):
             names = enrolled_slots(logins_root(self.options["state_root"]) / plugin, plugin)
             return [name for name in names if slots is None or name in slots]
 
-        def assign_slots(pool, models, slots):
-            """A distinct claimable slot for each member under its own model, or None: the
-            earliest member takes the lowest slot that still leaves every later one a slot."""
-            choices = [pool.claimable_slots(model=model, slots=slots) for model in models]
-
-            def place(position, taken):
-                if position == len(choices):
-                    return []
-                for name in choices[position]:
-                    if name not in taken:
-                        rest = place(position + 1, taken | {name})
-                        if rest is not None:
-                            return [name, *rest]
-                return None
-
-            return place(0, frozenset())
+        def assign_slots(name, pool, plugin, models, slots):
+            """A different claimable slot for each member under its own model, leaving the
+            slots an entry queued earlier could take, or None (``match_slots``)."""
+            choices = [
+                [
+                    slot
+                    for slot in pool.claimable_slots(model=model, slots=slots)
+                    if not queued_first(name, plugin, f"{plugin}/{slot}")
+                ]
+                for model in models
+            ]
+            return match_slots(choices)
 
         def save(path, state):
             try:
@@ -1104,7 +1205,7 @@ class KarnScheduler:
                 "status": "running",
             }
 
-        def spawn(name, batch, state, state_path, index, group=None):
+        def spawn(name, batch, state, state_path, index, key, group=None):
             """Start the worker of entry ``index``; it probes for its login before launching."""
             row = new_row(batch, index)
             spec = row["spec"]
@@ -1142,6 +1243,7 @@ class KarnScheduler:
                     "probing": True,
                     "slots": slots,
                     "group": group,
+                    "key": key,
                 }
                 active[row["run_id"]] = job
                 if group is not None:
@@ -1200,6 +1302,7 @@ class KarnScheduler:
                     group["state"],
                     group["state_path"],
                     next_index,
+                    group["key"],
                     group,
                 )
                 return
@@ -1260,6 +1363,7 @@ class KarnScheduler:
                 group["state"]["runs"].append(row)
             save(group["state_path"], group["state"])
             deferred.pop(group["name"], None)
+            group_plans.pop(group["name"], None)
 
         def refuse_for_good(group, error, message):
             """Record a group that can never start failed, warn, and fail ``--once``."""
@@ -1269,24 +1373,69 @@ class KarnScheduler:
             abort_group(group, error)
 
         def group_refused_for_good(job, value):
-            """Whether ``job``'s group is already recorded failed, or is now because it needs
-            more slots than its pool has enrolled (of the Batch's ``slots``): such a group can
-            never start, so it is refused rather than left waiting."""
+            """Whether ``job``'s refusal ends its group for good: the group is already recorded
+            failed, or the resource the member was refused for shows it can never start (no
+            Login Pool, two pools, or more members than the pool has enrolled slots of the
+            Batch's ``slots``). Such a group is recorded failed rather than left waiting."""
             group = job["group"]
-            if group is None or group["phase"] == "aborted":
-                return group is not None
-            plugin = job.get("plugin") or value.rsplit(":", 1)[-1]
-            if plugin not in LOGIN_PLUGINS:
+            if group is None:
                 return False
-            found = len(enrolled(plugin, job["slots"]))
+            if group["phase"] == "aborted":
+                return True
+            resource = (
+                MODEL_SERVER_POOL
+                if value == "model_server_busy"
+                else ANTHROPIC_RELAY_POOL
+                if value == "anthropic_relay_busy"
+                else job.get("plugin") or value.rsplit(":", 1)[-1]
+            )
+            if resource not in LOGIN_PLUGINS:
+                abort_group(group, "launch_group_requires_login_pool")
+                return True
+            job["plugin"] = resource
+            if any(member.get("plugin") not in (None, resource) for member in group["jobs"]):
+                abort_group(group, "launch_group_mixed_pools")
+                return True
+            found = len(enrolled(resource, job["slots"]))
             if found >= len(group["members"]):
                 return False
             refuse_for_good(
                 group,
                 "launch_group_exceeds_pool",
-                f"needs {len(group['members'])} slots of {plugin}, {found} enrolled",
+                f"needs {len(group['members'])} slots of {resource}, {found} enrolled",
             )
             return True
+
+        def spans_cursor(name, batch, index, members):
+            """Hold a group an edit stretched over entries already started: launching part of
+            it would break the pairing, so its unstarted entries wait for a further edit."""
+            label = batch["runs"][members[0]]["launch_group"]
+            self._warn(
+                f"{name}: launch_group {label} includes entries before entry {index}, which"
+                f" already started; entries {index} to {members[-1]} stay pending until the"
+                " Batch is edited so that no launch group includes a started entry"
+            )
+            code = f"launch_group_spans_started_entries:{name}:{label}"
+            if code not in self.refused_groups:
+                self.refused_groups.append(code)
+
+        def hold_for_room(name, batch, members, key):
+            """Defer a group that fits ``max_live_runs`` but not the places left now: it keeps
+            its place in queue order for the slots it could take while later Batches go on."""
+            plugins = {
+                spec_login_plugin(batch["runs"][i], self.options["bench_root"]) for i in members
+            }
+            plugin = plugins.pop() if len(plugins) == 1 else None
+            if plugin is None:
+                return  # its pool cannot be told before a worker loads it: nothing to reserve
+            previous = deferred_models.get(name)
+            if deferred_keys.get(name) != key or not isinstance(previous, tuple):
+                previous = (None,) * len(members)
+            deferred[name] = plugin
+            deferred_need[name] = len(members)
+            deferred_models[name] = previous
+            deferred_slots[name] = slot_names(batch)
+            deferred_keys[name] = key
 
         def events():
             nonlocal count, interrupted
@@ -1319,7 +1468,7 @@ class KarnScheduler:
                         group_launch(job)
                     elif kind == "selected":
                         # Queue order is judged on the restrictions the Batches hold now.
-                        refresh_restrictions()
+                        refresh_deferrals()
                         job["login"] = value
                         if "gpu_slot" in job:
                             plugin = MODEL_SERVER_POOL
@@ -1360,6 +1509,7 @@ class KarnScheduler:
                             else job.get("model")
                         )
                         deferred_slots[job["name"]] = job.get("slots")
+                        deferred_keys[job["name"]] = job["key"]
                         deferred[job["name"]] = (
                             None
                             if job.get("held")
@@ -1408,6 +1558,18 @@ class KarnScheduler:
                         # A dead worker leaves its launched row for ordinary recovery.
                         if job["row"].get("started_at"):
                             self._warn(f"{job['name']}: worker exited; recovery required")
+                        elif (
+                            job["group"] is not None
+                            and job["group"]["phase"] != "aborted"
+                            and interrupted is None
+                        ):
+                            # An unexplained exit before the launch is the member's failure.
+                            abort_group(
+                                job["group"],
+                                "launch_group_member_failed",
+                                job,
+                                {"status": "failed", "error": "worker_exited_before_launch"},
+                            )
                         elif (job["group"] or {}).get("phase") != "aborted":
                             if job["group"] is not None:
                                 refuse_group(job["group"])
@@ -1465,86 +1627,102 @@ class KarnScheduler:
             self.dispatch_blocked = None
             if not self._dispatch_open():
                 return False
-            # Checked before any Batch is looked at, so a capped pass skips none of them.
-            if not self._under_live_run_cap(live_runs()):
+            # One reading of the host's capacity for the whole pass, before any Batch is
+            # looked at, so a full host skips none of them.
+            open_, cap, room = self._live_run_capacity(live_runs())
+            if not open_:
                 return False
             recorded = {entry["batch"] for entry in ledger} | set(states)
             # A file that appeared since the sync is recorded by the next one.
             names = {path.stem for path in self.directory.glob("*.toml")} & recorded | set(states)
-            refresh_restrictions()
-            for name in queue_order(names, ledger):
-                path = self.directory / (name + ".toml")
-                if path.stem in deferred:
-                    if path.stem not in reconsider:
-                        continue
-                    # Its restriction changed: it is tried again before any later Batch.
-                    del deferred[path.stem]
-                    reconsider.discard(path.stem)
-                # Reached in queue order: it starts now, or has nothing to start.
-                retrying.pop(name, None)
-                try:
-                    batch = load_batch(path)
-                    if batch is None:
-                        self._warn("unsupported_legacy_batch:" + path.name)
-                        continue
-                    state_path = self.directory / "state" / (path.stem + ".json")
-                    if path.stem not in states:
-                        state = read_state(state_path, path.stem)
-                        if state is None:
-                            if path.stem not in self.replay:
-                                self._warn(
-                                    f"{name}: state/{name}.json is missing; restore it, or pass"
-                                    f" --replay-without-state {name} to start from entry zero"
+            refresh_deferrals()
+            rescan = True
+            while rescan:
+                rescan = False
+                for name in queue_order(names, ledger):
+                    path = self.directory / (name + ".toml")
+                    if path.stem in deferred:
+                        if path.stem not in reconsider:
+                            continue
+                        # Its Batch was edited: it is tried again before any later Batch.
+                        del deferred[path.stem]
+                        reconsider.discard(path.stem)
+                    # Reached in queue order: it starts now, or has nothing to start.
+                    retrying.pop(name, None)
+                    try:
+                        batch = load_batch(path)
+                        if batch is None:
+                            self._warn("unsupported_legacy_batch:" + path.name)
+                            continue
+                        state_path = self.directory / "state" / (path.stem + ".json")
+                        if path.stem not in states:
+                            state = read_state(state_path, path.stem)
+                            if state is None:
+                                if path.stem not in self.replay:
+                                    self._warn(
+                                        f"{name}: state/{name}.json is missing; restore it, or"
+                                        f" pass --replay-without-state {name} to start from"
+                                        " entry zero"
+                                    )
+                                    continue
+                                try:
+                                    state = self._start_state(state_path, path.stem)
+                                except OSError as error:
+                                    return block("queue_state_unwritable:" + type(error).__name__)
+                                self.unsaved_acknowledgements.add(name)
+                                if not save_acknowledgements():
+                                    return False
+                            # Usable state, written or restored: the acknowledgement is spent.
+                            self.replay.discard(name)
+                            states[path.stem] = state
+                        state = states[path.stem]
+                        if len(state["runs"]) >= len(batch["runs"]):
+                            continue
+                        if batch.get("not_before") and batch["not_before"] > datetime.now(UTC):
+                            continue
+                        index = len(state["runs"])
+                        members = launch_group_members(batch, index)
+                        if members[0] < index:
+                            spans_cursor(name, batch, index, members)
+                            continue
+                        key = group_key(batch, index, members)
+                        group = None
+                        if len(members) > 1:
+                            group = {
+                                "name": path.stem,
+                                "batch": batch,
+                                "state": state,
+                                "state_path": state_path,
+                                "members": members,
+                                "jobs": [],
+                                "phase": "selecting",
+                                "plan": None,
+                                "key": key,
+                            }
+                            stored = group_plans.pop(path.stem, None)
+                            slots = slot_names(batch)
+                            if (
+                                stored is not None
+                                and stored[0] == key
+                                and all(slots is None or slot in slots for slot in stored[1])
+                            ):
+                                group["plan"] = stored[1]
+                            if cap is not None and len(members) > cap:
+                                refuse_for_good(
+                                    group,
+                                    "launch_group_exceeds_max_live_runs",
+                                    f"needs {len(members)} live runs, max_live_runs is {cap}",
                                 )
+                                # Rows were recorded: scan again from this Batch's next entry.
+                                rescan = True
+                                break
+                            if room is not None and len(members) > room:
+                                hold_for_room(path.stem, batch, members, key)
                                 continue
-                            try:
-                                state = self._start_state(state_path, path.stem)
-                            except OSError as error:
-                                return block("queue_state_unwritable:" + type(error).__name__)
-                            self.unsaved_acknowledgements.add(name)
-                            if not save_acknowledgements():
-                                return False
-                        # Usable state, written or restored: the acknowledgement is spent.
-                        self.replay.discard(name)
-                        states[path.stem] = state
-                    state = states[path.stem]
-                    if len(state["runs"]) >= len(batch["runs"]):
-                        continue
-                    if batch.get("not_before") and batch["not_before"] > datetime.now(UTC):
-                        continue
-                    index = len(state["runs"])
-                    # A group edited in around the cursor starts from the cursor.
-                    members = [i for i in launch_group_members(batch, index) if i >= index]
-                    group = None
-                    if len(members) > 1:
-                        group = {
-                            "name": path.stem,
-                            "batch": batch,
-                            "state": state,
-                            "state_path": state_path,
-                            "members": members,
-                            "jobs": [],
-                            "phase": "selecting",
-                            "plan": group_plans.pop(path.stem, None),
-                        }
-                        try:
-                            cap = self.live_run_cap()
-                        except Exception:  # noqa: BLE001 - read just above; never escape dispatch
-                            cap = None
-                        if cap is not None and len(members) > cap:
-                            refuse_for_good(
-                                group,
-                                "launch_group_exceeds_max_live_runs",
-                                f"needs {len(members)} live runs, max_live_runs is {cap}",
-                            )
-                            # Nothing started: go on with this Batch's next entry.
-                            return dispatch()
-                        if not self._under_live_run_cap(live_runs(), need=len(members)):
-                            return False
-                    spawn(path.stem, batch, state, state_path, index, group)
-                    return True
-                except KarnError as error:
-                    self._warn(str(error))
+                        spawn(path.stem, batch, state, state_path, index, key, group)
+                        return True
+                    except KarnError as error:
+                        self._warn(str(error))
             return False
 
         try:
@@ -1564,6 +1742,11 @@ class KarnScheduler:
                     if dispatch():
                         continue
                 if not active:
+                    # The last refused workers have released their logins and reported their
+                    # models: a group that can now start is tried before the pass ends.
+                    if retry_claimable(at_idle=True):
+                        dispatch_needed = True
+                        continue
                     self.drained = read_control(self.directory)["mode"] == "draining"
                     break
                 wait(
