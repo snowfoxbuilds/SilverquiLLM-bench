@@ -209,40 +209,24 @@ SERVER_STATE_ITEM = "item_reference"
 # web search, file search, a code interpreter, image generation or a remote MCP server do,
 # which would reach the internet the run's restricted network denies it (#322).
 CLIENT_TOOL_TYPES = frozenset({"function", "custom", "local_shell"})
-# A Chat Completions key that has OpenAI search the web for the answer.
-HOSTED_SEARCH_KEY = "web_search_options"
 # A model that searches the web on every request, such as ``gpt-4o-search-preview``.
 SEARCH_MODEL = re.compile(r"(^|-)search(-|$)")
 # A ``tool_choice`` given as text: none of these names a tool.
 TOOL_CHOICE_MODES = frozenset({"auto", "none", "required"})
 # What the OpenAI engine passes, as allowlists of keys (#322): anything else is refused, so a
 # key, item, part or tool OpenAI adds later is refused until it is known to carry what it says.
-# Top-level request keys, per API. Keys that are refused for a reason of their own
-# (``SERVER_STATE_KEYS``, ``store``, ``web_search_options``, ``modalities``, ``audio``,
-# ``service_tier``, ``n``) are checked before these.
-REQUEST_KEYS = {
-    RESPONSES: frozenset(
-        {
-            *("model", "input", "instructions", "tools", "tool_choice", "parallel_tool_calls"),
-            *("stream", "stream_options", "store", "include", "prompt_cache_key", "metadata"),
-            *("max_output_tokens", "max_tool_calls", "reasoning", "text", "temperature"),
-            *("top_p", "top_logprobs", "truncation", "user", "safety_identifier"),
-            *("service_tier", "background", "previous_response_id", "conversation", "prompt"),
-            "prompt_cache_retention",
-        }
-    ),
-    CHAT_COMPLETIONS: frozenset(
-        {
-            *("model", "messages", "tools", "tool_choice", "parallel_tool_calls", "stream"),
-            *("stream_options", "store", "max_completion_tokens", "max_tokens", "metadata"),
-            *("reasoning_effort", "verbosity", "response_format", "temperature", "top_p"),
-            *("stop", "seed", "user", "safety_identifier", "prompt_cache_key", "logprobs"),
-            *("top_logprobs", "frequency_penalty", "presence_penalty", "logit_bias", "n"),
-            *("service_tier", "web_search_options", "modalities", "audio"),
-            *("prompt_cache_retention", "prediction"),
-        }
-    ),
-}
+# Top-level Responses request keys. Keys that are refused for a reason of their own
+# (``SERVER_STATE_KEYS``, ``store``, ``service_tier``) are checked before these.
+REQUEST_KEYS = frozenset(
+    {
+        *("model", "input", "instructions", "tools", "tool_choice", "parallel_tool_calls"),
+        *("stream", "stream_options", "store", "include", "prompt_cache_key", "metadata"),
+        *("max_output_tokens", "max_tool_calls", "reasoning", "text", "temperature"),
+        *("top_p", "top_logprobs", "truncation", "user", "safety_identifier"),
+        *("service_tier", "background", "previous_response_id", "conversation", "prompt"),
+        "prompt_cache_retention",
+    }
+)
 # ``include`` values that add nothing OpenAI keeps or fetches.
 INCLUDE_VALUES = frozenset({"reasoning.encrypted_content", "message.output_text.logprobs"})
 # Service tiers billed at most at the standard rates the record prices at; ``flex`` costs less,
@@ -261,8 +245,6 @@ TEXT_FORMAT_KEYS = {
     "json_schema": {"type", "name", "schema", "strict", "description"},
 }
 REASONING_KEYS = frozenset({"effort", "summary", "generate_summary"})
-# A Chat Completions predicted output: text the model may reuse, carried inline.
-PREDICTION_KEYS = frozenset({"type", "content"})
 # A local shell call's action: a command the agent ran itself.
 SHELL_ACTION_KEYS = frozenset({"type", "command", "env", "timeout_ms", "user", "working_directory"})
 # Annotations an assistant's replayed text may carry: a citation of a web page it quoted,
@@ -293,43 +275,23 @@ INPUT_ITEMS = {
     "local_shell_call": ({"type", "id", "call_id", "action", "status"}, "action"),
     "local_shell_call_output": ({"type", "id", "output", "status"}, "output"),
 }
-# Content parts, per API, by type, with the keys each may carry: text, or an image or file
-# carried inline, never one OpenAI would fetch from a URL or read from its storage. A
-# Responses part may also carry a cache breakpoint.
+# Content parts, by type, with the keys each may carry: text, or an image or file carried
+# inline, never one OpenAI would fetch from a URL or read from its storage. A part may also
+# carry a cache breakpoint.
 CONTENT_PARTS = {
-    RESPONSES: {
-        "input_text": {"type", "text", "prompt_cache_breakpoint"},
-        "output_text": {"type", "text", "annotations", "logprobs", "prompt_cache_breakpoint"},
-        "refusal": {"type", "refusal"},
-        "input_image": {"type", "image_url", "detail", "prompt_cache_breakpoint"},
-        "input_file": {"type", "file_data", "filename", "prompt_cache_breakpoint"},
-    },
-    CHAT_COMPLETIONS: {
-        "text": {"type", "text"},
-        "refusal": {"type", "refusal"},
-        "image_url": {"type", "image_url"},
-        "file": {"type", "file"},
-    },
+    "input_text": {"type", "text", "prompt_cache_breakpoint"},
+    "output_text": {"type", "text", "annotations", "logprobs", "prompt_cache_breakpoint"},
+    "refusal": {"type", "refusal"},
+    "input_image": {"type", "image_url", "detail", "prompt_cache_breakpoint"},
+    "input_file": {"type", "file_data", "filename", "prompt_cache_breakpoint"},
 }
 # A reasoning item's own parts: its summary, and its reasoning text.
 REASONING_PARTS = {"summary": "summary_text", "content": "reasoning_text"}
-# Chat Completions message keys.
-CHAT_MESSAGE_KEYS = frozenset(
-    {"role", "content", "name", "tool_calls", "tool_call_id", "refusal", "function_call", "audio"}
-)
-# Tools the agent runs itself, per API, by type, with the keys each may carry; Chat
-# Completions nest the definition under the type's own key.
+# Tools the agent runs itself, by type, with the keys each may carry.
 TOOL_KEYS = {
-    RESPONSES: {
-        "function": {"type", "name", "description", "parameters", "strict"},
-        "custom": {"type", "name", "description", "format"},
-        "local_shell": {"type"},
-    },
-    CHAT_COMPLETIONS: {"function": {"type", "function"}, "custom": {"type", "custom"}},
-}
-CHAT_TOOL_DEFINITION_KEYS = {
-    "function": {"name", "description", "parameters", "strict"},
-    "custom": {"name", "description", "format"},
+    "function": {"type", "name", "description", "parameters", "strict"},
+    "custom": {"type", "name", "description", "format"},
+    "local_shell": {"type"},
 }
 # Responses stream events that carry a piece of the model's text or reasoning.
 RESPONSE_TEXT_DELTAS = frozenset(
@@ -394,7 +356,8 @@ HOSTED_APIS = {
     OPENAI_ENGINE: HostedApi(
         OPENAI_ENGINE,
         OPENAI_HOST,
-        frozenset({("POST", RESPONSES), ("POST", CHAT_COMPLETIONS)}),
+        # Responses only: Chat Completions through this engine is unsupported for now.
+        frozenset({("POST", RESPONSES)}),
     ),
 }
 # A GPU with more memory in use than this runs someone's job, even when ``nvidia-smi`` lists
@@ -1997,9 +1960,8 @@ class _Response:
             message = choice.get("delta" if delta else "message") or {}
             if not isinstance(message, dict):
                 continue
-            for key in ("content", "refusal"):
-                if isinstance(message.get(key), str):
-                    self.content.append(message[key])
+            if isinstance(message.get("content"), str):
+                self.content.append(message["content"])
             if isinstance(message.get("reasoning_content"), str):
                 self.reasoning.append(message["reasoning_content"])
             for position, call in enumerate(message.get("tool_calls") or []):
@@ -2008,23 +1970,9 @@ class _Response:
                 index = call.get("index", position) if delta else position
                 row = self.tool_calls.setdefault(index, {"id": None, "name": "", "arguments": ""})
                 row["id"] = call.get("id") or row["id"]
-                # A function tool's call, or a custom tool's, which carries ``input``.
-                function = call.get("function") or call.get("custom") or {}
-                self._extend(row, function)
-            legacy = message.get("function_call")
-            if isinstance(legacy, dict):
-                # The deprecated single function call, before ``tool_calls``.
-                row = self.tool_calls.setdefault(-1, {"id": None, "name": "", "arguments": ""})
-                self._extend(row, legacy)
-
-    @staticmethod
-    def _extend(row: dict[str, Any], function: Any) -> None:
-        if not isinstance(function, dict):
-            return
-        name = function.get("name")
-        given = function.get("arguments", function.get("input"))
-        row["name"] += name if isinstance(name, str) else ""
-        row["arguments"] += given if isinstance(given, str) else ""
+                function = call.get("function") or {}
+                row["name"] += function.get("name") or ""
+                row["arguments"] += function.get("arguments") or ""
 
     def ingest_message(self, document: dict) -> None:
         """A whole Messages API response, or the message a stream starts with."""
@@ -2228,13 +2176,10 @@ def _text(value: Any, limit: int) -> str | None:
 
 
 def _reasoning_effort(request: dict) -> Any:
-    """The effort an OpenAI request asked for: the Responses API's ``reasoning.effort``, or
-    Chat Completions' ``reasoning_effort``; None when it names none and the model's default
-    applies."""
+    """The effort a Responses request asked for, ``reasoning.effort``; None when it names none
+    and the model's default applies."""
     reasoning = request.get("reasoning")
-    if isinstance(reasoning, dict) and "effort" in reasoning:
-        return reasoning["effort"]
-    return request.get("reasoning_effort")
+    return reasoning.get("effort") if isinstance(reasoning, dict) else None
 
 
 Refusal = tuple[str, str]
@@ -2304,10 +2249,10 @@ def _remote(keyword: str, value: Any) -> bool:
     return not value.startswith("#") and (keyword != "$id" or ":" in value or "/" in value)
 
 
-def _openai_refusal(request: Any, target: str, served_model: str) -> Refusal | None:
-    """Why the OpenAI engine refuses a request, as a kind and the key, type or value at fault,
-    or None when it passes: anything that would have OpenAI use or keep state, reach the
-    internet, bill above standard rates, run another model than the construct's, or carry
+def _openai_refusal(request: Any, served_model: str) -> Refusal | None:
+    """Why the OpenAI engine refuses a Responses request, as a kind and the key, type or value
+    at fault, or None when it passes: anything that would have OpenAI use or keep state, reach
+    the internet, bill above standard rates, run another model than the construct's, or carry
     anything the relay does not know (#322)."""
     if not isinstance(request, dict):
         return "invalid_body", "not_an_object"
@@ -2319,8 +2264,8 @@ def _openai_refusal(request: Any, target: str, served_model: str) -> Refusal | N
         # A search model searches the web on every request, whatever the request says.
         return "hosted_tool", "search_model"
     if "store" in request and request["store"] is not False:
-        # Nothing is left at OpenAI either: only an explicit false, or none at all, which a
-        # Responses request is then sent with (``_stateless_body``); null means the default.
+        # Nothing retrievable is left at OpenAI: only an explicit false, or none at all, which
+        # the request is then sent with (``_stateless_body``); null means the default.
         return "server_state", "store"
     tier = request.get("service_tier")
     if tier is not None and not (isinstance(tier, str) and tier in SERVICE_TIERS):
@@ -2331,83 +2276,12 @@ def _openai_refusal(request: Any, target: str, served_model: str) -> Refusal | N
         isinstance(retention, str) and retention in PROMPT_CACHE_RETENTIONS
     ):
         return "unknown_content", "prompt_cache_retention"
-    if target == CHAT_COMPLETIONS:
-        refusal = _chat_refusal(request)
-    else:
-        refusal = _responses_refusal(request)
-    if refusal is None and (extra := _extra_keys(request, REQUEST_KEYS[target])):
+    refusal = _responses_refusal(request)
+    if refusal is None and (extra := _extra_keys(request, REQUEST_KEYS)):
         refusal = "unknown_parameter", _named(extra)
     if refusal is None and (keyword := _remote_reference(request)):
         refusal = "remote_content", keyword
-    return refusal or _tools_refusal(request.get("tools"), request.get("tool_choice"), target)
-
-
-def _chat_refusal(request: dict) -> Refusal | None:
-    if request.get(HOSTED_SEARCH_KEY) is not None:
-        return "hosted_tool", HOSTED_SEARCH_KEY
-    modalities = request.get("modalities")
-    if request.get("audio") is not None or (modalities is not None and "audio" in repr(modalities)):
-        # OpenAI keeps audio it generates, whatever ``store`` says, and the transcript would
-        # miss it.
-        return "server_state", "audio_output"
-    if modalities is not None and modalities != ["text"]:
-        return "unknown_content", "modalities"
-    # Several choices in one response would each report usage; ``true`` is not one, though
-    # Python compares it equal.
-    choices = request.get("n")
-    if choices is not None and (type(choices) is not int or choices != 1):
-        return "unsupported_parameter", "n"
-    prediction = request.get("prediction")
-    if prediction is not None:
-        if not isinstance(prediction, dict) or prediction.get("type") != "content":
-            return "unknown_content", "prediction"
-        if extra := _extra_keys(prediction, PREDICTION_KEYS):
-            return "unknown_content", _named(extra)
-        if refusal := _parts_refusal(prediction.get("content"), CHAT_COMPLETIONS):
-            return refusal
-    messages = request.get("messages")
-    if not isinstance(messages, list):
-        return "unknown_content", "messages"
-    for message in messages:
-        if not isinstance(message, dict):
-            return "unknown_content", "messages"
-        if extra := _extra_keys(message, CHAT_MESSAGE_KEYS):
-            return "unknown_content", _named(extra)
-        if message.get("audio") is not None:
-            # An earlier assistant audio response, named by its id at OpenAI.
-            return "server_state", "audio"
-        refusal = _parts_refusal(message.get("content"), CHAT_COMPLETIONS) or _calls_refusal(
-            message
-        )
-        if refusal is not None:
-            return refusal
-    return None
-
-
-def _calls_refusal(message: dict) -> Refusal | None:
-    """A Chat assistant message's tool calls: only calls of tools the agent runs itself, each
-    with its name and arguments as text."""
-    calls = message.get("tool_calls")
-    if calls is not None and not isinstance(calls, list):
-        return "unknown_content", "tool_calls"
-    for call in calls or []:
-        kind = call.get("type") if isinstance(call, dict) else None
-        if not isinstance(kind, str) or kind not in CHAT_TOOL_DEFINITION_KEYS:
-            return "hosted_tool", _named(kind)
-        if extra := _extra_keys(call, {"id", "type", kind}):
-            return "unknown_content", _named(extra)
-        if refusal := _call_refusal(call.get(kind), "arguments" if kind == "function" else "input"):
-            return refusal
-    legacy = message.get("function_call")
-    return None if legacy is None else _call_refusal(legacy, "arguments")
-
-
-def _call_refusal(call: Any, given: str) -> Refusal | None:
-    if not isinstance(call, dict) or (extra := _extra_keys(call, {"name", given})):
-        return "unknown_content", "tool_call" if not isinstance(call, dict) else _named(extra)
-    if not isinstance(call.get(given), str):
-        return "unknown_content", given
-    return None
+    return refusal or _tools_refusal(request.get("tools"), request.get("tool_choice"))
 
 
 def _responses_refusal(request: dict) -> Refusal | None:
@@ -2443,14 +2317,13 @@ def _responses_refusal(request: dict) -> Refusal | None:
     return refusal
 
 
-# A tool choice naming one tool, per API, by type, with the keys it may carry.
-TOOL_CHOICE_KEYS = {
-    RESPONSES: {"function": {"type", "name"}, "custom": {"type", "name"}},
-    CHAT_COMPLETIONS: {"function": {"type", "function"}, "custom": {"type", "custom"}},
-}
+# A tool choice naming one tool, by type, with the keys it may carry, and the modes an
+# ``allowed_tools`` choice may take.
+TOOL_CHOICE_KEYS = {"function": {"type", "name"}, "custom": {"type", "name"}}
+ALLOWED_TOOLS_MODES = frozenset({"auto", "required"})
 
 
-def _tools_refusal(tools: Any, choice: Any, target: str) -> Refusal | None:
+def _tools_refusal(tools: Any, choice: Any) -> Refusal | None:
     """A tool OpenAI runs itself, offered or chosen, or a tool carrying keys the relay does not
     know; the tool types the agent runs itself are an allowlist, so a hosted tool type OpenAI
     adds later is refused too."""
@@ -2458,57 +2331,44 @@ def _tools_refusal(tools: Any, choice: Any, target: str) -> Refusal | None:
         return "hosted_tool", "tools"
     for tool in tools or []:
         kind = tool.get("type") if isinstance(tool, dict) else None
-        if not isinstance(kind, str) or kind not in TOOL_KEYS[target]:
+        if not isinstance(kind, str) or kind not in TOOL_KEYS:
             return "hosted_tool", _named(kind)
-        if extra := _extra_keys(tool, TOOL_KEYS[target][kind]):
+        if extra := _extra_keys(tool, TOOL_KEYS[kind]):
             return "unknown_content", _named(extra)
-        if target == CHAT_COMPLETIONS:
-            definition = tool.get(kind)
-            if not isinstance(definition, dict):
-                return "unknown_content", kind
-            if extra := _extra_keys(definition, CHAT_TOOL_DEFINITION_KEYS[kind]):
-                return "unknown_content", _named(extra)
     if choice is None:
         return None
     if isinstance(choice, str):
         return None if choice in TOOL_CHOICE_MODES else ("hosted_tool", _named(choice))
-    return _choice_refusal(choice, target)
+    return _choice_refusal(choice)
 
 
-def _choice_refusal(choice: Any, target: str) -> Refusal | None:
-    """A ``tool_choice`` object: one tool the agent runs itself, by its API's shape, or an
-    ``allowed_tools`` list of them, in the Responses API's ``tools`` or Chat Completions'
-    ``allowed_tools.tools``, never both."""
+def _choice_refusal(choice: Any) -> Refusal | None:
+    """A ``tool_choice`` object in the Responses API's own layout: one tool the agent runs
+    itself, or an ``allowed_tools`` choice with its ``mode`` and ``tools`` list of them. Any
+    other key, Chat Completions' ``allowed_tools`` object or ``function`` among them, is
+    refused, so no list goes unchecked."""
     kind = choice.get("type") if isinstance(choice, dict) else None
     if not isinstance(kind, str):
         return "hosted_tool", _named(kind)
     if kind == "allowed_tools":
-        if target == RESPONSES:
-            if extra := _extra_keys(choice, {"type", "mode", "tools"}):
-                return "unknown_content", _named(extra)
-            allowed = choice.get("tools")
-        else:
-            inner = choice.get("allowed_tools")
-            if extra := _extra_keys(choice, {"type", "allowed_tools"}):
-                return "unknown_content", _named(extra)
-            if not isinstance(inner, dict) or (extra := _extra_keys(inner, {"mode", "tools"})):
-                return "unknown_content", "allowed_tools" if not isinstance(inner, dict) else extra
-            allowed = inner.get("tools")
+        if extra := _extra_keys(choice, {"type", "mode", "tools"}):
+            return "unknown_content", _named(extra)
+        if choice.get("mode") not in ALLOWED_TOOLS_MODES:
+            return "unknown_content", "mode"
+        allowed = choice.get("tools")
         if not isinstance(allowed, list):
             return "hosted_tool", "allowed_tools"
         for tool in allowed:
-            refusal = _choice_refusal(tool, target)
+            if isinstance(tool, dict) and tool.get("type") == "allowed_tools":
+                return "unknown_content", "allowed_tools"
+            refusal = _choice_refusal(tool)
             if refusal is not None:
                 return refusal
         return None
-    if kind not in TOOL_CHOICE_KEYS[target]:
+    if kind not in TOOL_CHOICE_KEYS:
         return "hosted_tool", _named(kind)
-    if extra := _extra_keys(choice, TOOL_CHOICE_KEYS[target][kind]):
+    if extra := _extra_keys(choice, TOOL_CHOICE_KEYS[kind]):
         return "unknown_content", _named(extra)
-    if target == CHAT_COMPLETIONS:
-        named = choice.get(kind)
-        if not isinstance(named, dict) or (extra := _extra_keys(named, {"name"})):
-            return "unknown_content", kind if not isinstance(named, dict) else _named(extra)
     return None
 
 
@@ -2551,9 +2411,7 @@ def _items_refusal(items: Any) -> Refusal | None:
         elif kind == "local_shell_call":
             refusal = _shell_refusal(item["action"])
         else:
-            refusal = _parts_refusal(item.get("content"), RESPONSES) or _parts_refusal(
-                item.get("output"), RESPONSES
-            )
+            refusal = _parts_refusal(item.get("content")) or _parts_refusal(item.get("output"))
         if refusal is not None:
             return refusal
     return None
@@ -2600,7 +2458,7 @@ def _inline_file(data: Any) -> bool:
     return _inline(data) or (isinstance(data, str) and BASE64.fullmatch(data) is not None)
 
 
-def _parts_refusal(parts: Any, target: str) -> Refusal | None:
+def _parts_refusal(parts: Any) -> Refusal | None:
     """A message's or tool output's content: text, or a list of parts that carry their content
     inline. Anything else, a lone object among them, is refused."""
     if parts is None or isinstance(parts, str):
@@ -2613,20 +2471,19 @@ def _parts_refusal(parts: Any, target: str) -> Refusal | None:
         kind = part.get("type")
         if not isinstance(kind, str):
             return "unknown_content", _named(kind)
-        detail = part.get("file") if kind == "file" else part
-        if isinstance(detail, dict) and "file_id" in detail:
+        if "file_id" in part:
             return "server_state", "file_id"
-        if kind not in CONTENT_PARTS[target]:
+        if kind not in CONTENT_PARTS:
             return "unknown_content", _named(kind)
-        if extra := _extra_keys(part, CONTENT_PARTS[target][kind]):
+        if extra := _extra_keys(part, CONTENT_PARTS[kind]):
             return "unknown_content", _named(extra)
-        refusal = _part_detail_refusal(part, kind, detail)
+        refusal = _part_detail_refusal(part, kind)
         if refusal is not None:
             return refusal
     return None
 
 
-def _part_detail_refusal(part: dict, kind: str, detail: Any) -> Refusal | None:
+def _part_detail_refusal(part: dict, kind: str) -> Refusal | None:
     breakpoint_ = part.get("prompt_cache_breakpoint")
     if breakpoint_ is not None and (
         not isinstance(breakpoint_, dict)
@@ -2640,17 +2497,6 @@ def _part_detail_refusal(part: dict, kind: str, detail: Any) -> Refusal | None:
         return "remote_content", kind
     if kind == "output_text":
         return _annotations_refusal(part.get("annotations"))
-    if kind == "image_url":
-        image = part.get("image_url")
-        if not isinstance(image, dict) or not _inline(image.get("url")):
-            return "remote_content", kind
-        if extra := _extra_keys(image, {"url", "detail"}):
-            return "unknown_content", _named(extra)
-    if kind == "file":
-        if not isinstance(detail, dict) or not _inline_file(detail.get("file_data")):
-            return "remote_content", kind
-        if extra := _extra_keys(detail, {"file_data", "filename"}):
-            return "unknown_content", _named(extra)
     return None
 
 
@@ -2670,14 +2516,19 @@ def _annotations_refusal(annotations: Any) -> Refusal | None:
 
 
 def _stateless_body(request: dict, body: bytes) -> tuple[dict, bytes]:
-    """A request that leaves nothing at OpenAI: one that omits ``store``, which OpenAI's
-    Responses API defaults to true, is sent with ``store: false``, re-serialized from the
-    object the relay checked (which ``_checked_request`` has shown serializes). A request that
-    names ``store`` is sent as written."""
+    """A request that leaves nothing retrievable at OpenAI: one that omits ``store``, which the
+    Responses API defaults to true, is sent with ``"store":false`` inserted as the first member
+    of its original bytes, which are otherwise forwarded unchanged, so every other value, a
+    long numeric bound among them, reaches OpenAI exactly as the agent wrote it. The checked
+    object names ``model``, so it is never empty, and the insert needs no separator after it
+    to be valid. The parsed object, updated the same way, is what the relay observes. A request
+    that names ``store`` is sent as written."""
     if "store" in request:
         return request, body
-    request = {**request, "store": False}
-    return request, json.dumps(request, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    start = len(body) - len(body.lstrip())
+    if body[start : start + 1] != b"{" or not request:
+        raise ValueError("not_an_object")
+    return {"store": False, **request}, body[: start + 1] + b'"store":false,' + body[start + 1 :]
 
 
 def _checked_request(body: bytes) -> Any:
@@ -2801,6 +2652,8 @@ class ModelRelayCollector:
         self._cancelled: set[str] = set()
         self._idle = threading.Condition(self._lock)
         self._closing = self._settled = False
+        # Set once an OpenAI refusal could not be recorded; the relay then admits nothing more.
+        self._refusals_lost = False
 
     def __enter__(self):
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -2925,6 +2778,11 @@ class ModelRelayCollector:
             self._forward(handler, target, body, None)
             return
         checked = self.upstream == OPENAI_ENGINE
+        if checked and self._refusals_lost:
+            # A refusal went unrecorded, so the run admits nothing more: no later request may
+            # stand in for the evidence it lost.
+            handler.send_error(503)
+            return
         try:
             # The OpenAI engine checks what it forwards, so OpenAI must read the same request:
             # standard JSON in UTF-8, without a byte-order mark, NaN or Infinity, and with no
@@ -2940,20 +2798,15 @@ class ModelRelayCollector:
             return
         if checked:
             try:
-                refusal = _openai_refusal(request, target, self.plan.spec.served_model)
+                refusal = _openai_refusal(request, self.plan.spec.served_model)
             except Exception:  # noqa: BLE001 -- a check that fails refuses; it never forwards.
                 # No request the relay could not check reaches OpenAI, nor goes unrecorded.
                 refusal = "invalid_body", "check_failed"
             if refusal:
                 self._refuse(handler, request, *refusal)
                 return
-        if checked and target == RESPONSES:
-            try:
-                request, body = _stateless_body(request, body)
-            except (ValueError, RecursionError) as failure:
-                # ``_checked_request`` already serialized it; this is never expected to fail.
-                self._refuse(handler, None, "invalid_body", _unreadable(failure))
-                return
+        if checked:
+            request, body = _stateless_body(request, body)
         request = request if isinstance(request, dict) else {}
         # Several choices in one stream would each report usage; pi asks for one.
         if target == CHAT_COMPLETIONS and request.get("n", 1) != 1:
@@ -2989,8 +2842,10 @@ class ModelRelayCollector:
             None,
         )
         if not recorded:
-            # The refusal stands; the run's measurements say one went unrecorded.
+            # The refusal stands, the run's measurements say one went unrecorded, and the run
+            # admits nothing more, failing closed rather than leaving a gap later requests hide.
             self.mark_incomplete("relay_refusal_unrecorded")
+            self._refusals_lost = True
         body = json.dumps(
             {
                 "error": {
