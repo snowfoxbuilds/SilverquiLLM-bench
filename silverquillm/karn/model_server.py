@@ -210,6 +210,26 @@ SERVER_STATE_ITEM = "item_reference"
 CLIENT_TOOL_TYPES = frozenset({"function", "custom", "local_shell"})
 # A Chat Completions key that has OpenAI search the web for the answer.
 HOSTED_SEARCH_KEY = "web_search_options"
+# A ``tool_choice`` given as text: none of these names a tool.
+TOOL_CHOICE_MODES = frozenset({"auto", "none", "required"})
+# Responses input items the relay passes, by type. Any other type is refused, so a kind of
+# item OpenAI adds later is refused until it is known to carry what it says. A message may
+# leave its type out; an item with neither a type nor a role could be read as a reference
+# to a stored item.
+INPUT_ITEM_TYPES = frozenset(
+    {
+        *("message", "reasoning", "function_call", "function_call_output"),
+        *("custom_tool_call", "custom_tool_call_output", "local_shell_call"),
+        "local_shell_call_output",
+    }
+)
+# Content parts the relay passes, per API, each carrying its content inline: text, or an
+# image or file as a ``data:`` URL or inline data, never one OpenAI would fetch from a URL
+# or read from its own storage by ``file_id``.
+CONTENT_PART_TYPES = {
+    RESPONSES: frozenset({"input_text", "output_text", "refusal", "input_image", "input_file"}),
+    CHAT_COMPLETIONS: frozenset({"text", "refusal", "image_url", "file"}),
+}
 # Responses output items the model wrote, as opposed to input the agent added.
 RESPONSE_OUTPUT_ITEMS = frozenset(
     {"reasoning", "function_call", "custom_tool_call", "local_shell_call", "web_search_call"}
@@ -1487,14 +1507,13 @@ def _read_api_key(path: Path) -> str:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         raise KarnError("model_relay_api_key_unavailable") from None
+    # Checked on the descriptor, before a file object exists: opening one on a directory
+    # named like a key would raise before this check could refuse it.
+    status = os.fstat(descriptor)
+    if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
+        os.close(descriptor)
+        raise KarnError("model_relay_api_key_permissions")
     with os.fdopen(descriptor, "rb") as source:
-        status = os.fstat(source.fileno())
-        if (
-            not stat.S_ISREG(status.st_mode)
-            or status.st_uid != os.getuid()
-            or status.st_mode & 0o077
-        ):
-            raise KarnError("model_relay_api_key_permissions")
         content = source.read(MAX_KEY_FILE_BYTES + 1)
     if len(content) > MAX_KEY_FILE_BYTES:
         raise KarnError("model_relay_api_key_invalid")
@@ -2068,29 +2087,147 @@ def _reasoning_effort(request: dict) -> Any:
     return request.get("reasoning_effort")
 
 
-def _openai_refusal(request: dict, target: str) -> tuple[str, str] | None:
-    """Why the OpenAI engine refuses a request, as its error code and the key or tool type at
-    fault: state kept at OpenAI, or a tool OpenAI runs itself; None when it passes."""
+Refusal = tuple[str, str]
+# What the agent is told for each kind of refusal.
+REFUSAL_MESSAGES = {
+    "server_state": "it cannot record state kept at OpenAI. Send the whole conversation, with"
+    " store false and encrypted reasoning, in each request.",
+    "hosted_tool": "the run has no internet, and a tool OpenAI runs itself would reach it. Use"
+    " function tools.",
+    "remote_content": "the run has no internet, and OpenAI would fetch this content from a URL."
+    " Send it inline, as a data: URL or file_data.",
+    "unknown_content": "the relay passes only the input it can record.",
+    "other_model": "this run serves only its construct's model.",
+    "invalid_body": "a request must be one JSON object.",
+}
+
+
+def _named(value: Any) -> str:
+    return str(value)[:64]
+
+
+def _openai_refusal(request: Any, target: str, served_model: str) -> Refusal | None:
+    """Why the OpenAI engine refuses a request, as a kind and the key, type or value at fault,
+    or None when it passes: anything that would have OpenAI use state it keeps, reach the
+    internet, or run another model than the construct's (#322)."""
+    if not isinstance(request, dict):
+        return "invalid_body", "not_an_object"
+    if request.get("model") != served_model:
+        return "other_model", _named(request.get("model"))
     if target == CHAT_COMPLETIONS:
         if request.get(HOSTED_SEARCH_KEY) is not None:
             return "hosted_tool", HOSTED_SEARCH_KEY
+        refusal = _chat_messages_refusal(request.get("messages"))
     else:
         for key in SERVER_STATE_KEYS:
-            if request.get(key) not in (None, False):
+            # Only an explicit false leaves a response in the foreground; 0 is not false.
+            if request.get(key) is not None and not (key == "background" and request[key] is False):
                 return "server_state", key
-        given = request.get("input")
-        if isinstance(given, list) and any(
-            isinstance(item, dict) and item.get("type") == SERVER_STATE_ITEM for item in given
-        ):
-            return "server_state", SERVER_STATE_ITEM
-    tools = request.get("tools")
+        refusal = _items_refusal(request.get("input"))
+        if refusal is None and not isinstance(request.get("instructions"), (str, type(None))):
+            refusal = _items_refusal(request["instructions"])
+    return refusal or _tools_refusal(request.get("tools"), request.get("tool_choice"))
+
+
+def _tools_refusal(tools: Any, choice: Any) -> Refusal | None:
+    """A tool OpenAI runs itself, offered or chosen; the tool types the agent runs itself are
+    an allowlist, so a hosted tool type OpenAI adds later is refused too."""
     if tools is not None and not isinstance(tools, list):
         return "hosted_tool", "tools"
     for tool in tools or []:
         kind = tool.get("type") if isinstance(tool, dict) else None
         if kind not in CLIENT_TOOL_TYPES:
-            return "hosted_tool", str(kind)[:64]
+            return "hosted_tool", _named(kind)
+    if choice is None:
+        return None
+    if isinstance(choice, str):
+        return None if choice in TOOL_CHOICE_MODES else ("hosted_tool", _named(choice))
+    kind = choice.get("type") if isinstance(choice, dict) else None
+    if kind == "allowed_tools":
+        # The Responses API lists them in ``tools``; Chat Completions in ``allowed_tools``.
+        inner = choice.get("allowed_tools")
+        allowed = inner.get("tools") if isinstance(inner, dict) else choice.get("tools")
+        if not isinstance(allowed, list):
+            return "hosted_tool", "allowed_tools"
+        return _tools_refusal(allowed, None)
+    return None if kind in CLIENT_TOOL_TYPES else ("hosted_tool", _named(kind))
+
+
+def _items_refusal(items: Any) -> Refusal | None:
+    """Responses input: text, or a list of items the relay can read whole."""
+    if items is None or isinstance(items, str):
+        return None
+    if not isinstance(items, list):
+        return "unknown_content", "input"
+    for item in items:
+        if not isinstance(item, dict):
+            return "unknown_content", "input"
+        kind = item.get("type")
+        if kind is None and "type" not in item and isinstance(item.get("role"), str):
+            kind = "message"
+        if kind == SERVER_STATE_ITEM:
+            return "server_state", SERVER_STATE_ITEM
+        if not isinstance(kind, str):
+            # With no type and no role, OpenAI may read the item as a reference by id.
+            return "server_state", "untyped_item"
+        if kind not in INPUT_ITEM_TYPES:
+            return "unknown_content", _named(kind)
+        if kind == "reasoning" and not isinstance(item.get("encrypted_content"), str):
+            # Without its content, a reasoning item names a stored one by its id.
+            return "server_state", "reasoning_without_encrypted_content"
+        for key in ("content", "output"):
+            refusal = _parts_refusal(item.get(key), RESPONSES)
+            if refusal is not None:
+                return refusal
     return None
+
+
+def _chat_messages_refusal(messages: Any) -> Refusal | None:
+    for message in messages if isinstance(messages, list) else []:
+        if isinstance(message, dict):
+            refusal = _parts_refusal(message.get("content"), CHAT_COMPLETIONS)
+            if refusal is not None:
+                return refusal
+    return None
+
+
+def _parts_refusal(parts: Any, target: str) -> Refusal | None:
+    """A message's or tool output's content: text, or parts that carry their content inline.
+    A reasoning item's ``content`` holds its own reasoning text, which this passes too."""
+    if parts is None or isinstance(parts, str) or not isinstance(parts, list):
+        return None
+    for part in parts:
+        if not isinstance(part, dict):
+            return "unknown_content", "content"
+        kind = part.get("type")
+        if kind in ("reasoning_text", "summary_text"):
+            continue
+        detail = part.get("file") if kind == "file" else part
+        if isinstance(detail, dict) and "file_id" in detail:
+            return "server_state", "file_id"
+        if kind not in CONTENT_PART_TYPES[target]:
+            return "unknown_content", _named(kind)
+        if kind == "input_image":
+            url = part.get("image_url")
+        elif kind == "image_url":
+            url = part["image_url"].get("url") if isinstance(part.get("image_url"), dict) else None
+        elif kind == "input_file":
+            if "file_url" in part or not isinstance(part.get("file_data"), str):
+                return "remote_content", kind
+            continue
+        elif kind == "file":
+            if not isinstance(detail, dict) or not isinstance(detail.get("file_data"), str):
+                return "remote_content", kind
+            continue
+        else:
+            continue
+        if not isinstance(url, str) or not url.startswith("data:"):
+            return "remote_content", kind
+    return None
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError("non_standard_constant:" + name)
 
 
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -2293,37 +2430,55 @@ class ModelRelayCollector:
         if target not in COMPLETION_PATHS:
             self._forward(handler, target, body, None)
             return
+        checked = self.upstream == OPENAI_ENGINE
         try:
-            # The OpenAI engine checks what it forwards, so OpenAI must read the same request.
-            unique = _unique_keys if self.upstream == OPENAI_ENGINE else None
-            request = json.loads(body, object_pairs_hook=unique)
+            # The OpenAI engine checks what it forwards, so OpenAI must read the same request:
+            # standard JSON in UTF-8, without a byte-order mark, NaN or Infinity, and with no
+            # key named twice.
+            request = (
+                json.loads(
+                    body.decode("utf-8"),
+                    object_pairs_hook=_unique_keys,
+                    parse_constant=_no_constant,
+                )
+                if checked
+                else json.loads(body)
+            )
         except (ValueError, RecursionError):
             handler.send_error(400)
             return
-        request = request if isinstance(request, dict) else {}
-        # Several choices in one stream would each report usage; pi asks for one.
-        if target == CHAT_COMPLETIONS and request.get("n", 1) != 1:
-            handler.send_error(400)
-            return
-        if self.upstream == OPENAI_ENGINE and (refusal := _openai_refusal(request, target)):
+        if checked and (refusal := _openai_refusal(request, target, self.plan.spec.served_model)):
             self._refuse(handler, request, *refusal)
+            return
+        request = request if isinstance(request, dict) else {}
+        # Several choices in one stream would each report usage; pi asks for one. ``true`` is
+        # not one, though Python compares it equal.
+        choices = request.get("n")
+        if (
+            target == CHAT_COMPLETIONS
+            and choices is not None
+            and (type(choices) is not int or choices != 1)
+        ):
+            handler.send_error(400)
             return
         self._forward(handler, target, body, request)
 
-    def _refuse(self, handler, request: dict, kind: str, state: str) -> None:
-        """Refuses a request that relies on state at OpenAI or a tool OpenAI runs itself, and
-        records it as a failed request that never reached the API, so the run's measurements
-        say why (#322)."""
+    def _refuse(self, handler, request: Any, kind: str, state: str) -> None:
+        """Answers a request the OpenAI engine will not forward, and records it as refused: it
+        never reached OpenAI and cost nothing, so it is counted apart from failed requests and
+        leaves the run's usage complete (#322)."""
         reason = f"request_uses_{kind}:{state}"
         now = int(time.time() * 1000)
         identity = "relay-" + uuid.uuid4().hex
+        model = request.get("model") if isinstance(request, dict) else None
         self.record(
             {
                 "id": identity,
                 "kind": "response",
                 "response_id": identity,
                 "thread_id": THREAD_ID,
-                "requested_model": _kept(request.get("model"), 256),
+                "requested_model": _kept(model, 256),
+                "refused": True,
                 "status": 400,
                 "error": reason,
                 "usage": None,
@@ -2339,13 +2494,7 @@ class ModelRelayCollector:
                     "type": "invalid_request_error",
                     "code": "relay_refused_" + kind,
                     "param": state,
-                    "message": (
-                        f"The benchmark relay refuses {state}: it cannot record state kept at"
-                        " OpenAI. Send the whole conversation in each request."
-                        if kind == "server_state"
-                        else f"The benchmark relay refuses {state}: the run has no internet,"
-                        " and a tool OpenAI runs itself would reach it. Use function tools."
-                    ),
+                    "message": f"The benchmark relay refuses {state}: " + REFUSAL_MESSAGES[kind],
                 }
             }
         ).encode()
@@ -2711,6 +2860,10 @@ def summarize_model_events(events, *, exit_kind: str, collection_reasons=()) -> 
             "timestamp_ms": start.get("timestamp_ms"),
         }
     rows = sorted(unique.values(), key=lambda row: row.get("timestamp_ms") or 0)
+    # A request the relay refused never reached the API and cost nothing: it is counted apart,
+    # so it never leaves the run's usage incomplete (#322).
+    refused = [row for row in rows if row.get("refused") is True]
+    rows = [row for row in rows if row.get("refused") is not True]
     completed = [row for row in rows if row.get("status") == 200 and not row.get("error")]
     failed = len(rows) - len(completed)
     if failed:
@@ -2753,6 +2906,8 @@ def summarize_model_events(events, *, exit_kind: str, collection_reasons=()) -> 
             "requests_with_parameter_overrides": sum(
                 1 for row in rows if row.get("request_parameters")
             ),
+            # Only a run that had a request refused says so, so other runs record as before.
+            **({"refused_requests": len(refused)} if refused else {}),
         },
         subagent_threads=None,
         subagents=None,

@@ -3165,7 +3165,11 @@ def test_the_openai_relay_adds_the_hosts_key_and_records_the_run(openai_upstream
                 ("/v1/responses", {**streamed, "tools": [{"type": "web_search"}]}, workload),
                 (
                     "/v1/chat/completions",
-                    {"messages": [{"role": "user", "content": "go"}], "web_search_options": {}},
+                    {
+                        "model": "gpt-6.2-sol",
+                        "messages": [{"role": "user", "content": "go"}],
+                        "web_search_options": {},
+                    },
                     workload,
                 ),
                 # Anthropic's API is not OpenAI's; the relay refuses it.
@@ -3206,9 +3210,13 @@ def test_the_openai_relay_adds_the_hosts_key_and_records_the_run(openai_upstream
     # $10 per million tokens.
     prices = {row["response_id"]: row for row in measurements["request_prices"]}
     assert prices[streamed_row["response_id"]]["usd"] == "0.000156"
-    assert measurements["coverage"]["relayed_requests"] == 7
-    assert measurements["coverage"]["failed_requests"] == 4
-    assert "relayed_request_incomplete" in measurements["usage"]["reasons"]
+    # Refused requests never reached OpenAI and cost nothing: they are counted apart and leave
+    # the run's usage and cost complete.
+    assert measurements["coverage"]["relayed_requests"] == 3
+    assert measurements["coverage"]["failed_requests"] == 0
+    assert measurements["coverage"]["refused_requests"] == 4
+    assert "relayed_request_incomplete" not in measurements["usage"]["reasons"]
+    assert measurements["run_cost"]["completeness"] == "complete"
     events = [json.loads(line) for line in (run_dir / "observations.events.jsonl").open()]
     responses = [event for event in events if event["kind"] == "response"]
     assert {event["upstream"] for event in responses} == {"openai"}
@@ -3264,7 +3272,11 @@ def test_a_responses_result_counts_only_when_openai_finished_it(
             [
                 (
                     "/v1/responses",
-                    {"stream": stream, "input": [{"role": "user", "content": last}]},
+                    {
+                        "model": "gpt-6.2-sol",
+                        "stream": stream,
+                        "input": [{"role": "user", "content": last}],
+                    },
                     {},
                 )
             ],
@@ -3392,46 +3404,241 @@ def test_responses_input_as_text_is_one_user_turn():
     assert not _opens_conversation([{"type": "reasoning", "summary": []}])
 
 
+SOL = "gpt-6.2-sol"
+HTTPS_IMAGE = "https://example.com/x.png"
+DATA_IMAGE = "data:image/png;base64,AAAA"
+
+
+def responses_with(*content):
+    return {"input": [{"role": "user", "content": list(content)}]}
+
+
+def chat_with(*content):
+    return {"messages": [{"role": "user", "content": list(content)}]}
+
+
 @pytest.mark.parametrize(
     ("request_document", "target", "refusal"),
     [
+        # What passes: the construct's model, client tools, inline content, no stored state.
+        ({"input": "task"}, "/v1/responses", None),
         ({"tools": [{"type": "function", "name": "shell"}]}, "/v1/responses", None),
         ({"tools": [{"type": "custom", "name": "apply_patch"}]}, "/v1/responses", None),
         ({"background": False, "previous_response_id": None}, "/v1/responses", None),
+        ({"input": [{"role": "user", "content": "x"}]}, "/v1/responses", None),
+        (responses_with({"type": "input_image", "image_url": DATA_IMAGE}), "/v1/responses", None),
+        (
+            responses_with({"type": "input_file", "filename": "a.pdf", "file_data": DATA_IMAGE}),
+            "/v1/responses",
+            None,
+        ),
+        (
+            {
+                "input": [
+                    {"type": "reasoning", "id": "rs_1", "encrypted_content": "e", "summary": []}
+                ]
+            },
+            "/v1/responses",
+            None,
+        ),
+        (
+            chat_with({"type": "image_url", "image_url": {"url": DATA_IMAGE}}),
+            "/v1/chat/completions",
+            None,
+        ),
+        ({"tool_choice": "auto"}, "/v1/responses", None),
+        ({"tool_choice": {"type": "function", "name": "shell"}}, "/v1/responses", None),
+        (
+            {
+                "tool_choice": {
+                    "type": "allowed_tools",
+                    "mode": "auto",
+                    "tools": [{"type": "function"}],
+                }
+            },
+            "/v1/responses",
+            None,
+        ),
+        # Server state is a Responses notion; Chat Completions has no such keys to refuse.
+        ({"prompt": "x"}, "/v1/chat/completions", None),
+        # Another model than the construct's: a search model, or any other spend.
+        (
+            {"model": "gpt-4o-search-preview"},
+            "/v1/chat/completions",
+            ("other_model", "gpt-4o-search-preview"),
+        ),
+        ({"model": None}, "/v1/responses", ("other_model", "None")),
+        # State kept at OpenAI.
         ({"conversation": "conv_1"}, "/v1/responses", ("server_state", "conversation")),
         ({"prompt": {"id": "pmpt_1"}}, "/v1/responses", ("server_state", "prompt")),
         ({"background": True}, "/v1/responses", ("server_state", "background")),
+        ({"background": 0}, "/v1/responses", ("server_state", "background")),
+        (
+            responses_with({"type": "input_file", "file_id": "file-1"}),
+            "/v1/responses",
+            ("server_state", "file_id"),
+        ),
+        (
+            responses_with({"type": "input_image", "file_id": "file-1"}),
+            "/v1/responses",
+            ("server_state", "file_id"),
+        ),
+        (
+            chat_with({"type": "file", "file": {"file_id": "file-1"}}),
+            "/v1/chat/completions",
+            ("server_state", "file_id"),
+        ),
+        (
+            {"store": True, "input": [{"type": "reasoning", "id": "rs_other", "summary": []}]},
+            "/v1/responses",
+            ("server_state", "reasoning_without_encrypted_content"),
+        ),
+        ({"input": [{"id": "msg_1"}]}, "/v1/responses", ("server_state", "untyped_item")),
+        (
+            {"input": [{"type": None, "role": "user"}]},
+            "/v1/responses",
+            ("server_state", "untyped_item"),
+        ),
+        ({"input": [{"type": 1}]}, "/v1/responses", ("server_state", "untyped_item")),
+        (
+            {"input": [{"type": "item_reference", "id": "m"}]},
+            "/v1/responses",
+            ("server_state", "item_reference"),
+        ),
+        # Content OpenAI would fetch from the internet.
+        (
+            responses_with({"type": "input_image", "image_url": HTTPS_IMAGE}),
+            "/v1/responses",
+            ("remote_content", "input_image"),
+        ),
+        (
+            responses_with({"type": "input_file", "file_url": "https://example.com/a.pdf"}),
+            "/v1/responses",
+            ("remote_content", "input_file"),
+        ),
+        (
+            {
+                "input": [
+                    {
+                        "type": "function_call_output",
+                        "call_id": "c",
+                        "output": [{"type": "input_image", "image_url": HTTPS_IMAGE}],
+                    }
+                ]
+            },
+            "/v1/responses",
+            ("remote_content", "input_image"),
+        ),
+        (
+            chat_with({"type": "image_url", "image_url": {"url": HTTPS_IMAGE}}),
+            "/v1/chat/completions",
+            ("remote_content", "image_url"),
+        ),
+        # Content or items the relay does not know are refused until they are.
+        (
+            chat_with({"type": "input_audio", "input_audio": {"data": "AA", "format": "wav"}}),
+            "/v1/chat/completions",
+            ("unknown_content", "input_audio"),
+        ),
+        (
+            {"input": [{"type": "web_search_call", "id": "ws_1"}]},
+            "/v1/responses",
+            ("unknown_content", "web_search_call"),
+        ),
+        # Tools OpenAI runs itself, offered or chosen.
         ({"tools": [{"type": "mcp"}]}, "/v1/responses", ("hosted_tool", "mcp")),
         ({"tools": [{"type": "file_search"}]}, "/v1/responses", ("hosted_tool", "file_search")),
+        ({"tools": [{"type": "Function"}]}, "/v1/responses", ("hosted_tool", "Function")),
         ({"tools": ["web_search"]}, "/v1/responses", ("hosted_tool", "None")),
         ({"tools": {"type": "web_search"}}, "/v1/responses", ("hosted_tool", "tools")),
         ({"web_search_options": {}}, "/v1/chat/completions", ("hosted_tool", "web_search_options")),
-        # Server state is a Responses notion; Chat Completions has no such keys to refuse.
-        ({"prompt": "x"}, "/v1/chat/completions", None),
+        (
+            {"tool_choice": {"type": "web_search_preview"}},
+            "/v1/responses",
+            ("hosted_tool", "web_search_preview"),
+        ),
+        ({"tool_choice": "web_search"}, "/v1/responses", ("hosted_tool", "web_search")),
+        (
+            {"tool_choice": {"type": "allowed_tools", "tools": [{"type": "web_search"}]}},
+            "/v1/responses",
+            ("hosted_tool", "web_search"),
+        ),
+        (
+            {
+                "tool_choice": {
+                    "type": "allowed_tools",
+                    "allowed_tools": {"tools": [{"type": "mcp"}]},
+                }
+            },
+            "/v1/chat/completions",
+            ("hosted_tool", "mcp"),
+        ),
     ],
 )
-def test_the_openai_engine_refuses_state_and_tools_it_cannot_observe(
+def test_the_openai_engine_refuses_what_it_cannot_observe_or_would_reach_the_internet(
     request_document, target, refusal
 ):
     from silverquillm.karn.model_server import _openai_refusal
 
-    assert _openai_refusal(request_document, target) == refusal
+    request = {"model": SOL, **request_document}
+    assert _openai_refusal(request, target, SOL) == refusal
 
 
-def test_an_openai_request_naming_a_key_twice_is_refused(openai_upstream, tmp_path):
+def test_a_body_that_is_not_one_json_object_is_refused():
+    from silverquillm.karn.model_server import _openai_refusal
+
+    for body in ([{"model": SOL}], "x", 1, None):
+        assert _openai_refusal(body, "/v1/responses", SOL) == ("invalid_body", "not_an_object")
+
+
+@pytest.mark.parametrize(
+    ("body", "recorded"),
+    [
+        # Python and OpenAI could read these differently, so OpenAI never sees them.
+        (
+            b'{"model": "gpt-6.2-sol", "input": "task", "tools": [], "tools": [{"type": "web_search"}]}',
+            False,
+        ),
+        (
+            b'{"model": "gpt-6.2-sol", "input": "x", "tools": [{"type": "function", "type": "web_search"}]}',
+            False,
+        ),
+        (b'{"model": "gpt-6.2-sol", "input": "x", "temperature": NaN}', False),
+        (b"\xef\xbb\xbf" + json.dumps({"model": SOL, "input": "x"}).encode(), False),
+        (json.dumps({"model": SOL, "input": "x"}).encode("utf-16-le"), False),
+        (b'{"model": "gpt-6.2-sol", "input": "x", "t\\u006fols": [{"type": "web_search"}]}', True),
+        (json.dumps([{"model": SOL, "tools": [{"type": "web_search"}]}]).encode(), True),
+        (json.dumps({"model": SOL, "messages": [], "n": True}).encode(), False),
+    ],
+)
+def test_an_openai_request_the_relay_cannot_read_as_openai_does_is_refused(
+    openai_upstream, tmp_path, body, recorded
+):
     from silverquillm.karn.model_server import OpenAIRelayCollector, plan_hosted_relay
 
     openai_key(tmp_path / "state")
     plan = plan_hosted_relay(model_server_spec(openai_runtime()), tmp_path / "state")
+    path = "/v1/chat/completions" if b'"messages"' in body else "/v1/responses"
     with OpenAIRelayCollector(tmp_path / "run", plan=plan) as collector:
-        body = b'{"input": "task", "tools": [], "tools": [{"type": "web_search"}]}'
         request = urllib.request.Request(
-            collector.endpoint + "/v1/responses",
-            data=body,
-            headers={"Content-Type": "application/json"},
+            collector.endpoint + path, data=body, headers={"Content-Type": "application/json"}
         )
         with pytest.raises(urllib.error.HTTPError) as refused:
             urllib.request.urlopen(request, timeout=10)
         assert refused.value.code == 400
-        collector.finalize(exit_kind="completed")
+        measurements = collector.finalize(exit_kind="completed")
     assert not Path(str(openai_upstream.binary) + ".paths").exists()
+    # A body read as a request is recorded as refused; one that could not be read is not.
+    assert measurements["coverage"].get("refused_requests", 0) == recorded
+    assert measurements["coverage"]["failed_requests"] == 0
+
+
+def test_a_directory_named_like_a_key_is_refused_not_raised(tmp_path):
+    from silverquillm.karn.model_server import RelaySlot, RelaySlotClaim, plan_hosted_relay
+
+    keys = tmp_path / "api-keys" / "openai"
+    (keys / "org-a").mkdir(parents=True)
+    spec = model_server_spec(openai_runtime())
+    claim = RelaySlotClaim(RelaySlot(0, tmp_path / "0.lock"), None)
+    with pytest.raises(KarnError, match="model_relay_api_key_permissions"):
+        plan_hosted_relay(spec, tmp_path, claim)
