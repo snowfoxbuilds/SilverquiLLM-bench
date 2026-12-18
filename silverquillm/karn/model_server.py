@@ -210,6 +210,8 @@ SERVER_STATE_ITEM = "item_reference"
 CLIENT_TOOL_TYPES = frozenset({"function", "custom", "local_shell"})
 # A Chat Completions key that has OpenAI search the web for the answer.
 HOSTED_SEARCH_KEY = "web_search_options"
+# A model that searches the web on every request, such as ``gpt-4o-search-preview``.
+SEARCH_MODEL = re.compile(r"(^|-)search(-|$)")
 # A ``tool_choice`` given as text: none of these names a tool.
 TOOL_CHOICE_MODES = frozenset({"auto", "none", "required"})
 # Responses input items the relay passes, by type. Any other type is refused, so a kind of
@@ -2156,6 +2158,13 @@ def _openai_refusal(request: Any, target: str, served_model: str) -> Refusal | N
         return "invalid_body", "not_an_object"
     if request.get("model") != served_model:
         return "other_model", _named(request.get("model"))
+    if SEARCH_MODEL.search(served_model):
+        # A search model searches the web on every request, whatever the request says.
+        return "hosted_tool", "search_model"
+    if "store" in request and request["store"] is not False:
+        # Nothing is left at OpenAI either: only an explicit false, or none at all, which a
+        # Responses request is then sent with (``_stateless_body``); null means the default.
+        return "server_state", "store"
     if target == CHAT_COMPLETIONS:
         if request.get(HOSTED_SEARCH_KEY) is not None:
             return "hosted_tool", HOSTED_SEARCH_KEY
@@ -2234,6 +2243,9 @@ def _items_refusal(items: Any) -> Refusal | None:
 def _chat_messages_refusal(messages: Any) -> Refusal | None:
     for message in messages if isinstance(messages, list) else []:
         if isinstance(message, dict):
+            if message.get("audio") is not None:
+                # An earlier assistant audio response, named by its id at OpenAI.
+                return "server_state", "audio"
             refusal = _parts_refusal(message.get("content"), CHAT_COMPLETIONS)
             if refusal is not None:
                 return refusal
@@ -2275,6 +2287,16 @@ def _parts_refusal(parts: Any, target: str) -> Refusal | None:
         if not isinstance(url, str) or not url.startswith("data:"):
             return "remote_content", kind
     return None
+
+
+def _stateless_body(request: dict, body: bytes) -> tuple[dict, bytes]:
+    """A request that leaves nothing at OpenAI: one that omits ``store``, which OpenAI's
+    Responses API defaults to true, is sent with ``store: false``, re-serialized from the
+    object the relay checked. A request that names ``store`` is sent as written."""
+    if "store" in request:
+        return request, body
+    request = {**request, "store": False}
+    return request, json.dumps(request, ensure_ascii=False).encode()
 
 
 def _unreadable(failure: Exception) -> str:
@@ -2518,15 +2540,11 @@ class ModelRelayCollector:
         if checked and (refusal := _openai_refusal(request, target, self.plan.spec.served_model)):
             self._refuse(handler, request, *refusal)
             return
+        if checked and target == RESPONSES:
+            request, body = _stateless_body(request, body)
         request = request if isinstance(request, dict) else {}
-        # Several choices in one stream would each report usage; pi asks for one. ``true`` is
-        # not one, though Python compares it equal.
-        choices = request.get("n")
-        if (
-            target == CHAT_COMPLETIONS
-            and choices is not None
-            and (type(choices) is not int or choices != 1)
-        ):
+        # Several choices in one stream would each report usage; pi asks for one.
+        if target == CHAT_COMPLETIONS and request.get("n", 1) != 1:
             handler.send_error(400)
             return
         self._forward(handler, target, body, request)
@@ -2539,7 +2557,7 @@ class ModelRelayCollector:
         now = int(time.time() * 1000)
         identity = "relay-" + uuid.uuid4().hex
         readable = isinstance(request, dict)
-        self.record(
+        recorded = self.record(
             {
                 "id": identity,
                 "kind": "response",
@@ -2557,6 +2575,9 @@ class ModelRelayCollector:
             },
             None,
         )
+        if not recorded:
+            # The refusal stands; the run's measurements say one went unrecorded.
+            self.mark_incomplete("relay_refusal_unrecorded")
         body = json.dumps(
             {
                 "error": {
@@ -2932,6 +2953,9 @@ def summarize_model_events(events, *, exit_kind: str, collection_reasons=()) -> 
     # A request the relay refused never reached the API and cost nothing: it is counted apart,
     # so it never leaves the run's usage incomplete (#322).
     refused = [row for row in rows if row.get("refused") is True]
+    # Whether the run relayed to a provider's API, judged before refusals are set apart, so a
+    # run whose every request was refused still has a known cost of zero.
+    hosted = any(row.get("upstream") in HOSTED_APIS for row in rows)
     rows = [row for row in rows if row.get("refused") is not True]
     completed = [row for row in rows if row.get("status") == 200 and not row.get("error")]
     failed = len(rows) - len(completed)
@@ -2983,7 +3007,7 @@ def summarize_model_events(events, *, exit_kind: str, collection_reasons=()) -> 
         subagents_reason="threads_not_observable",
         # A local server's name is an alias the recipe chose, so no hosted model's price
         # applies to it; requests relayed to a provider's API are priced like its CLI's runs.
-        prices=MODEL_PRICES if any(row.get("upstream") in HOSTED_APIS for row in rows) else {},
+        prices=MODEL_PRICES if hosted else {},
     )
     measurements["server_timings"] = server_timings(completed)
     return measurements

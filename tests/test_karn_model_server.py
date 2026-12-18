@@ -82,6 +82,8 @@ class Handler(BaseHTTPRequestHandler):
             out.write(self.path + "\n")
         with open(sys.argv[0] + ".headers", "a") as out:
             out.write(json.dumps({k.lower(): v for k, v in self.headers.items()}) + "\n")
+        with open(sys.argv[0] + ".bodies", "a") as out:
+            out.write(json.dumps(request) + "\n")
         if self.path.startswith("/v1/messages"):
             return self.messages(request)
         if self.path == "/v1/responses":
@@ -3500,9 +3502,19 @@ def chat_with(*content):
             ("server_state", "file_id"),
         ),
         (
-            {"store": True, "input": [{"type": "reasoning", "id": "rs_other", "summary": []}]},
+            {"input": [{"type": "reasoning", "id": "rs_other", "summary": []}]},
             "/v1/responses",
             ("server_state", "reasoning_without_encrypted_content"),
+        ),
+        # Nothing is stored at OpenAI: only false, or none, which the relay then sends.
+        ({"store": True}, "/v1/responses", ("server_state", "store")),
+        ({"store": None}, "/v1/responses", ("server_state", "store")),
+        ({"store": True}, "/v1/chat/completions", ("server_state", "store")),
+        ({"store": False}, "/v1/responses", None),
+        (
+            {"messages": [{"role": "assistant", "audio": {"id": "audio_1"}}]},
+            "/v1/chat/completions",
+            ("server_state", "audio"),
         ),
         ({"input": [{"id": "msg_1"}]}, "/v1/responses", ("server_state", "untyped_item")),
         (
@@ -3767,3 +3779,61 @@ def test_a_directory_named_like_a_key_is_refused_not_raised(tmp_path):
     claim = RelaySlotClaim(RelaySlot(0, tmp_path / "0.lock"), None)
     with pytest.raises(KarnError, match="model_relay_api_key_permissions"):
         plan_hosted_relay(spec, tmp_path, claim)
+
+
+def test_a_search_model_is_refused_even_as_the_constructs_own():
+    from silverquillm.karn.model_server import _openai_refusal
+
+    search = "gpt-4o-search-preview"
+    request = {"model": search, "messages": [{"role": "user", "content": "x"}]}
+    assert _openai_refusal(request, "/v1/chat/completions", search) == (
+        "hosted_tool",
+        "search_model",
+    )
+    # A name that only contains the word elsewhere is no search model.
+    assert _openai_refusal({"model": "researcher-1"}, "/v1/responses", "researcher-1") is None
+
+
+def test_a_responses_request_is_sent_stateless_and_a_refusal_only_run_costs_nothing(
+    openai_upstream, tmp_path, monkeypatch
+):
+    from silverquillm.karn.model_server import OpenAIRelayCollector, plan_hosted_relay
+
+    openai_key(tmp_path / "state")
+    plan = plan_hosted_relay(model_server_spec(openai_runtime()), tmp_path / "state")
+    replay = {
+        "model": SOL,
+        "store": False,
+        "input": [
+            {"type": "reasoning", "id": "rs_1", "encrypted_content": "e", "summary": []},
+            {"role": "user", "content": "go on"},
+        ],
+    }
+    with OpenAIRelayCollector(tmp_path / "run", plan=plan) as collector:
+        post(collector.endpoint + "/v1/responses", {"model": SOL, "input": "task"})
+        post(collector.endpoint + "/v1/responses", replay)
+        collector.finalize(exit_kind="completed")
+    bodies = Path(str(openai_upstream.binary) + ".bodies").read_text().splitlines()
+    sent = [json.loads(line) for line in bodies]
+    # An omitted store is sent as false; an explicit false and encrypted reasoning pass as is.
+    assert sent == [{"model": SOL, "input": "task", "store": False}, replay]
+
+    with OpenAIRelayCollector(tmp_path / "refused", plan=plan) as collector:
+        with pytest.raises(urllib.error.HTTPError):
+            post(collector.endpoint + "/v1/responses", {"model": SOL, "store": True})
+        measurements = collector.finalize(exit_kind="completed")
+    # Only refusals: nothing was billed, so the cost is a known zero, not a missing one.
+    assert measurements["coverage"]["refused_requests"] == 1
+    assert measurements["run_cost"]["completeness"] == "complete"
+    assert measurements["run_cost"]["value"] is not None
+    events = [json.loads(line) for line in (tmp_path / "refused/observations.events.jsonl").open()]
+    assert summarize_events(events, exit_kind="completed", adapter="model_server") == measurements
+
+    # A refusal that cannot be written still refuses, and the run says one went unrecorded.
+    with OpenAIRelayCollector(tmp_path / "unwritten", plan=plan) as collector:
+        monkeypatch.setattr(collector, "record", lambda *args: False)
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            post(collector.endpoint + "/v1/responses", {"model": SOL, "store": True})
+        assert refused.value.code == 400
+        measurements = collector.finalize(exit_kind="completed")
+    assert "relay_refusal_unrecorded" in measurements["usage"]["reasons"]
