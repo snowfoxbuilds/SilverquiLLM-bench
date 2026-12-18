@@ -103,7 +103,8 @@ def _execute(**kwargs):
         elif plugin == "openai-relay":
             claim = claim_relay_slot(state, RELAY_SLOTS, "openai")
             held.callback(claim.release)
-            kwargs["on_relay_slot_selected"](claim.slot.index, "openai")
+            kwargs["on_relay_pool_selected"]("openai")
+            kwargs["on_relay_slot_selected"](claim.slot.index)
             started = f"openai-{claim.slot.index}"
         elif plugin != "unpooled":
             if name.startswith("after-fable"):

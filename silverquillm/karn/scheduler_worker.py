@@ -81,11 +81,18 @@ def execute_worker(connection, executor, arguments):
         if not send("gpu_slot", slot):
             raise KeyboardInterrupt
 
-    def relay_slot_selected(slot, engine=ANTHROPIC_ENGINE):
-        relay_slots.append(engine)
-        # The engine's own relay pool first, so the scheduler judges the entry's queue order
-        # among that engine's entries (#322).
-        if not send("relay_pool", engine + "_relay") or not send("relay_slot", slot):
+    relay_engines = []
+
+    def relay_pool_selected(engine):
+        # The engine's own relay pool, before its slot, so the scheduler judges the entry's
+        # queue order among that engine's entries (#322).
+        relay_engines.append(engine)
+        if not send("relay_pool", engine + "_relay"):
+            raise KeyboardInterrupt
+
+    def relay_slot_selected(slot):
+        relay_slots.append(slot)
+        if not send("relay_slot", slot):
             raise KeyboardInterrupt
 
     def request(kind, value=None):
@@ -99,7 +106,8 @@ def execute_worker(connection, executor, arguments):
             if gpu_slots:
                 raise ModelServerBusyError()
             if relay_slots:
-                raise RELAY_BUSY_ERRORS[relay_slots[-1]]()
+                engine = relay_engines[-1] if relay_engines else ANTHROPIC_ENGINE
+                raise RELAY_BUSY_ERRORS[engine]()
             raise LoginPoolBusyError(
                 "login_pool_busy:" + (value.split("/", 1)[0] if value else "unpooled")
             )
@@ -113,6 +121,7 @@ def execute_worker(connection, executor, arguments):
             on_login_released=lambda: send("released"),
             on_gpu_slot_selected=gpu_slot_selected,
             on_relay_slot_selected=relay_slot_selected,
+            on_relay_pool_selected=relay_pool_selected,
             on_launch=lambda: request("launch"),
         )
         send("result", record_outcome(result))

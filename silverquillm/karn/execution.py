@@ -387,6 +387,7 @@ def run_benchmark(
     on_login_released=None,
     on_gpu_slot_selected=None,
     on_relay_slot_selected=None,
+    on_relay_pool_selected=None,
     allow_dirty: bool = False,
     model_server_host: ModelServerHost | None = None,
 ) -> KarnRunRecord:
@@ -430,8 +431,12 @@ def run_benchmark(
             )
             held.callback(relay.release)
             model_server = plan_hosted_relay(spec, state_root, relay)
+            # The engine first, apart from the slot index, so a one-argument slot hook keeps
+            # working.
+            if on_relay_pool_selected is not None:
+                on_relay_pool_selected(spec.engine)
             if on_relay_slot_selected is not None:
-                on_relay_slot_selected(relay.slot.index, spec.engine)
+                on_relay_slot_selected(relay.slot.index)
         elif spec is not None:
             # First, so a run the scheduler admitted on a stale reading is refused before it
             # pays for the preflight and the version probe.

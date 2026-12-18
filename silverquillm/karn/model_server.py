@@ -230,6 +230,13 @@ CONTENT_PART_TYPES = {
     RESPONSES: frozenset({"input_text", "output_text", "refusal", "input_image", "input_file"}),
     CHAT_COMPLETIONS: frozenset({"text", "refusal", "image_url", "file"}),
 }
+# Responses stream events that carry a piece of the model's text or reasoning.
+RESPONSE_TEXT_DELTAS = frozenset(
+    {
+        *("response.output_text.delta", "response.refusal.delta"),
+        *("response.reasoning_summary_text.delta", "response.reasoning_text.delta"),
+    }
+)
 # Responses output items the model wrote, as opposed to input the agent added.
 RESPONSE_OUTPUT_ITEMS = frozenset(
     {"reasoning", "function_call", "custom_tool_call", "local_shell_call", "web_search_call"}
@@ -269,6 +276,12 @@ class HostedApi:
     @property
     def busy_reason(self) -> str:
         return self.engine + "_relay_busy"
+
+    @property
+    def recorded_upstream(self) -> str:
+        """``run_metadata.model_server.upstream``: the provider, as the response events name
+        it (#322); the Anthropic engine keeps the URL its records have always held."""
+        return "https://" + self.host if self.engine == ANTHROPIC_ENGINE else self.engine
 
 
 HOSTED_APIS = {
@@ -364,7 +377,7 @@ class ModelServerSpec:
         if self.hosted_api is not None:
             document = {
                 "engine": self.engine,
-                "upstream": "https://" + self.hosted_api.host,
+                "upstream": self.hosted_api.recorded_upstream,
                 "served_model": self.served_model,
             }
             if self.request_timeout_seconds is not None:
@@ -504,7 +517,8 @@ def model_server_spec(runtime: dict) -> ModelServerSpec | None:
         document = json.loads(environment[MODEL_SERVER_ENV])
     except ValueError:
         raise KarnError("model_server_spec_invalid") from None
-    if isinstance(document, dict) and document.get("engine") in HOSTED_APIS:
+    engine = document.get("engine") if isinstance(document, dict) else None
+    if isinstance(engine, str) and engine in HOSTED_APIS:
         return _hosted_spec(document, runtime)
     optional = {"environment", "ready_timeout_seconds", "request_timeout_seconds"}
     if (
@@ -1879,8 +1893,9 @@ class _Response:
             message = choice.get("delta" if delta else "message") or {}
             if not isinstance(message, dict):
                 continue
-            if isinstance(message.get("content"), str):
-                self.content.append(message["content"])
+            for key in ("content", "refusal"):
+                if isinstance(message.get(key), str):
+                    self.content.append(message[key])
             if isinstance(message.get("reasoning_content"), str):
                 self.reasoning.append(message["reasoning_content"])
             for position, call in enumerate(message.get("tool_calls") or []):
@@ -1889,9 +1904,23 @@ class _Response:
                 index = call.get("index", position) if delta else position
                 row = self.tool_calls.setdefault(index, {"id": None, "name": "", "arguments": ""})
                 row["id"] = call.get("id") or row["id"]
-                function = call.get("function") or {}
-                row["name"] += function.get("name") or ""
-                row["arguments"] += function.get("arguments") or ""
+                # A function tool's call, or a custom tool's, which carries ``input``.
+                function = call.get("function") or call.get("custom") or {}
+                self._extend(row, function)
+            legacy = message.get("function_call")
+            if isinstance(legacy, dict):
+                # The deprecated single function call, before ``tool_calls``.
+                row = self.tool_calls.setdefault(-1, {"id": None, "name": "", "arguments": ""})
+                self._extend(row, legacy)
+
+    @staticmethod
+    def _extend(row: dict[str, Any], function: Any) -> None:
+        if not isinstance(function, dict):
+            return
+        name = function.get("name")
+        given = function.get("arguments", function.get("input"))
+        row["name"] += name if isinstance(name, str) else ""
+        row["arguments"] += given if isinstance(given, str) else ""
 
     def ingest_message(self, document: dict) -> None:
         """A whole Messages API response, or the message a stream starts with."""
@@ -1980,8 +2009,12 @@ class _Response:
         if isinstance(document.get("usage"), dict):
             self.usage = document["usage"]
             self.usage_reports += 1
+        output = document.get("output")
+        if not isinstance(output, list) or not output:
+            # A failed response may list no output; what the stream had sent stands.
+            return
         self.content, self.reasoning, self.tool_calls = [], [], {}
-        for item in document.get("output") or []:
+        for item in output:
             if isinstance(item, dict):
                 self._output_item(item)
 
@@ -2025,6 +2058,14 @@ class _Response:
             self.failed = True
             self.finish_reason = self.finish_reason or "error"
             self.stream_done = True
+        elif kind in RESPONSE_TEXT_DELTAS and isinstance(event.get("delta"), str):
+            # Kept until a final response replaces it, so a cut stream keeps what it said.
+            target = self.reasoning if "reasoning" in kind else self.content
+            target.append(event["delta"])
+        elif kind == "response.output_item.done" and isinstance(event.get("item"), dict):
+            item = event["item"]
+            if item.get("type") in RESPONSE_OUTPUT_ITEMS and item.get("type") != "reasoning":
+                self._output_item(item)
 
     def message(self) -> dict[str, Any]:
         return {
@@ -2098,7 +2139,8 @@ REFUSAL_MESSAGES = {
     " Send it inline, as a data: URL or file_data.",
     "unknown_content": "the relay passes only the input it can record.",
     "other_model": "this run serves only its construct's model.",
-    "invalid_body": "a request must be one JSON object.",
+    "invalid_body": "a request must be one standard JSON object, in UTF-8, naming no key twice.",
+    "unsupported_parameter": "the relay records one choice per request.",
 }
 
 
@@ -2117,6 +2159,11 @@ def _openai_refusal(request: Any, target: str, served_model: str) -> Refusal | N
     if target == CHAT_COMPLETIONS:
         if request.get(HOSTED_SEARCH_KEY) is not None:
             return "hosted_tool", HOSTED_SEARCH_KEY
+        # Several choices in one response would each report usage; ``true`` is not one,
+        # though Python compares it equal.
+        choices = request.get("n")
+        if choices is not None and (type(choices) is not int or choices != 1):
+            return "unsupported_parameter", "n"
         refusal = _chat_messages_refusal(request.get("messages"))
     else:
         for key in SERVER_STATE_KEYS:
@@ -2136,13 +2183,15 @@ def _tools_refusal(tools: Any, choice: Any) -> Refusal | None:
         return "hosted_tool", "tools"
     for tool in tools or []:
         kind = tool.get("type") if isinstance(tool, dict) else None
-        if kind not in CLIENT_TOOL_TYPES:
+        if not isinstance(kind, str) or kind not in CLIENT_TOOL_TYPES:
             return "hosted_tool", _named(kind)
     if choice is None:
         return None
     if isinstance(choice, str):
         return None if choice in TOOL_CHOICE_MODES else ("hosted_tool", _named(choice))
     kind = choice.get("type") if isinstance(choice, dict) else None
+    if not isinstance(kind, str):
+        return "hosted_tool", _named(kind)
     if kind == "allowed_tools":
         # The Responses API lists them in ``tools``; Chat Completions in ``allowed_tools``.
         inner = choice.get("allowed_tools")
@@ -2200,6 +2249,8 @@ def _parts_refusal(parts: Any, target: str) -> Refusal | None:
         if not isinstance(part, dict):
             return "unknown_content", "content"
         kind = part.get("type")
+        if not isinstance(kind, str):
+            return "unknown_content", _named(kind)
         if kind in ("reasoning_text", "summary_text"):
             continue
         detail = part.get("file") if kind == "file" else part
@@ -2224,6 +2275,18 @@ def _parts_refusal(parts: Any, target: str) -> Refusal | None:
         if not isinstance(url, str) or not url.startswith("data:"):
             return "remote_content", kind
     return None
+
+
+def _unreadable(failure: Exception) -> str:
+    """Why a body could not be read as one request, in words that hold none of it."""
+    if isinstance(failure, UnicodeDecodeError):
+        return "not_utf8"
+    if isinstance(failure, RecursionError):
+        return "too_deep"
+    reason = str(failure)
+    if reason in ("duplicate_key",) or reason.startswith("non_standard_constant"):
+        return reason.split(":", 1)[0]
+    return "not_json"
 
 
 def _no_constant(name: str) -> Any:
@@ -2444,8 +2507,13 @@ class ModelRelayCollector:
                 if checked
                 else json.loads(body)
             )
-        except (ValueError, RecursionError):
-            handler.send_error(400)
+        except (ValueError, RecursionError) as failure:
+            if checked:
+                # Recorded like any refusal, so a retry that succeeds never hides the attempt;
+                # the record names only why, never the body.
+                self._refuse(handler, None, "invalid_body", _unreadable(failure))
+            else:
+                handler.send_error(400)
             return
         if checked and (refusal := _openai_refusal(request, target, self.plan.spec.served_model)):
             self._refuse(handler, request, *refusal)
@@ -2470,14 +2538,15 @@ class ModelRelayCollector:
         reason = f"request_uses_{kind}:{state}"
         now = int(time.time() * 1000)
         identity = "relay-" + uuid.uuid4().hex
-        model = request.get("model") if isinstance(request, dict) else None
+        readable = isinstance(request, dict)
         self.record(
             {
                 "id": identity,
                 "kind": "response",
                 "response_id": identity,
                 "thread_id": THREAD_ID,
-                "requested_model": _kept(model, 256),
+                "requested_model": _kept(request.get("model"), 256) if readable else None,
+                "reasoning_effort": _kept(_reasoning_effort(request), 64) if readable else None,
                 "refused": True,
                 "status": 400,
                 "error": reason,

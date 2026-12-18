@@ -2868,7 +2868,15 @@ def test_an_anthropic_run_claims_no_gpu_slot_and_recovers_as_recorded(
     opts = anthropic_run(tmp_path)
     anthropic_key(opts["state_root"])
     selected = []
-    record = run_benchmark(**opts, run_id="whole", on_gpu_slot_selected=selected.append)
+    slots = []
+    # The one-argument slot hook of before the OpenAI engine still works.
+    record = run_benchmark(
+        **opts,
+        run_id="whole",
+        on_gpu_slot_selected=selected.append,
+        on_relay_slot_selected=slots.append,
+    )
+    assert slots == [0]
     assert selected == []
     server = record.run_metadata["model_server"]
     assert server == {
@@ -3044,7 +3052,7 @@ def test_the_openai_engine_declares_no_server_and_serves_the_construct_model():
     assert spec.served_model == "gpt-6.2-sol" and spec.request_timeout == 600
     assert spec.to_dict() == {
         "engine": "openai",
-        "upstream": "https://api.openai.com",
+        "upstream": "openai",
         "served_model": "gpt-6.2-sol",
         "request_timeout_seconds": 600,
     }
@@ -3070,7 +3078,8 @@ def test_each_engine_reads_only_its_own_key(tmp_path):
     plan = plan_hosted_relay(spec, tmp_path)
     assert plan.key_file == key.resolve()
     assert plan.to_dict()["host"] == {"api_key": "host_secret", "api_key_name": "default"}
-    assert plan.to_dict()["upstream"] == "https://api.openai.com"
+    # The provider, as #322 names it; the Anthropic engine keeps its URL.
+    assert plan.to_dict()["upstream"] == "openai"
     assert "sk-" not in json.dumps(plan.to_dict())
     anthropic = plan_hosted_relay(model_server_spec(anthropic_runtime()), tmp_path)
     assert anthropic.key_file == (tmp_path / ANTHROPIC_KEY_FILE).resolve()
@@ -3369,18 +3378,20 @@ def test_an_openai_run_claims_its_own_relay_slot_and_recovers_as_recorded(
         run_benchmark(**opts, run_id="refused")
     assert not (opts["results_dir"] / "refused").exists()
     openai_key(opts["state_root"])
-    gpu, relay = [], []
+    gpu, relay, pools = [], [], []
     record = run_benchmark(
         **opts,
         run_id="whole",
         on_gpu_slot_selected=gpu.append,
-        on_relay_slot_selected=lambda *slot: relay.append(slot),
+        # A one-argument slot hook, as before the OpenAI engine, still works.
+        on_relay_slot_selected=relay.append,
+        on_relay_pool_selected=pools.append,
     )
-    assert gpu == [] and relay == [(0, "openai")]
+    assert gpu == [] and relay == [0] and pools == ["openai"]
     server = record.run_metadata["model_server"]
     assert server == {
         "engine": "openai",
-        "upstream": "https://api.openai.com",
+        "upstream": "openai",
         "served_model": "gpt-6.2-sol",
         "host": {"api_key": "host_secret", "api_key_name": "default", "relay_slot": 0},
     }
@@ -3592,45 +3603,159 @@ def test_a_body_that_is_not_one_json_object_is_refused():
 
 
 @pytest.mark.parametrize(
-    ("body", "recorded"),
+    ("body", "reason"),
     [
         # Python and OpenAI could read these differently, so OpenAI never sees them.
         (
-            b'{"model": "gpt-6.2-sol", "input": "task", "tools": [], "tools": [{"type": "web_search"}]}',
-            False,
+            b'{"model": "gpt-6.2-sol", "input": "task", "tools": [], "tools": [{"type": "x"}]}',
+            "invalid_body:duplicate_key",
         ),
         (
-            b'{"model": "gpt-6.2-sol", "input": "x", "tools": [{"type": "function", "type": "web_search"}]}',
-            False,
+            b'{"model": "gpt-6.2-sol", "input": "x", "tools": [{"type": "function", "type": "x"}]}',
+            "invalid_body:duplicate_key",
         ),
-        (b'{"model": "gpt-6.2-sol", "input": "x", "temperature": NaN}', False),
-        (b"\xef\xbb\xbf" + json.dumps({"model": SOL, "input": "x"}).encode(), False),
-        (json.dumps({"model": SOL, "input": "x"}).encode("utf-16-le"), False),
-        (b'{"model": "gpt-6.2-sol", "input": "x", "t\\u006fols": [{"type": "web_search"}]}', True),
-        (json.dumps([{"model": SOL, "tools": [{"type": "web_search"}]}]).encode(), True),
-        (json.dumps({"model": SOL, "messages": [], "n": True}).encode(), False),
+        (
+            b'{"model": "gpt-6.2-sol", "input": "x", "temperature": NaN}',
+            "invalid_body:non_standard_constant",
+        ),
+        (
+            b"\xef\xbb\xbf" + json.dumps({"model": SOL, "input": "x"}).encode(),
+            "invalid_body:not_json",
+        ),
+        # ASCII as UTF-16 decodes as UTF-8 with NULs, which is not JSON.
+        (json.dumps({"model": SOL, "input": "x"}).encode("utf-16-le"), "invalid_body:not_json"),
+        (b'{"model": "gpt-6.2-sol", "input": "\xff"}', "invalid_body:not_utf8"),
+        (
+            b'{"model": "gpt-6.2-sol", "input": "x", "t\\u006fols": [{"type": "web_search"}]}',
+            "hosted_tool:web_search",
+        ),
+        (json.dumps([{"model": SOL}]).encode(), "invalid_body:not_an_object"),
+        (json.dumps({"model": SOL, "messages": [], "n": True}).encode(), "unsupported_parameter:n"),
+        # A discriminator that is not text is refused, never raised.
+        (
+            json.dumps({"model": SOL, "input": "x", "tools": [{"type": {}}]}).encode(),
+            "hosted_tool:{}",
+        ),
+        (
+            json.dumps({"model": SOL, "input": "x", "tool_choice": {"type": []}}).encode(),
+            "hosted_tool:[]",
+        ),
+        (
+            json.dumps(
+                {"model": SOL, "input": [{"role": "user", "content": [{"type": {}}]}]}
+            ).encode(),
+            "unknown_content:{}",
+        ),
     ],
 )
-def test_an_openai_request_the_relay_cannot_read_as_openai_does_is_refused(
-    openai_upstream, tmp_path, body, recorded
+def test_every_openai_request_the_relay_will_not_forward_is_recorded(
+    openai_upstream, tmp_path, monkeypatch, body, reason
 ):
     from silverquillm.karn.model_server import OpenAIRelayCollector, plan_hosted_relay
 
     openai_key(tmp_path / "state")
     plan = plan_hosted_relay(model_server_spec(openai_runtime()), tmp_path / "state")
     path = "/v1/chat/completions" if b'"messages"' in body else "/v1/responses"
-    with OpenAIRelayCollector(tmp_path / "run", plan=plan) as collector:
+    run_dir = tmp_path / "run"
+    with OpenAIRelayCollector(run_dir, plan=plan) as collector:
         request = urllib.request.Request(
             collector.endpoint + path, data=body, headers={"Content-Type": "application/json"}
         )
         with pytest.raises(urllib.error.HTTPError) as refused:
             urllib.request.urlopen(request, timeout=10)
         assert refused.value.code == 400
+        # A retry the relay forwards never hides the refused attempt.
+        assert post(collector.endpoint + "/v1/responses", {"model": SOL, "input": "x"})[0] == 200
         measurements = collector.finalize(exit_kind="completed")
-    assert not Path(str(openai_upstream.binary) + ".paths").exists()
-    # A body read as a request is recorded as refused; one that could not be read is not.
-    assert measurements["coverage"].get("refused_requests", 0) == recorded
+    assert Path(str(openai_upstream.binary) + ".paths").read_text().split() == ["/v1/responses"]
+    events = [json.loads(line) for line in (run_dir / "observations.events.jsonl").open()]
+    (refusal,) = [event for event in events if event.get("refused")]
+    assert refusal["error"] == "request_uses_" + reason
+    assert "reasoning_effort" in refusal
+    # The record names why, never the body.
+    assert b'gpt-6.2-sol", "input' not in (run_dir / "observations.events.jsonl").read_bytes()
+    assert measurements["coverage"]["refused_requests"] == 1
+    assert measurements["coverage"]["relayed_requests"] == 1
     assert measurements["coverage"]["failed_requests"] == 0
+    # Recovery reads the same events, so it counts the same.
+    assert summarize_events(events, exit_kind="completed", adapter="model_server") == measurements
+
+
+@pytest.mark.parametrize("engine", [["openai"], {"openai": 1}, 7])
+def test_a_malformed_engine_is_refused_not_raised(engine):
+    with pytest.raises(KarnError, match="model_server_spec_invalid"):
+        model_server_spec(runtime({"engine": engine}))
+
+
+def chat_completion(message, *, stream):
+    from silverquillm.karn.model_server import CHAT_COMPLETIONS, _Response
+
+    response = _Response(CHAT_COMPLETIONS)
+    if not stream:
+        response.ingest(
+            {"choices": [{"finish_reason": "tool_calls", "message": message}]}, delta=False
+        )
+        return response.message()
+    # Each field arrives in pieces, as a stream sends it.
+    for chunk in message:
+        document = {"choices": [{"delta": chunk}]}
+        response.feed_stream(b"data: " + json.dumps(document).encode() + b"\n\n")
+    return response.message()
+
+
+def test_chat_completions_keep_custom_and_legacy_tool_calls_and_refusals():
+    function = {"id": "c1", "type": "function", "function": {"name": "shell", "arguments": "{}"}}
+    custom = {"id": "c2", "type": "custom", "custom": {"name": "apply_patch", "input": "*** Begin"}}
+    whole = chat_completion({"content": None, "tool_calls": [function, custom]}, stream=False)
+    assert whole["tool_calls"] == [
+        {"id": "c1", "name": "shell", "arguments": "{}"},
+        {"id": "c2", "name": "apply_patch", "arguments": "*** Begin"},
+    ]
+    legacy = chat_completion({"function_call": {"name": "shell", "arguments": "{}"}}, stream=False)
+    assert legacy["tool_calls"] == [{"id": None, "name": "shell", "arguments": "{}"}]
+    assert chat_completion({"refusal": "I can't."}, stream=False)["content"] == "I can't."
+    pieces = [
+        {"tool_calls": [{"index": 0, "id": "c2", "type": "custom", "custom": {"name": "apply"}}]},
+        {"tool_calls": [{"index": 0, "custom": {"name": "_patch", "input": "*** "}}]},
+        {"tool_calls": [{"index": 0, "custom": {"input": "Begin"}}]},
+        {"function_call": {"name": "she"}},
+        {"function_call": {"name": "ll", "arguments": "{}"}},
+    ]
+    streamed = chat_completion(pieces, stream=True)
+    assert streamed["tool_calls"] == [
+        {"id": None, "name": "shell", "arguments": "{}"},
+        {"id": "c2", "name": "apply_patch", "arguments": "*** Begin"},
+    ]
+
+
+def test_a_cut_responses_stream_keeps_what_it_had_sent():
+    from silverquillm.karn.model_server import RESPONSES, _Response
+
+    response = _Response(RESPONSES)
+    events = [
+        {"type": "response.reasoning_summary_text.delta", "delta": "think"},
+        {"type": "response.output_text.delta", "delta": "partial"},
+        {
+            "type": "response.output_item.done",
+            "item": {"type": "function_call", "call_id": "c1", "name": "shell", "arguments": "{}"},
+        },
+    ]
+    for event in events:
+        response.feed_stream(b"data: " + json.dumps(event).encode() + b"\n\n")
+    assert not response.complete
+    assert response.message() == {
+        "content": "partial",
+        "reasoning": "think",
+        "tool_calls": [{"id": "c1", "name": "shell", "arguments": "{}"}],
+    }
+    # The final response, when it comes, is the authoritative one.
+    final = {"id": "r", "status": "completed", "output": [], "usage": None}
+    final["output"] = [{"type": "message", "content": [{"type": "output_text", "text": "whole"}]}]
+    response.feed_stream(
+        b"data: " + json.dumps({"type": "response.completed", "response": final}).encode() + b"\n\n"
+    )
+    assert response.complete and response.message()["content"] == "whole"
+    assert response.message()["tool_calls"] == []
 
 
 def test_a_directory_named_like_a_key_is_refused_not_raised(tmp_path):
