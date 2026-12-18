@@ -23,6 +23,7 @@ import hashlib
 import http.client
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -214,23 +215,87 @@ HOSTED_SEARCH_KEY = "web_search_options"
 SEARCH_MODEL = re.compile(r"(^|-)search(-|$)")
 # A ``tool_choice`` given as text: none of these names a tool.
 TOOL_CHOICE_MODES = frozenset({"auto", "none", "required"})
-# Responses input items the relay passes, by type. Any other type is refused, so a kind of
-# item OpenAI adds later is refused until it is known to carry what it says. A message may
-# leave its type out; an item with neither a type nor a role could be read as a reference
-# to a stored item.
-INPUT_ITEM_TYPES = frozenset(
-    {
-        *("message", "reasoning", "function_call", "function_call_output"),
-        *("custom_tool_call", "custom_tool_call_output", "local_shell_call"),
-        "local_shell_call_output",
-    }
+# What the OpenAI engine passes, as allowlists of keys (#322): anything else is refused, so a
+# key, item, part or tool OpenAI adds later is refused until it is known to carry what it says.
+# Top-level request keys, per API. Keys that are refused for a reason of their own
+# (``SERVER_STATE_KEYS``, ``store``, ``web_search_options``, ``modalities``, ``audio``,
+# ``service_tier``, ``n``) are checked before these.
+REQUEST_KEYS = {
+    RESPONSES: frozenset(
+        {
+            *("model", "input", "instructions", "tools", "tool_choice", "parallel_tool_calls"),
+            *("stream", "stream_options", "store", "include", "prompt_cache_key", "metadata"),
+            *("max_output_tokens", "max_tool_calls", "reasoning", "text", "temperature"),
+            *("top_p", "top_logprobs", "truncation", "user", "safety_identifier"),
+            *("service_tier", "background", "previous_response_id", "conversation", "prompt"),
+        }
+    ),
+    CHAT_COMPLETIONS: frozenset(
+        {
+            *("model", "messages", "tools", "tool_choice", "parallel_tool_calls", "stream"),
+            *("stream_options", "store", "max_completion_tokens", "max_tokens", "metadata"),
+            *("reasoning_effort", "verbosity", "response_format", "temperature", "top_p"),
+            *("stop", "seed", "user", "safety_identifier", "prompt_cache_key", "logprobs"),
+            *("top_logprobs", "frequency_penalty", "presence_penalty", "logit_bias", "n"),
+            *("service_tier", "web_search_options", "modalities", "audio"),
+        }
+    ),
+}
+# ``include`` values that add nothing OpenAI keeps or fetches.
+INCLUDE_VALUES = frozenset({"reasoning.encrypted_content", "message.output_text.logprobs"})
+# Service tiers billed at the standard rates the record prices at.
+SERVICE_TIERS = frozenset({"auto", "default"})
+# How deep a request may nest; JSON schemas nest a few levels, nothing an agent sends nests 64.
+MAX_REQUEST_DEPTH = 64
+# Responses input items, by type: the keys each may carry and the key that holds its
+# content, without which an item could only name a stored one by its id. A message may leave
+# its type out; an item with neither a type nor a role could be read as a reference.
+INPUT_ITEMS = {
+    "message": ({"type", "id", "role", "content", "status", "phase"}, "content"),
+    "reasoning": ({"type", "id", "summary", "encrypted_content", "content", "status"}, None),
+    "function_call": ({"type", "id", "call_id", "name", "arguments", "status"}, "arguments"),
+    "function_call_output": ({"type", "id", "call_id", "output", "status"}, "output"),
+    "custom_tool_call": ({"type", "id", "call_id", "name", "input", "status"}, "input"),
+    "custom_tool_call_output": ({"type", "id", "call_id", "output", "status"}, "output"),
+    "local_shell_call": ({"type", "id", "call_id", "action", "status"}, "action"),
+    "local_shell_call_output": ({"type", "id", "output", "status"}, "output"),
+}
+# Content parts, per API, by type, with the keys each may carry: text, or an image or file
+# carried inline, never one OpenAI would fetch from a URL or read from its storage.
+CONTENT_PARTS = {
+    RESPONSES: {
+        "input_text": {"type", "text"},
+        "output_text": {"type", "text", "annotations", "logprobs"},
+        "refusal": {"type", "refusal"},
+        "input_image": {"type", "image_url", "detail"},
+        "input_file": {"type", "file_data", "filename"},
+    },
+    CHAT_COMPLETIONS: {
+        "text": {"type", "text"},
+        "refusal": {"type", "refusal"},
+        "image_url": {"type", "image_url"},
+        "file": {"type", "file"},
+    },
+}
+# A reasoning item's own parts: its summary, and its reasoning text.
+REASONING_PARTS = {"summary": "summary_text", "content": "reasoning_text"}
+# Chat Completions message keys.
+CHAT_MESSAGE_KEYS = frozenset(
+    {"role", "content", "name", "tool_calls", "tool_call_id", "refusal", "function_call", "audio"}
 )
-# Content parts the relay passes, per API, each carrying its content inline: text, or an
-# image or file as a ``data:`` URL or inline data, never one OpenAI would fetch from a URL
-# or read from its own storage by ``file_id``.
-CONTENT_PART_TYPES = {
-    RESPONSES: frozenset({"input_text", "output_text", "refusal", "input_image", "input_file"}),
-    CHAT_COMPLETIONS: frozenset({"text", "refusal", "image_url", "file"}),
+# Tools the agent runs itself, per API, by type, with the keys each may carry; Chat
+# Completions nest the definition under the type's own key.
+TOOL_KEYS = {
+    RESPONSES: {
+        "function": {"type", "name", "description", "parameters", "strict"},
+        "custom": {"type", "name", "description", "format"},
+        "local_shell": {"type"},
+    },
+    CHAT_COMPLETIONS: {"function": {"type", "function"}, "custom": {"type", "custom"}},
+}
+CHAT_TOOL_DEFINITION_KEYS = {
+    "function": {"name", "description", "parameters", "strict"},
+    "custom": {"name", "description", "format"},
 }
 # Responses stream events that carry a piece of the model's text or reasoning.
 RESPONSE_TEXT_DELTAS = frozenset(
@@ -1824,6 +1889,8 @@ class _Response:
     def __init__(self, api: str = CHAT_COMPLETIONS):
         self.api = api
         self.response_id = self.model = self.finish_reason = None
+        # The tier OpenAI says served the response, when it says.
+        self.service_tier = None
         self.usage = self.timings = None
         self.usage_reports = 0
         self.content: list[str] = []
@@ -1883,6 +1950,7 @@ class _Response:
             return
         self.response_id = document.get("id") or self.response_id
         self.model = document.get("model") or self.model
+        self.service_tier = document.get("service_tier") or self.service_tier
         if document.get("usage") is not None:
             self.usage = document["usage"]
             self.usage_reports += 1
@@ -1996,6 +2064,7 @@ class _Response:
         short, ``incomplete_details.reason`` (``max_output_tokens`` or ``content_filter``)."""
         self.response_id = document.get("id") or self.response_id
         self.model = document.get("model") or self.model
+        self.service_tier = document.get("service_tier") or self.service_tier
         status = document.get("status")
         if status == "completed":
             self.finish_reason = "completed"
@@ -2120,6 +2189,10 @@ def _opens_conversation(messages: Any) -> bool:
     return not isinstance(messages, list) or not any(_from_model(turn) for turn in messages)
 
 
+def _text(value: Any, limit: int) -> str | None:
+    return value[:limit] if isinstance(value, str) else None
+
+
 def _reasoning_effort(request: dict) -> Any:
     """The effort an OpenAI request asked for: the Responses API's ``reasoning.effort``, or
     Chat Completions' ``reasoning_effort``; None when it names none and the model's default
@@ -2138,24 +2211,63 @@ REFUSAL_MESSAGES = {
     "hosted_tool": "the run has no internet, and a tool OpenAI runs itself would reach it. Use"
     " function tools.",
     "remote_content": "the run has no internet, and OpenAI would fetch this content from a URL."
-    " Send it inline, as a data: URL or file_data.",
+    " Send it inline, as a data: URL.",
     "unknown_content": "the relay passes only the input it can record.",
+    "unknown_parameter": "the relay passes only the request keys it knows.",
     "other_model": "this run serves only its construct's model.",
     "invalid_body": "a request must be one standard JSON object, in UTF-8, naming no key twice.",
-    "unsupported_parameter": "the relay records one choice per request.",
+    "unsupported_parameter": "the relay passes one choice per request at the standard service"
+    " tier.",
 }
 
 
 def _named(value: Any) -> str:
-    return str(value)[:64]
+    return value[:64] if isinstance(value, str) else type(value).__name__
+
+
+def _depth(value: Any) -> int:
+    """How deep *value* nests, counted without recursion, stopping past the limit."""
+    deepest, stack = 0, [(value, 1)]
+    while stack and deepest <= MAX_REQUEST_DEPTH:
+        node, depth = stack.pop()
+        children = (
+            node.values() if isinstance(node, dict) else node if isinstance(node, list) else None
+        )
+        if children is not None:
+            deepest = max(deepest, depth)
+            stack.extend((child, depth + 1) for child in children)
+    return deepest
+
+
+def _remote_reference(value: Any) -> bool:
+    """A JSON schema ``$ref`` anywhere that is not a reference within the document."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if ref is not None and not (isinstance(ref, str) and ref.startswith("#")):
+                return True
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return False
+
+
+def _extra_keys(document: dict, allowed) -> str | None:
+    extra = sorted(set(document) - set(allowed))
+    return extra[0] if extra else None
 
 
 def _openai_refusal(request: Any, target: str, served_model: str) -> Refusal | None:
     """Why the OpenAI engine refuses a request, as a kind and the key, type or value at fault,
-    or None when it passes: anything that would have OpenAI use state it keeps, reach the
-    internet, or run another model than the construct's (#322)."""
+    or None when it passes: anything that would have OpenAI use or keep state, reach the
+    internet, bill above standard rates, run another model than the construct's, or carry
+    anything the relay does not know (#322)."""
     if not isinstance(request, dict):
         return "invalid_body", "not_an_object"
+    if _depth(request) > MAX_REQUEST_DEPTH:
+        return "invalid_body", "too_deep"
     if request.get("model") != served_model:
         return "other_model", _named(request.get("model"))
     if SEARCH_MODEL.search(served_model):
@@ -2165,35 +2277,87 @@ def _openai_refusal(request: Any, target: str, served_model: str) -> Refusal | N
         # Nothing is left at OpenAI either: only an explicit false, or none at all, which a
         # Responses request is then sent with (``_stateless_body``); null means the default.
         return "server_state", "store"
+    tier = request.get("service_tier")
+    if tier is not None and tier not in SERVICE_TIERS:
+        # Priced at standard rates, a faster tier would cost more than the record says.
+        return "unsupported_parameter", "service_tier"
     if target == CHAT_COMPLETIONS:
-        if request.get(HOSTED_SEARCH_KEY) is not None:
-            return "hosted_tool", HOSTED_SEARCH_KEY
-        # Several choices in one response would each report usage; ``true`` is not one,
-        # though Python compares it equal.
-        choices = request.get("n")
-        if choices is not None and (type(choices) is not int or choices != 1):
-            return "unsupported_parameter", "n"
-        refusal = _chat_messages_refusal(request.get("messages"))
+        refusal = _chat_refusal(request)
     else:
-        for key in SERVER_STATE_KEYS:
-            # Only an explicit false leaves a response in the foreground; 0 is not false.
-            if request.get(key) is not None and not (key == "background" and request[key] is False):
-                return "server_state", key
-        refusal = _items_refusal(request.get("input"))
-        if refusal is None and not isinstance(request.get("instructions"), (str, type(None))):
-            refusal = _items_refusal(request["instructions"])
-    return refusal or _tools_refusal(request.get("tools"), request.get("tool_choice"))
+        refusal = _responses_refusal(request)
+    if refusal is None and (extra := _extra_keys(request, REQUEST_KEYS[target])):
+        refusal = "unknown_parameter", _named(extra)
+    if refusal is None and _remote_reference(request):
+        refusal = "remote_content", "$ref"
+    return refusal or _tools_refusal(request.get("tools"), request.get("tool_choice"), target)
 
 
-def _tools_refusal(tools: Any, choice: Any) -> Refusal | None:
-    """A tool OpenAI runs itself, offered or chosen; the tool types the agent runs itself are
-    an allowlist, so a hosted tool type OpenAI adds later is refused too."""
+def _chat_refusal(request: dict) -> Refusal | None:
+    if request.get(HOSTED_SEARCH_KEY) is not None:
+        return "hosted_tool", HOSTED_SEARCH_KEY
+    modalities = request.get("modalities")
+    if request.get("audio") is not None or (isinstance(modalities, list) and "audio" in modalities):
+        # OpenAI keeps audio it generates, whatever ``store`` says, and the transcript would
+        # miss it.
+        return "server_state", "audio_output"
+    # Several choices in one response would each report usage; ``true`` is not one, though
+    # Python compares it equal.
+    choices = request.get("n")
+    if choices is not None and (type(choices) is not int or choices != 1):
+        return "unsupported_parameter", "n"
+    messages = request.get("messages")
+    if not isinstance(messages, list):
+        return "unknown_content", "messages"
+    for message in messages:
+        if not isinstance(message, dict):
+            return "unknown_content", "messages"
+        if extra := _extra_keys(message, CHAT_MESSAGE_KEYS):
+            return "unknown_content", _named(extra)
+        if message.get("audio") is not None:
+            # An earlier assistant audio response, named by its id at OpenAI.
+            return "server_state", "audio"
+        refusal = _parts_refusal(message.get("content"), CHAT_COMPLETIONS)
+        if refusal is not None:
+            return refusal
+    return None
+
+
+def _responses_refusal(request: dict) -> Refusal | None:
+    for key in SERVER_STATE_KEYS:
+        # Only an explicit false leaves a response in the foreground; 0 is not false.
+        if request.get(key) is not None and not (key == "background" and request[key] is False):
+            return "server_state", key
+    include = request.get("include")
+    if include is not None:
+        if not isinstance(include, list):
+            return "unknown_content", "include"
+        for value in include:
+            if not isinstance(value, str) or value not in INCLUDE_VALUES:
+                return "unknown_content", "include:" + _named(value)
+    refusal = _items_refusal(request.get("input"))
+    if refusal is None and not isinstance(request.get("instructions"), (str, type(None))):
+        refusal = _items_refusal(request["instructions"])
+    return refusal
+
+
+def _tools_refusal(tools: Any, choice: Any, target: str) -> Refusal | None:
+    """A tool OpenAI runs itself, offered or chosen, or a tool carrying keys the relay does not
+    know; the tool types the agent runs itself are an allowlist, so a hosted tool type OpenAI
+    adds later is refused too."""
     if tools is not None and not isinstance(tools, list):
         return "hosted_tool", "tools"
     for tool in tools or []:
         kind = tool.get("type") if isinstance(tool, dict) else None
-        if not isinstance(kind, str) or kind not in CLIENT_TOOL_TYPES:
+        if not isinstance(kind, str) or kind not in TOOL_KEYS[target]:
             return "hosted_tool", _named(kind)
+        if extra := _extra_keys(tool, TOOL_KEYS[target][kind]):
+            return "unknown_content", _named(extra)
+        if target == CHAT_COMPLETIONS:
+            definition = tool.get(kind)
+            if not isinstance(definition, dict):
+                return "unknown_content", kind
+            if extra := _extra_keys(definition, CHAT_TOOL_DEFINITION_KEYS[kind]):
+                return "unknown_content", _named(extra)
     if choice is None:
         return None
     if isinstance(choice, str):
@@ -2207,7 +2371,11 @@ def _tools_refusal(tools: Any, choice: Any) -> Refusal | None:
         allowed = inner.get("tools") if isinstance(inner, dict) else choice.get("tools")
         if not isinstance(allowed, list):
             return "hosted_tool", "allowed_tools"
-        return _tools_refusal(allowed, None)
+        for tool in allowed:
+            named = tool.get("type") if isinstance(tool, dict) else None
+            if not isinstance(named, str) or named not in CLIENT_TOOL_TYPES:
+                return "hosted_tool", _named(named)
+        return None
     return None if kind in CLIENT_TOOL_TYPES else ("hosted_tool", _named(kind))
 
 
@@ -2228,86 +2396,127 @@ def _items_refusal(items: Any) -> Refusal | None:
         if not isinstance(kind, str):
             # With no type and no role, OpenAI may read the item as a reference by id.
             return "server_state", "untyped_item"
-        if kind not in INPUT_ITEM_TYPES:
+        if kind not in INPUT_ITEMS:
             return "unknown_content", _named(kind)
-        if kind == "reasoning" and not isinstance(item.get("encrypted_content"), str):
-            # Without its content, a reasoning item names a stored one by its id.
-            return "server_state", "reasoning_without_encrypted_content"
-        for key in ("content", "output"):
-            refusal = _parts_refusal(item.get(key), RESPONSES)
-            if refusal is not None:
-                return refusal
+        keys, content = INPUT_ITEMS[kind]
+        if extra := _extra_keys(item, keys):
+            return "unknown_content", _named(extra)
+        if content is not None and item.get(content) is None:
+            # Without its content, an item can only name a stored one by its id.
+            return "server_state", kind + "_without_content"
+        if kind == "reasoning":
+            refusal = _reasoning_refusal(item)
+        else:
+            refusal = _parts_refusal(item.get("content"), RESPONSES) or _parts_refusal(
+                item.get("output"), RESPONSES
+            )
+        if refusal is not None:
+            return refusal
     return None
 
 
-def _chat_messages_refusal(messages: Any) -> Refusal | None:
-    for message in messages if isinstance(messages, list) else []:
-        if isinstance(message, dict):
-            if message.get("audio") is not None:
-                # An earlier assistant audio response, named by its id at OpenAI.
-                return "server_state", "audio"
-            refusal = _parts_refusal(message.get("content"), CHAT_COMPLETIONS)
-            if refusal is not None:
-                return refusal
+def _reasoning_refusal(item: dict) -> Refusal | None:
+    if not isinstance(item.get("encrypted_content"), str):
+        # Without its content, a reasoning item names a stored one by its id.
+        return "server_state", "reasoning_without_encrypted_content"
+    for key, kind in REASONING_PARTS.items():
+        parts = item.get(key)
+        if parts is None:
+            continue
+        if not isinstance(parts, list):
+            return "unknown_content", key
+        for part in parts:
+            if (
+                not isinstance(part, dict)
+                or part.get("type") != kind
+                or not isinstance(part.get("text"), str)
+                or set(part) != {"type", "text"}
+            ):
+                return "unknown_content", key
     return None
+
+
+def _inline(data: Any) -> bool:
+    """Content carried in the request itself: a ``data:`` URL."""
+    return isinstance(data, str) and data.startswith("data:")
 
 
 def _parts_refusal(parts: Any, target: str) -> Refusal | None:
-    """A message's or tool output's content: text, or parts that carry their content inline.
-    A reasoning item's ``content`` holds its own reasoning text, which this passes too."""
-    if parts is None or isinstance(parts, str) or not isinstance(parts, list):
+    """A message's or tool output's content: text, or a list of parts that carry their content
+    inline. Anything else, a lone object among them, is refused."""
+    if parts is None or isinstance(parts, str):
         return None
+    if not isinstance(parts, list):
+        return "unknown_content", "content"
     for part in parts:
         if not isinstance(part, dict):
             return "unknown_content", "content"
         kind = part.get("type")
         if not isinstance(kind, str):
             return "unknown_content", _named(kind)
-        if kind in ("reasoning_text", "summary_text"):
-            continue
         detail = part.get("file") if kind == "file" else part
         if isinstance(detail, dict) and "file_id" in detail:
             return "server_state", "file_id"
-        if kind not in CONTENT_PART_TYPES[target]:
+        if kind not in CONTENT_PARTS[target]:
             return "unknown_content", _named(kind)
-        if kind == "input_image":
-            url = part.get("image_url")
-        elif kind == "image_url":
-            url = part["image_url"].get("url") if isinstance(part.get("image_url"), dict) else None
-        elif kind == "input_file":
-            if "file_url" in part or not isinstance(part.get("file_data"), str):
-                return "remote_content", kind
-            continue
-        elif kind == "file":
-            if not isinstance(detail, dict) or not isinstance(detail.get("file_data"), str):
-                return "remote_content", kind
-            continue
-        else:
-            continue
-        if not isinstance(url, str) or not url.startswith("data:"):
+        if extra := _extra_keys(part, CONTENT_PARTS[target][kind]):
+            return "unknown_content", _named(extra)
+        if kind == "input_image" and not _inline(part.get("image_url")):
             return "remote_content", kind
+        if kind == "input_file" and not _inline(part.get("file_data")):
+            return "remote_content", kind
+        if kind == "image_url":
+            image = part.get("image_url")
+            if not isinstance(image, dict) or not _inline(image.get("url")):
+                return "remote_content", kind
+            if extra := _extra_keys(image, {"url", "detail"}):
+                return "unknown_content", _named(extra)
+        if kind == "file":
+            if not isinstance(detail, dict) or not _inline(detail.get("file_data")):
+                return "remote_content", kind
+            if extra := _extra_keys(detail, {"file_data", "filename"}):
+                return "unknown_content", _named(extra)
     return None
 
 
 def _stateless_body(request: dict, body: bytes) -> tuple[dict, bytes]:
     """A request that leaves nothing at OpenAI: one that omits ``store``, which OpenAI's
     Responses API defaults to true, is sent with ``store: false``, re-serialized from the
-    object the relay checked. A request that names ``store`` is sent as written."""
+    object the relay checked (which ``_checked_request`` has shown serializes). A request that
+    names ``store`` is sent as written."""
     if "store" in request:
         return request, body
     request = {**request, "store": False}
-    return request, json.dumps(request, ensure_ascii=False).encode()
+    return request, json.dumps(request, ensure_ascii=False, allow_nan=False).encode("utf-8")
 
 
-def _unreadable(failure: Exception) -> str:
+def _checked_request(body: bytes) -> Any:
+    """The request as OpenAI would read it, or ValueError: standard JSON in UTF-8, without a
+    byte-order mark, a number too large to be finite, NaN or Infinity, a key named twice or
+    two keys that differ only in case, or a string no UTF-8 can carry (a lone surrogate)."""
+    request = json.loads(
+        body.decode("utf-8"),
+        object_pairs_hook=_unique_keys,
+        parse_constant=_no_constant,
+        parse_float=_finite_float,
+    )
+    # The re-serialization ``_stateless_body`` may do must succeed, so it is tried here.
+    json.dumps(request, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return request
+
+
+def _unreadable(failure: BaseException) -> str:
     """Why a body could not be read as one request, in words that hold none of it."""
+    if isinstance(failure, UnicodeEncodeError):
+        return "lone_surrogate"
     if isinstance(failure, UnicodeDecodeError):
         return "not_utf8"
     if isinstance(failure, RecursionError):
         return "too_deep"
     reason = str(failure)
-    if reason in ("duplicate_key",) or reason.startswith("non_standard_constant"):
-        return reason.split(":", 1)[0]
+    for known in ("duplicate_key", "case_variant_key", "non_standard_constant"):
+        if reason.startswith(known):
+            return known
     return "not_json"
 
 
@@ -2315,12 +2524,23 @@ def _no_constant(name: str) -> Any:
     raise ValueError("non_standard_constant:" + name)
 
 
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        # ``1e400`` parses to infinity, which no standard JSON can carry back.
+        raise ValueError("non_standard_constant:overflow")
+    return value
+
+
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """A JSON object with no key twice: a parser that keeps another copy than this one would
-    see a request other than the one the relay checked."""
+    """A JSON object with no key twice, nor two keys that differ only in case: a parser that
+    kept another copy, or read keys without case, would see another request than the one the
+    relay checked."""
     document = dict(pairs)
     if len(document) != len(pairs):
         raise ValueError("duplicate_key")
+    if len({key.casefold() for key in document}) != len(document):
+        raise ValueError("case_variant_key")
     return document
 
 
@@ -2520,15 +2740,7 @@ class ModelRelayCollector:
             # The OpenAI engine checks what it forwards, so OpenAI must read the same request:
             # standard JSON in UTF-8, without a byte-order mark, NaN or Infinity, and with no
             # key named twice.
-            request = (
-                json.loads(
-                    body.decode("utf-8"),
-                    object_pairs_hook=_unique_keys,
-                    parse_constant=_no_constant,
-                )
-                if checked
-                else json.loads(body)
-            )
+            request = _checked_request(body) if checked else json.loads(body)
         except (ValueError, RecursionError) as failure:
             if checked:
                 # Recorded like any refusal, so a retry that succeeds never hides the attempt;
@@ -2541,7 +2753,12 @@ class ModelRelayCollector:
             self._refuse(handler, request, *refusal)
             return
         if checked and target == RESPONSES:
-            request, body = _stateless_body(request, body)
+            try:
+                request, body = _stateless_body(request, body)
+            except (ValueError, RecursionError) as failure:
+                # ``_checked_request`` already serialized it; this is never expected to fail.
+                self._refuse(handler, None, "invalid_body", _unreadable(failure))
+                return
         request = request if isinstance(request, dict) else {}
         # Several choices in one stream would each report usage; pi asks for one.
         if target == CHAT_COMPLETIONS and request.get("n", 1) != 1:
@@ -2563,8 +2780,9 @@ class ModelRelayCollector:
                 "kind": "response",
                 "response_id": identity,
                 "thread_id": THREAD_ID,
-                "requested_model": _kept(request.get("model"), 256) if readable else None,
-                "reasoning_effort": _kept(_reasoning_effort(request), 64) if readable else None,
+                # Only text, at most a few hundred characters, from a request that was refused.
+                "requested_model": _text(request.get("model"), 256) if readable else None,
+                "reasoning_effort": _text(_reasoning_effort(request), 64) if readable else None,
                 "refused": True,
                 "status": 400,
                 "error": reason,
@@ -2767,6 +2985,10 @@ class ModelRelayCollector:
             event["anthropic_beta"] = beta.split(",") if beta else []
         if self.upstream == OPENAI_ENGINE:
             event["reasoning_effort"] = _kept(_reasoning_effort(request), 64)
+            # Requests are priced at standard rates, so the tier is kept beside them.
+            event["service_tier"] = _kept(response.service_tier, 32)
+            if "service_tier" in request:
+                event["requested_service_tier"] = _kept(request["service_tier"], 32)
         transcript = {
             "id": identity,
             "response_id": event["response_id"],
@@ -2980,6 +3202,8 @@ def summarize_model_events(events, *, exit_kind: str, collection_reasons=()) -> 
                 "compaction": False,
                 "finish_reason": row.get("finish_reason"),
                 "timings": row.get("timings"),
+                # Only an OpenAI-engine row names its service tier; other rows are as before.
+                **({"service_tier": row["service_tier"]} if row.get("service_tier") else {}),
             }
         )
     if exit_kind != "completed":

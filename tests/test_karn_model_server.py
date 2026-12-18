@@ -3149,7 +3149,12 @@ def test_the_openai_relay_adds_the_hosts_key_and_records_the_run(openai_upstream
                         "model": "gpt-6.2-sol",
                         "input": [
                             {"role": "user", "content": "task"},
-                            {"type": "function_call", "call_id": "call_1", "name": "shell"},
+                            {
+                                "type": "function_call",
+                                "call_id": "call_1",
+                                "name": "shell",
+                                "arguments": "{}",
+                            },
                             {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
                         ],
                     },
@@ -3472,15 +3477,15 @@ def chat_with(*content):
             "/v1/responses",
             None,
         ),
-        # Server state is a Responses notion; Chat Completions has no such keys to refuse.
-        ({"prompt": "x"}, "/v1/chat/completions", None),
+        # A key the API does not have is refused, never passed on for OpenAI to read.
+        ({"prompt": "x"}, "/v1/chat/completions", ("unknown_parameter", "prompt")),
         # Another model than the construct's: a search model, or any other spend.
         (
             {"model": "gpt-4o-search-preview"},
             "/v1/chat/completions",
             ("other_model", "gpt-4o-search-preview"),
         ),
-        ({"model": None}, "/v1/responses", ("other_model", "None")),
+        ({"model": None}, "/v1/responses", ("other_model", "NoneType")),
         # State kept at OpenAI.
         ({"conversation": "conv_1"}, "/v1/responses", ("server_state", "conversation")),
         ({"prompt": {"id": "pmpt_1"}}, "/v1/responses", ("server_state", "prompt")),
@@ -3537,7 +3542,7 @@ def chat_with(*content):
         (
             responses_with({"type": "input_file", "file_url": "https://example.com/a.pdf"}),
             "/v1/responses",
-            ("remote_content", "input_file"),
+            ("unknown_content", "file_url"),
         ),
         (
             {
@@ -3572,7 +3577,7 @@ def chat_with(*content):
         ({"tools": [{"type": "mcp"}]}, "/v1/responses", ("hosted_tool", "mcp")),
         ({"tools": [{"type": "file_search"}]}, "/v1/responses", ("hosted_tool", "file_search")),
         ({"tools": [{"type": "Function"}]}, "/v1/responses", ("hosted_tool", "Function")),
-        ({"tools": ["web_search"]}, "/v1/responses", ("hosted_tool", "None")),
+        ({"tools": ["web_search"]}, "/v1/responses", ("hosted_tool", "NoneType")),
         ({"tools": {"type": "web_search"}}, "/v1/responses", ("hosted_tool", "tools")),
         ({"web_search_options": {}}, "/v1/chat/completions", ("hosted_tool", "web_search_options")),
         (
@@ -3603,7 +3608,9 @@ def test_the_openai_engine_refuses_what_it_cannot_observe_or_would_reach_the_int
 ):
     from silverquillm.karn.model_server import _openai_refusal
 
-    request = {"model": SOL, **request_document}
+    # A Chat Completions request carries its messages; the cases add what they test.
+    messages = {"messages": []} if target == "/v1/chat/completions" else {}
+    request = {"model": SOL, **messages, **request_document}
     assert _openai_refusal(request, target, SOL) == refusal
 
 
@@ -3637,6 +3644,30 @@ def test_a_body_that_is_not_one_json_object_is_refused():
         # ASCII as UTF-16 decodes as UTF-8 with NULs, which is not JSON.
         (json.dumps({"model": SOL, "input": "x"}).encode("utf-16-le"), "invalid_body:not_json"),
         (b'{"model": "gpt-6.2-sol", "input": "\xff"}', "invalid_body:not_utf8"),
+        # A lone surrogate, sent with or without store, which no UTF-8 can carry on.
+        (b'{"model": "gpt-6.2-sol", "input": "\\ud800"}', "invalid_body:lone_surrogate"),
+        (
+            b'{"model": "gpt-6.2-sol", "input": "\\ud800", "store": false}',
+            "invalid_body:lone_surrogate",
+        ),
+        # A number too large to be finite, which would go on as Infinity.
+        (
+            b'{"model": "gpt-6.2-sol", "input": "x", "temperature": 1e400}',
+            "invalid_body:non_standard_constant",
+        ),
+        # Keys that differ only in case, which OpenAI could read as one.
+        (
+            b'{"model": "gpt-6.2-sol", "input": "x", "store": false, "Store": true}',
+            "invalid_body:case_variant_key",
+        ),
+        (
+            b'{"model": "gpt-6.2-sol", "input": "x", "metadata": '
+            + b'{"a": ' * 100
+            + b"1"
+            + b"}" * 100
+            + b"}",
+            "invalid_body:too_deep",
+        ),
         (
             b'{"model": "gpt-6.2-sol", "input": "x", "t\\u006fols": [{"type": "web_search"}]}',
             "hosted_tool:web_search",
@@ -3646,17 +3677,17 @@ def test_a_body_that_is_not_one_json_object_is_refused():
         # A discriminator that is not text is refused, never raised.
         (
             json.dumps({"model": SOL, "input": "x", "tools": [{"type": {}}]}).encode(),
-            "hosted_tool:{}",
+            "hosted_tool:dict",
         ),
         (
             json.dumps({"model": SOL, "input": "x", "tool_choice": {"type": []}}).encode(),
-            "hosted_tool:[]",
+            "hosted_tool:list",
         ),
         (
             json.dumps(
                 {"model": SOL, "input": [{"role": "user", "content": [{"type": {}}]}]}
             ).encode(),
-            "unknown_content:{}",
+            "unknown_content:dict",
         ),
     ],
 )
@@ -3837,3 +3868,188 @@ def test_a_responses_request_is_sent_stateless_and_a_refusal_only_run_costs_noth
         assert refused.value.code == 400
         measurements = collector.finalize(exit_kind="completed")
     assert "relay_refusal_unrecorded" in measurements["usage"]["reasons"]
+
+
+@pytest.mark.parametrize(
+    ("request_document", "target", "refusal"),
+    [
+        # Keys the API does not have, in any case, are refused, never passed on.
+        ({"Tools": [{"type": "web_search"}]}, "/v1/responses", ("unknown_parameter", "Tools")),
+        (
+            {"Previous_response_id": "r"},
+            "/v1/responses",
+            ("unknown_parameter", "Previous_response_id"),
+        ),
+        ({"context_management": []}, "/v1/responses", ("unknown_parameter", "context_management")),
+        (
+            {"prompt_cache_retention": "24h"},
+            "/v1/responses",
+            ("unknown_parameter", "prompt_cache_retention"),
+        ),
+        (
+            {"prediction": {"type": "content"}},
+            "/v1/chat/completions",
+            ("unknown_parameter", "prediction"),
+        ),
+        # Within a tool, an item or a part, only the keys its type has.
+        (
+            {"tools": [{"type": "custom", "name": "t", "server_url": "https://x"}]},
+            "/v1/responses",
+            ("unknown_content", "server_url"),
+        ),
+        (
+            {"tools": [{"type": "function", "function": {"name": "f", "server_url": "https://x"}}]},
+            "/v1/chat/completions",
+            ("unknown_content", "server_url"),
+        ),
+        (
+            responses_with({"type": "input_text", "text": "x", "image_url": HTTPS_IMAGE}),
+            "/v1/responses",
+            ("unknown_content", "image_url"),
+        ),
+        (
+            {"messages": [{"role": "user", "content": "x", "cache_control": {}}]},
+            "/v1/chat/completions",
+            ("unknown_content", "cache_control"),
+        ),
+        # A JSON schema that names another document.
+        (
+            {"text": {"format": {"type": "json_schema", "schema": {"$ref": "https://x/s.json"}}}},
+            "/v1/responses",
+            ("remote_content", "$ref"),
+        ),
+        (
+            {"tools": [{"type": "function", "name": "f", "parameters": {"$ref": "#/$defs/a"}}]},
+            "/v1/responses",
+            None,
+        ),
+        # Content that is neither text nor a list of parts, wherever it is.
+        (
+            {"input": [{"role": "user", "content": {"type": "input_text"}}]},
+            "/v1/responses",
+            ("unknown_content", "content"),
+        ),
+        (
+            {"input": [{"type": "function_call_output", "call_id": "c", "output": {"x": 1}}]},
+            "/v1/responses",
+            ("unknown_content", "content"),
+        ),
+        ({"messages": {"role": "user"}}, "/v1/chat/completions", ("unknown_content", "messages")),
+        (
+            {"messages": [{"role": "user", "content": 7}]},
+            "/v1/chat/completions",
+            ("unknown_content", "content"),
+        ),
+        # A reasoning item's summary holds only its own text.
+        (
+            {
+                "input": [
+                    {
+                        "type": "reasoning",
+                        "encrypted_content": "e",
+                        "summary": [{"type": "input_image", "image_url": HTTPS_IMAGE}],
+                    }
+                ]
+            },
+            "/v1/responses",
+            ("unknown_content", "summary"),
+        ),
+        # An item that names its id but carries no content can only name a stored one.
+        (
+            {"input": [{"type": "message", "id": "msg_1"}]},
+            "/v1/responses",
+            ("server_state", "message_without_content"),
+        ),
+        (
+            {"input": [{"role": "user", "id": "msg_1"}]},
+            "/v1/responses",
+            ("server_state", "message_without_content"),
+        ),
+        (
+            {"input": [{"type": "function_call_output", "id": "fco_1", "call_id": "c"}]},
+            "/v1/responses",
+            ("server_state", "function_call_output_without_content"),
+        ),
+        # What OpenAI would include from its own storage or fetches.
+        (
+            {"include": ["file_search_call.results"]},
+            "/v1/responses",
+            ("unknown_content", "include:file_search_call.results"),
+        ),
+        ({"include": ["reasoning.encrypted_content"]}, "/v1/responses", None),
+        # A file whose data is a URL, not the data.
+        (
+            responses_with({"type": "input_file", "file_data": "https://x/a.pdf", "filename": "a"}),
+            "/v1/responses",
+            ("remote_content", "input_file"),
+        ),
+        # A faster tier would cost more than the standard rates the record prices at.
+        ({"service_tier": "priority"}, "/v1/responses", ("unsupported_parameter", "service_tier")),
+        (
+            {"service_tier": "flex"},
+            "/v1/chat/completions",
+            ("unsupported_parameter", "service_tier"),
+        ),
+        ({"service_tier": "auto"}, "/v1/responses", None),
+        # Audio OpenAI generates is kept at OpenAI whatever store says.
+        (
+            {"modalities": ["text", "audio"]},
+            "/v1/chat/completions",
+            ("server_state", "audio_output"),
+        ),
+        (
+            {"audio": {"voice": "alloy", "format": "wav"}},
+            "/v1/chat/completions",
+            ("server_state", "audio_output"),
+        ),
+        (
+            {"messages": [{"role": "assistant", "audio": None, "content": "x"}]},
+            "/v1/chat/completions",
+            None,
+        ),
+    ],
+)
+def test_the_openai_engine_passes_only_the_keys_it_knows(request_document, target, refusal):
+    from silverquillm.karn.model_server import _openai_refusal
+
+    messages = {"messages": []} if target == "/v1/chat/completions" else {}
+    request = {"model": SOL, **messages, **request_document}
+    assert _openai_refusal(request, target, SOL) == refusal
+
+
+def test_the_service_tier_is_recorded_beside_each_request(openai_upstream, tmp_path):
+    from silverquillm.karn.model_server import OpenAIRelayCollector, plan_hosted_relay
+
+    openai_key(tmp_path / "state")
+    plan = plan_hosted_relay(model_server_spec(openai_runtime()), tmp_path / "state")
+    run_dir = tmp_path / "run"
+    with OpenAIRelayCollector(run_dir, plan=plan) as collector:
+        post(
+            collector.endpoint + "/v1/responses",
+            {"model": SOL, "input": "x", "service_tier": "auto"},
+        )
+        post(collector.endpoint + "/v1/responses", {"model": SOL, "input": "x"})
+        measurements = collector.finalize(exit_kind="completed")
+    events = [json.loads(line) for line in (run_dir / "observations.events.jsonl").open()]
+    asked, plain = [event for event in events if event["kind"] == "response"]
+    assert asked["requested_service_tier"] == "auto" and "requested_service_tier" not in plain
+    # The fake upstream names no tier, so none is recorded on the requests either.
+    assert asked["service_tier"] is None
+    assert all("service_tier" not in row for row in measurements["requests"])
+    assert summarize_events(events, exit_kind="completed", adapter="model_server") == measurements
+
+
+def test_a_tier_openai_reports_reaches_the_measurement_rows():
+    from silverquillm.karn.model_server import RESPONSES, _Response
+
+    response = _Response(RESPONSES)
+    response.ingest(
+        {"id": "r", "status": "completed", "output": [], "service_tier": "priority"}, delta=False
+    )
+    assert response.service_tier == "priority"
+    usage = {"input_tokens": 10, "cached_input_tokens": 0, "cache_write_input_tokens": 0}
+    usage |= {"output_tokens": 1, "reasoning_output_tokens": 0, "total_tokens": 11}
+    row = {"id": "a", "kind": "response", "response_id": "r", "status": 200, "error": None}
+    row |= {"model": SOL, "usage": usage, "upstream": "openai", "service_tier": "priority"}
+    (request,) = summarize_model_events([row], exit_kind="completed")["requests"]
+    assert request["service_tier"] == "priority"
