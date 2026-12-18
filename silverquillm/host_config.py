@@ -59,8 +59,10 @@ GPU_INDEX = re.compile(r"0|[1-9][0-9]*")
 DEFAULT_USAGE_RATES: dict[str, Decimal] = {"codex": Decimal(5), "claude": Decimal(25)}
 
 
-# Anthropic-engine runs live at once, at most (#291).
+# Anthropic-engine runs live at once, at most (#291), and as many OpenAI-engine runs (#322).
 MAX_ANTHROPIC_CONCURRENCY = 64
+MAX_RELAY_CONCURRENCY = MAX_ANTHROPIC_CONCURRENCY
+RELAY_CONCURRENCY_KEYS = ("anthropic_concurrency", "openai_concurrency")
 
 
 @dataclass(frozen=True)
@@ -85,6 +87,9 @@ class HostConfig:
     anthropic_concurrency: int | None = None
     """``[model_server] anthropic_concurrency``: how many Anthropic-engine runs may be live at
     once; None for the bench's default (#291)."""
+    openai_concurrency: int | None = None
+    """``[model_server] openai_concurrency``: how many OpenAI-engine runs may be live at once;
+    None for the bench's default (#322)."""
     monitor_snapshot: Path | None = None
     """Where an open dashboard keeps its Monitor Snapshot; None writes none
     (RUN-MONITORING.md, Command and scope)."""
@@ -202,20 +207,20 @@ def _model_server(path: Path, table) -> dict:
         "llama_cpp",
         "environment",
         "gpu_slots",
-        "anthropic_concurrency",
+        *RELAY_CONCURRENCY_KEYS,
     }:
         raise HostConfigError(
-            f"{path}: [model_server] takes only models_dir, llama_cpp, environment, gpu_slots"
-            " and anthropic_concurrency"
+            f"{path}: [model_server] takes only models_dir, llama_cpp, environment, gpu_slots,"
+            " anthropic_concurrency and openai_concurrency"
         )
-    concurrency = table.get("anthropic_concurrency")
-    if concurrency is not None and (
-        type(concurrency) is not int or not 1 <= concurrency <= MAX_ANTHROPIC_CONCURRENCY
-    ):
-        raise HostConfigError(
-            f"{path}: [model_server] anthropic_concurrency must be an integer from 1 to "
-            f"{MAX_ANTHROPIC_CONCURRENCY}"
-        )
+    for key in RELAY_CONCURRENCY_KEYS:
+        concurrency = table.get(key)
+        if concurrency is not None and (
+            type(concurrency) is not int or not 1 <= concurrency <= MAX_RELAY_CONCURRENCY
+        ):
+            raise HostConfigError(
+                f"{path}: [model_server] {key} must be an integer from 1 to {MAX_RELAY_CONCURRENCY}"
+            )
 
     def location(value, key):
         if not isinstance(value, str) or not value.strip():
@@ -250,7 +255,7 @@ def _model_server(path: Path, table) -> dict:
         },
         "model_server_environment": dict(environment),
         "gpu_slots": _gpu_slots(path, table["gpu_slots"]) if "gpu_slots" in table else None,
-        "anthropic_concurrency": concurrency,
+        **{key: table.get(key) for key in RELAY_CONCURRENCY_KEYS},
     }
 
 

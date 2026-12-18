@@ -100,6 +100,12 @@ def _execute(**kwargs):
             held.callback(claim.release)
             kwargs["on_relay_slot_selected"](claim.slot.index)
             started = f"relay-{claim.slot.index}"
+        elif plugin == "openai-relay":
+            claim = claim_relay_slot(state, RELAY_SLOTS, "openai")
+            held.callback(claim.release)
+            kwargs["on_relay_pool_selected"]("openai")
+            kwargs["on_relay_slot_selected"](claim.slot.index)
+            started = f"openai-{claim.slot.index}"
         elif plugin != "unpooled":
             if name.startswith("after-fable"):
                 # Let the Fable entry be refused and deferred first.
@@ -287,7 +293,9 @@ def make_scheduler(directory, state, **extra):
         executor=_execute,
         **{
             "model_server_host": ModelServerHost(
-                gpu_slots=GPU_SLOTS, anthropic_concurrency=RELAY_SLOTS
+                gpu_slots=GPU_SLOTS,
+                anthropic_concurrency=RELAY_SLOTS,
+                openai_concurrency=RELAY_SLOTS,
             ),
             "gpu_reader": _no_gpus,
             "live_run_cap": functools.partial(_cap_from_file, state),
@@ -1001,6 +1009,37 @@ def test_anthropic_entries_fill_each_relay_slot_beside_an_unpooled_run(tmp_path)
     relay = [row for row in rows if "relay_slot" in row]
     assert sorted(row["relay_slot"] for row in relay) == [0, 0, 1]
     assert all(row["login"] is None and "gpu_slot" not in row for row in relay)
+
+
+def test_openai_entries_wait_only_for_openai_relay_slots(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    state.mkdir()
+    # Each engine has its own relay slots: full Anthropic slots never hold an OpenAI entry.
+    names = ["one", "two", "three", "four", "five"]
+    plugins = ["relay", "relay", "openai-relay", "openai-relay", "openai-relay"]
+    _batch(directory, names, plugins)
+    with _running(directory, state):
+        for name in ("one", "two", "three", "four"):
+            _wait_file(state / (name + ".started"))
+        started = {(state / (name + ".started")).read_text() for name in ("three", "four")}
+        assert started == {"openai-0", "openai-1"}
+        _wait_file(state / "five.attempts")
+        time.sleep(0.6)
+        assert not (state / "five.started").exists()
+        # A freed Anthropic slot is no OpenAI slot.
+        (state / "one.release").touch()
+        _wait_file(state / "one.finished")
+        time.sleep(0.6)
+        assert not (state / "five.started").exists()
+        freed = (state / "three.started").read_text()
+        (state / "three.release").touch()
+        _wait_file(state / "five.started")
+        assert (state / "five.started").read_text() == freed
+        for marker in ("two.release", "four.release", "five.release"):
+            (state / marker).touch()
+        _wait_file(state / "count")
+    rows = read_state(directory / "state/a.json", "a")["runs"]
+    assert [row["status"] for row in rows] == ["done"] * 5
 
 
 def test_max_live_runs_holds_every_batch_until_a_live_run_finishes(tmp_path):

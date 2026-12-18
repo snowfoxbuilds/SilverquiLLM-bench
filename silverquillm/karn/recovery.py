@@ -44,6 +44,7 @@ from .login import (
     recover_login,
 )
 from .login_block import block_if_relogin_needed
+from .model_server import HOSTED_APIS
 from .model_server import TELEMETRY_ADAPTER as MODEL_SERVER_ADAPTER
 from .records import (
     SCHEMA_VERSION,
@@ -649,8 +650,8 @@ def _recover(
         # files. An input written before the digest was verified leaves verification unknown.
         metadata["model_server"] = (
             dict(inputs["model_server"])
-            # The Anthropic engine has no model file to verify (#289).
-            if inputs["model_server"].get("engine") == "anthropic"
+            # A hosted API's engine has no model file to verify (#289, #322).
+            if inputs["model_server"].get("engine") in HOSTED_APIS
             else {"model_sha256_verified": None, **inputs["model_server"]}
         )
         metadata["native_telemetry"] = telemetry

@@ -33,16 +33,17 @@ from .login import LOGIN_PLUGINS, LoginProfile
 from .login_pool import DEFAULT_POLL_SECONDS, LoginPool, LoginPoolBusyError, logins_root
 from .model_server import (
     DEFAULT_ANTHROPIC_CONCURRENCY,
+    DEFAULT_OPENAI_CONCURRENCY,
+    HOSTED_COLLECTORS,
     TELEMETRY_ADAPTER,
-    AnthropicRelayCollector,
-    AnthropicRelayPlan,
+    HostedRelayPlan,
     ModelRelayCollector,
     ModelServerHost,
     claim_gpu_slot,
     claim_relay_slot,
     gpu_slots,
     model_server_spec,
-    plan_anthropic_relay,
+    plan_hosted_relay,
     plan_model_server,
 )
 from .provenance import collect as collect_provenance
@@ -193,6 +194,7 @@ def host_model_server() -> ModelServerHost:
         dict(config.model_server_environment),
         config.gpu_slots,
         config.anthropic_concurrency or DEFAULT_ANTHROPIC_CONCURRENCY,
+        config.openai_concurrency or DEFAULT_OPENAI_CONCURRENCY,
     )
 
 
@@ -385,6 +387,7 @@ def run_benchmark(
     on_login_released=None,
     on_gpu_slot_selected=None,
     on_relay_slot_selected=None,
+    on_relay_pool_selected=None,
     allow_dirty: bool = False,
     model_server_host: ModelServerHost | None = None,
 ) -> KarnRunRecord:
@@ -420,12 +423,18 @@ def run_benchmark(
     run_dir = Path(results_dir).resolve() / run_id
     with contextlib.ExitStack() as held:
         model_server = None
-        if spec is not None and spec.relays_to_anthropic:
-            # No server and no GPU Slot (#289): a relay slot, first, as for a GPU Slot, and
-            # the key that slot uses (#291).
-            relay = claim_relay_slot(state_root, server_host.anthropic_concurrency)
+        if spec is not None and spec.hosted_api is not None:
+            # No server and no GPU Slot (#289, #322): a relay slot of the spec's engine, first,
+            # as for a GPU Slot, and the key that slot uses (#291).
+            relay = claim_relay_slot(
+                state_root, server_host.relay_concurrency(spec.engine), spec.engine
+            )
             held.callback(relay.release)
-            model_server = plan_anthropic_relay(spec, state_root, relay)
+            model_server = plan_hosted_relay(spec, state_root, relay)
+            # The engine first, apart from the slot index, so a one-argument slot hook keeps
+            # working.
+            if on_relay_pool_selected is not None:
+                on_relay_pool_selected(spec.engine)
             if on_relay_slot_selected is not None:
                 on_relay_slot_selected(relay.slot.index)
         elif spec is not None:
@@ -540,7 +549,7 @@ def _collect(
     if model_server is not None:
         # Unknown until the collector verifies the file during the run.
         run_input["model_server"] = model_server.to_dict()
-        if not isinstance(model_server, AnthropicRelayPlan):
+        if not isinstance(model_server, HostedRelayPlan):
             run_input["model_server"]["model_sha256_verified"] = None
     if grader.candidate_python is not None:
         # Recovery grades on this version; it never runs the candidate image again.
@@ -588,8 +597,8 @@ def _collect(
             factory = collector_factory
         elif model_server is not None:
             relay = (
-                AnthropicRelayCollector
-                if isinstance(model_server, AnthropicRelayPlan)
+                HOSTED_COLLECTORS[model_server.spec.engine]
+                if isinstance(model_server, HostedRelayPlan)
                 else ModelRelayCollector
             )
             factory = functools.partial(relay, plan=model_server)
