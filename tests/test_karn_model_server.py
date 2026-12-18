@@ -3655,10 +3655,10 @@ def test_a_body_that_is_not_one_json_object_is_refused():
             b'{"model": "gpt-6.2-sol", "input": "x", "temperature": 1e400}',
             "invalid_body:non_standard_constant",
         ),
-        # Keys that differ only in case, which OpenAI could read as one.
+        # A key in another case than the API's is no key the API has.
         (
             b'{"model": "gpt-6.2-sol", "input": "x", "store": false, "Store": true}',
-            "invalid_body:case_variant_key",
+            "unknown_parameter:Store",
         ),
         (
             b'{"model": "gpt-6.2-sol", "input": "x", "metadata": '
@@ -3881,15 +3881,19 @@ def test_a_responses_request_is_sent_stateless_and_a_refusal_only_run_costs_noth
             ("unknown_parameter", "Previous_response_id"),
         ),
         ({"context_management": []}, "/v1/responses", ("unknown_parameter", "context_management")),
+        # The cache of the run's own prompts, kept a while, is never read by another request.
+        ({"prompt_cache_retention": "24h"}, "/v1/responses", None),
         (
-            {"prompt_cache_retention": "24h"},
+            {"prompt_cache_retention": "forever"},
             "/v1/responses",
-            ("unknown_parameter", "prompt_cache_retention"),
+            ("unknown_content", "prompt_cache_retention"),
         ),
+        # A predicted output is text carried in the request.
+        ({"prediction": {"type": "content", "content": "x"}}, "/v1/chat/completions", None),
         (
-            {"prediction": {"type": "content"}},
+            {"prediction": {"type": "file"}},
             "/v1/chat/completions",
-            ("unknown_parameter", "prediction"),
+            ("unknown_content", "prediction"),
         ),
         # Within a tool, an item or a part, only the keys its type has.
         (
@@ -3985,8 +3989,15 @@ def test_a_responses_request_is_sent_stateless_and_a_refusal_only_run_costs_noth
         ),
         # A faster tier would cost more than the standard rates the record prices at.
         ({"service_tier": "priority"}, "/v1/responses", ("unsupported_parameter", "service_tier")),
+        # Flex costs less than the standard rates the record prices at.
+        ({"service_tier": "flex"}, "/v1/chat/completions", None),
         (
-            {"service_tier": "flex"},
+            {"service_tier": ["priority"]},
+            "/v1/responses",
+            ("unsupported_parameter", "service_tier"),
+        ),
+        (
+            {"service_tier": {"a": 1}},
             "/v1/chat/completions",
             ("unsupported_parameter", "service_tier"),
         ),
@@ -4053,3 +4064,333 @@ def test_a_tier_openai_reports_reaches_the_measurement_rows():
     row |= {"model": SOL, "usage": usage, "upstream": "openai", "service_tier": "priority"}
     (request,) = summarize_model_events([row], exit_kind="completed")["requests"]
     assert request["service_tier"] == "priority"
+
+
+SCHEMA = {"type": "object", "properties": {"path": {"type": "string"}}}
+FUNCTION = {"type": "function", "name": "read", "parameters": SCHEMA}
+ENCRYPTED = {"type": "reasoning", "id": "rs_1", "encrypted_content": "e", "summary": []}
+
+
+@pytest.mark.parametrize(
+    ("request_document", "target"),
+    [
+        # Copilot CLI marks every input_text with a cache breakpoint and cannot turn it off.
+        (
+            responses_with(
+                {"type": "input_text", "text": "x", "prompt_cache_breakpoint": {"mode": "explicit"}}
+            ),
+            "/v1/responses",
+        ),
+        (
+            {"input": [{"type": "function_call_output", "call_id": "c", "output": None}]},
+            "/v1/responses",
+        ),
+        (
+            responses_with(
+                {"type": "input_file", "filename": "a.pdf", "file_data": "JVBERi0xLjQK"}
+            ),
+            "/v1/responses",
+        ),
+        (
+            chat_with({"type": "file", "file": {"filename": "a.pdf", "file_data": "JVBERi0xLjQK"}}),
+            "/v1/chat/completions",
+        ),
+        ({"prompt_cache_retention": "in-memory"}, "/v1/chat/completions"),
+        # A property named like a schema keyword is a name, not a reference.
+        (
+            {
+                "tools": [
+                    {
+                        **FUNCTION,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"$ref": {"type": "string"}},
+                        },
+                    }
+                ]
+            },
+            "/v1/responses",
+        ),
+        # Names that differ only in case, in a schema or an environment, are the agent's own.
+        (
+            {
+                "tools": [
+                    {
+                        **FUNCTION,
+                        "parameters": {"type": "object", "properties": {"url": {}, "URL": {}}},
+                    }
+                ]
+            },
+            "/v1/responses",
+        ),
+        (
+            {
+                "input": [
+                    {
+                        "type": "local_shell_call",
+                        "call_id": "c",
+                        "action": {
+                            "type": "exec",
+                            "command": ["ls"],
+                            "env": {"PATH": "/bin", "Path": "/x"},
+                        },
+                    }
+                ]
+            },
+            "/v1/responses",
+        ),
+        # A meta-schema is no document a model fetches.
+        (
+            {
+                "tools": [
+                    {
+                        **FUNCTION,
+                        "parameters": {
+                            **SCHEMA,
+                            "$schema": "http://json-schema.org/draft-07/schema#",
+                        },
+                    }
+                ]
+            },
+            "/v1/responses",
+        ),
+        (
+            {
+                "text": {
+                    "format": {"type": "json_schema", "name": "s", "schema": SCHEMA},
+                    "verbosity": "low",
+                }
+            },
+            "/v1/responses",
+        ),
+        ({"reasoning": {"effort": "low", "summary": "auto"}}, "/v1/responses"),
+        (
+            {
+                "tools": [FUNCTION],
+                "tool_choice": {
+                    "type": "allowed_tools",
+                    "mode": "auto",
+                    "tools": [{"type": "function", "name": "read"}],
+                },
+            },
+            "/v1/responses",
+        ),
+        (
+            {
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "c",
+                                "type": "function",
+                                "function": {"name": "read", "arguments": "{}"},
+                            }
+                        ],
+                    }
+                ]
+            },
+            "/v1/chat/completions",
+        ),
+        (
+            {
+                "input": [
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": "a",
+                                "annotations": [
+                                    {
+                                        "type": "url_citation",
+                                        "url": "https://x",
+                                        "start_index": 0,
+                                        "end_index": 1,
+                                        "title": "t",
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            },
+            "/v1/responses",
+        ),
+    ],
+)
+def test_harmless_shapes_harnesses_send_pass(request_document, target):
+    from silverquillm.karn.model_server import _openai_refusal
+
+    messages = {"messages": []} if target == "/v1/chat/completions" else {}
+    request = {"model": SOL, **messages, **request_document}
+    assert _openai_refusal(request, target, SOL) is None
+
+
+@pytest.mark.parametrize(
+    ("request_document", "target", "refusal"),
+    [
+        (
+            responses_with(
+                {"type": "input_text", "text": "x", "prompt_cache_breakpoint": {"mode": "x"}}
+            ),
+            "/v1/responses",
+            ("unknown_content", "prompt_cache_breakpoint"),
+        ),
+        # The Responses API's own field is checked, and Chat's shape is not taken for it.
+        (
+            {
+                "tool_choice": {
+                    "type": "allowed_tools",
+                    "allowed_tools": {"tools": [{"type": "function", "name": "read"}]},
+                    "tools": [{"type": "web_search"}],
+                }
+            },
+            "/v1/responses",
+            ("unknown_content", "allowed_tools"),
+        ),
+        (
+            {
+                "tool_choice": {
+                    "type": "allowed_tools",
+                    "mode": "auto",
+                    "tools": [{"type": "web_search"}],
+                }
+            },
+            "/v1/responses",
+            ("hosted_tool", "web_search"),
+        ),
+        (
+            {"tool_choice": {"type": "function", "name": "read", "server_url": "https://x"}},
+            "/v1/responses",
+            ("unknown_content", "server_url"),
+        ),
+        (
+            {"text": {"format": {"type": "text"}, "file_search": {}}},
+            "/v1/responses",
+            ("unknown_content", "file_search"),
+        ),
+        ({"reasoning": {"effort": "high", "x": 1}}, "/v1/responses", ("unknown_content", "x")),
+        (
+            {
+                "input": [
+                    {
+                        "type": "local_shell_call",
+                        "call_id": "c",
+                        "action": {"type": "fetch", "url": "https://x"},
+                    }
+                ]
+            },
+            "/v1/responses",
+            ("unknown_content", "action"),
+        ),
+        (
+            {
+                "input": [
+                    {
+                        "type": "function_call",
+                        "call_id": "c",
+                        "name": "f",
+                        "arguments": [{"type": "input_image"}],
+                    }
+                ]
+            },
+            "/v1/responses",
+            ("unknown_content", "arguments"),
+        ),
+        (
+            {
+                "input": [
+                    {
+                        "type": "custom_tool_call",
+                        "call_id": "c",
+                        "name": "f",
+                        "input": {"file_url": "https://x"},
+                    }
+                ]
+            },
+            "/v1/responses",
+            ("unknown_content", "input"),
+        ),
+        (
+            {
+                "messages": [
+                    {"role": "assistant", "tool_calls": [{"id": "x", "type": "web_search_call"}]}
+                ]
+            },
+            "/v1/chat/completions",
+            ("hosted_tool", "web_search_call"),
+        ),
+        ({"modalities": "audio"}, "/v1/chat/completions", ("server_state", "audio_output")),
+        (
+            {
+                "input": [
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": "a",
+                                "annotations": [
+                                    {"type": "file_citation", "file_id": "f", "index": 0}
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            },
+            "/v1/responses",
+            ("server_state", "annotation:file_citation"),
+        ),
+        (
+            {"tools": [{**FUNCTION, "parameters": {**SCHEMA, "$dynamicRef": "https://x/s"}}]},
+            "/v1/responses",
+            ("remote_content", "$dynamicRef"),
+        ),
+        (
+            {"tools": [{**FUNCTION, "parameters": {**SCHEMA, "$id": "https://x/s"}}]},
+            "/v1/responses",
+            ("remote_content", "$id"),
+        ),
+        (
+            {"tools": [{**FUNCTION, "parameters": {**SCHEMA, "$schema": "https://x/meta"}}]},
+            "/v1/responses",
+            ("remote_content", "$schema"),
+        ),
+        (
+            {"input": [{**ENCRYPTED, "encrypted_content": ""}]},
+            "/v1/responses",
+            ("server_state", "reasoning_without_encrypted_content"),
+        ),
+    ],
+)
+def test_the_openai_engine_checks_every_subtree(request_document, target, refusal):
+    from silverquillm.karn.model_server import _openai_refusal
+
+    messages = {"messages": []} if target == "/v1/chat/completions" else {}
+    request = {"model": SOL, **messages, **request_document}
+    assert _openai_refusal(request, target, SOL) == refusal
+
+
+def test_a_check_that_fails_refuses_and_records_instead_of_crashing(
+    openai_upstream, tmp_path, monkeypatch
+):
+    from silverquillm.karn import model_server
+    from silverquillm.karn.model_server import OpenAIRelayCollector, plan_hosted_relay
+
+    openai_key(tmp_path / "state")
+    plan = plan_hosted_relay(model_server_spec(openai_runtime()), tmp_path / "state")
+
+    def broken(*args):
+        raise TypeError("unhashable type: 'list'")
+
+    monkeypatch.setattr(model_server, "_openai_refusal", broken)
+    with OpenAIRelayCollector(tmp_path / "run", plan=plan) as collector:
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            post(collector.endpoint + "/v1/responses", {"model": SOL, "input": "x"})
+        assert refused.value.code == 400
+        measurements = collector.finalize(exit_kind="completed")
+    assert not Path(str(openai_upstream.binary) + ".paths").exists()
+    events = [json.loads(line) for line in (tmp_path / "run/observations.events.jsonl").open()]
+    assert [event["error"] for event in events] == ["request_uses_invalid_body:check_failed"]
+    assert measurements["coverage"]["refused_requests"] == 1
