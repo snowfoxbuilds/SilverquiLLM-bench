@@ -12,7 +12,12 @@ from pathlib import Path
 from .definition import KarnError
 from .interruption import terminate_as_interrupt
 from .login_pool import LoginPoolBusyError, LoginPoolUnavailableError
-from .model_server import AnthropicRelayBusyError, ModelServerBusyError
+from .model_server import (
+    ANTHROPIC_ENGINE,
+    RELAY_BUSY_ERRORS,
+    ModelServerBusyError,
+    RelayBusyError,
+)
 from .records import RecordWritePendingError
 
 
@@ -76,9 +81,11 @@ def execute_worker(connection, executor, arguments):
         if not send("gpu_slot", slot):
             raise KeyboardInterrupt
 
-    def relay_slot_selected(slot):
-        relay_slots.append(slot)
-        if not send("relay_slot", slot):
+    def relay_slot_selected(slot, engine=ANTHROPIC_ENGINE):
+        relay_slots.append(engine)
+        # The engine's own relay pool first, so the scheduler judges the entry's queue order
+        # among that engine's entries (#322).
+        if not send("relay_pool", engine + "_relay") or not send("relay_slot", slot):
             raise KeyboardInterrupt
 
     def request(kind, value=None):
@@ -92,7 +99,7 @@ def execute_worker(connection, executor, arguments):
             if gpu_slots:
                 raise ModelServerBusyError()
             if relay_slots:
-                raise AnthropicRelayBusyError()
+                raise RELAY_BUSY_ERRORS[relay_slots[-1]]()
             raise LoginPoolBusyError(
                 "login_pool_busy:" + (value.split("/", 1)[0] if value else "unpooled")
             )
@@ -109,9 +116,9 @@ def execute_worker(connection, executor, arguments):
             on_launch=lambda: request("launch"),
         )
         send("result", record_outcome(result))
-    except AnthropicRelayBusyError:
-        # Every relay slot is held: the entry defers in the relay pool (#291).
-        send("busy", "anthropic_relay_busy")
+    except RelayBusyError as error:
+        # Every relay slot of its engine is held: the entry defers in that relay pool (#291).
+        send("busy", str(error))
     except ModelServerBusyError as error:
         for problem in error.unusable:
             send("warning", problem + "; that GPU Slot is skipped")

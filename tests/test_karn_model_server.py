@@ -84,6 +84,8 @@ class Handler(BaseHTTPRequestHandler):
             out.write(json.dumps({k.lower(): v for k, v in self.headers.items()}) + "\n")
         if self.path.startswith("/v1/messages"):
             return self.messages(request)
+        if self.path == "/v1/responses":
+            return self.openai_responses(request)
         messages = request.get("messages")
         last = messages[-1].get("content") if isinstance(messages, list) and messages else None
         if last == "hold":
@@ -195,6 +197,47 @@ class Handler(BaseHTTPRequestHandler):
                 "usage": {"output_tokens": 5 if "cache_creation" in usage else 7}},
             {"type": "message_stop"},
         ]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        for event in events:
+            chunk = b"event: %s\ndata: %s\n\n" % (event["type"].encode(), json.dumps(event).encode())
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+        self.wfile.write(b"0\r\n\r\n")
+    def openai_responses(self, request):
+        # OpenAI's Responses API: input counts cached tokens, output counts reasoning tokens.
+        given = request.get("input")
+        last = given[-1].get("content") if isinstance(given, list) and given else given
+        usage = {"input_tokens": 100, "input_tokens_details": {"cached_tokens": 60},
+            "output_tokens": 7, "output_tokens_details": {"reasoning_tokens": 4},
+            "total_tokens": 107}
+        output = [
+            {"type": "reasoning", "id": "rs_1",
+                "summary": [{"type": "summary_text", "text": "think"}]},
+            {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "shell",
+                "arguments": "{\"command\":\"ls\"}"},
+        ]
+        response = {"id": "resp_1", "object": "response", "model": alias,
+            "status": "completed", "output": output, "usage": usage}
+        if last == "fail":
+            response.update(status="failed", output=[], usage=None,
+                error={"code": "server_error", "message": "failed"})
+        if last == "cut":
+            response.update(status="incomplete",
+                incomplete_details={"reason": "max_output_tokens"})
+        if not request.get("stream"):
+            return self.whole(response)
+        terminal = {"completed": "response.completed", "failed": "response.failed",
+            "incomplete": "response.incomplete"}[response["status"]]
+        events = [
+            {"type": "response.created",
+                "response": {**response, "status": "in_progress", "output": [], "usage": None}},
+            {"type": "response.reasoning_summary_text.delta", "delta": "think"},
+            {"type": "response.function_call_arguments.delta", "delta": "{\"command\":"},
+        ]
+        if last != "eof-stream":
+            events.append({"type": terminal, "response": response})
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Transfer-Encoding", "chunked")
@@ -2940,3 +2983,455 @@ def test_key_file_names_are_one_to_sixty_four_characters(tmp_path):
         (keys / name).write_text("sk-ant-valid-key-0123456789\n")
         (keys / name).chmod(0o600)
     assert [name for name, _ in anthropic_keys(tmp_path)] == ["k", "k" * 64]
+
+
+# The OpenAI engine (#322): a construct's Responses and Chat Completions requests relayed to
+# OpenAI with a host-held key, as the Anthropic engine relays Messages requests.
+
+OPENAI_HOST_KEY = "sk-proj-host-key-0123456789"
+
+
+def openai_key(state_root: Path, key: str = OPENAI_HOST_KEY, mode=0o600) -> Path:
+    path = state_root / "api-keys" / "openai"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(key + "\n")
+    path.chmod(mode)
+    return path
+
+
+def openai_runtime(**document):
+    return runtime(
+        {"engine": "openai", **document},
+        CONSTRUCT_MODEL="gpt-6.2-sol",
+        CONSTRUCT_PI_BASE_URL="http://model-server:8080/v1",
+    )
+
+
+@pytest.fixture
+def openai_upstream(served, monkeypatch):
+    """The fake server standing in for api.openai.com, reached over plain HTTP here."""
+    from silverquillm.karn.model_server import OpenAIRelayCollector
+
+    port = socket.socket()
+    port.bind(("127.0.0.1", 0))
+    number = port.getsockname()[1]
+    port.close()
+    process = subprocess.Popen(
+        [str(served.binary), "--port", str(number), "--alias", "gpt-6.2-sol"]
+    )
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{number}/health", timeout=1).close()
+            break
+        except OSError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.1)
+    monkeypatch.setattr(
+        OpenAIRelayCollector,
+        "_connection",
+        lambda self: http.client.HTTPConnection("127.0.0.1", number, timeout=30),
+    )
+    yield served
+    process.terminate()
+    process.wait(timeout=10)
+
+
+def test_the_openai_engine_declares_no_server_and_serves_the_construct_model():
+    spec = model_server_spec(openai_runtime(request_timeout_seconds=600))
+    assert spec.hosted_api.engine == "openai" and not spec.relays_to_anthropic
+    assert spec.served_model == "gpt-6.2-sol" and spec.request_timeout == 600
+    assert spec.to_dict() == {
+        "engine": "openai",
+        "upstream": "https://api.openai.com",
+        "served_model": "gpt-6.2-sol",
+        "request_timeout_seconds": 600,
+    }
+    for extra in ({"build": "b12182"}, {"arguments": []}, {"model": {}}):
+        with pytest.raises(KarnError, match="model_server_spec_invalid"):
+            model_server_spec(openai_runtime(**extra))
+    with pytest.raises(KarnError, match="model_server_requires_restricted_network"):
+        model_server_spec(runtime({"engine": "openai"}, mode="open"))
+
+
+def test_each_engine_reads_only_its_own_key(tmp_path):
+    from silverquillm.karn.model_server import plan_hosted_relay
+
+    spec = model_server_spec(openai_runtime())
+    anthropic_key(tmp_path)
+    # An Anthropic key never serves an OpenAI run.
+    with pytest.raises(KarnError, match="model_relay_api_key_unavailable"):
+        plan_hosted_relay(spec, tmp_path)
+    openai_key(tmp_path, mode=0o640)
+    with pytest.raises(KarnError, match="model_relay_api_key_permissions"):
+        plan_hosted_relay(spec, tmp_path)
+    key = openai_key(tmp_path)
+    plan = plan_hosted_relay(spec, tmp_path)
+    assert plan.key_file == key.resolve()
+    assert plan.to_dict()["host"] == {"api_key": "host_secret", "api_key_name": "default"}
+    assert plan.to_dict()["upstream"] == "https://api.openai.com"
+    assert "sk-" not in json.dumps(plan.to_dict())
+    anthropic = plan_hosted_relay(model_server_spec(anthropic_runtime()), tmp_path)
+    assert anthropic.key_file == (tmp_path / ANTHROPIC_KEY_FILE).resolve()
+
+
+def relay_through(collector, requests):
+    """Sends each (path, document, headers) through a sidecar to the collector's relay and
+    returns each (status, body)."""
+    forward = ModelForwardServer(("127.0.0.1", 0), collector.endpoint)
+    thread = threading.Thread(target=forward.serve_forever, daemon=True)
+    thread.start()
+    outcomes = []
+    try:
+        address = f"http://127.0.0.1:{forward.server_address[1]}"
+        for path, document, headers in requests:
+            request = urllib.request.Request(
+                address + path,
+                data=json.dumps(document).encode(),
+                headers={"Content-Type": "application/json", **headers},
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    outcomes.append((response.status, response.read()))
+            except urllib.error.HTTPError as error:
+                outcomes.append((error.code, error.read()))
+    finally:
+        forward.shutdown()
+        forward.server_close()
+        thread.join()
+    return outcomes
+
+
+def test_the_openai_relay_adds_the_hosts_key_and_records_the_run(openai_upstream, tmp_path):
+    from silverquillm.karn.model_server import OpenAIRelayCollector, plan_hosted_relay
+
+    served = openai_upstream
+    openai_key(tmp_path / "state")
+    plan = plan_hosted_relay(model_server_spec(openai_runtime()), tmp_path / "state")
+    run_dir = tmp_path / "run"
+    workload = {
+        "Authorization": "Bearer sk-workload-placeholder",
+        "OpenAI-Organization": "org-workload",
+        "OpenAI-Beta": "responses=v1",
+        "x-api-key": "sk-ant-workload",
+    }
+    streamed = {
+        "model": "gpt-6.2-sol",
+        "stream": True,
+        "store": False,
+        "instructions": "You are a coding agent.",
+        "reasoning": {"effort": "low"},
+        "include": ["reasoning.encrypted_content"],
+        "tools": [{"type": "function", "name": "shell", "parameters": {}}],
+        "input": [{"role": "user", "content": "task"}],
+    }
+    with OpenAIRelayCollector(run_dir, plan=plan) as collector:
+        assert collector.llama is None
+        outcomes = relay_through(
+            collector,
+            [
+                ("/v1/responses", streamed, workload),
+                (
+                    "/v1/responses",
+                    {
+                        "model": "gpt-6.2-sol",
+                        "input": [
+                            {"role": "user", "content": "task"},
+                            {"type": "function_call", "call_id": "call_1", "name": "shell"},
+                            {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+                        ],
+                    },
+                    workload,
+                ),
+                (
+                    "/v1/chat/completions",
+                    {
+                        "model": "gpt-6.2-sol",
+                        "stream": True,
+                        "stream_options": {"include_usage": True},
+                        "messages": [{"role": "user", "content": "go"}],
+                    },
+                    workload,
+                ),
+                # State kept at OpenAI cannot be recorded, so the relay refuses it.
+                ("/v1/responses", {**streamed, "previous_response_id": "resp_0"}, workload),
+                (
+                    "/v1/responses",
+                    {**streamed, "input": [{"type": "item_reference", "id": "msg_0"}]},
+                    workload,
+                ),
+                # A tool OpenAI runs itself would reach the internet the run is denied.
+                ("/v1/responses", {**streamed, "tools": [{"type": "web_search"}]}, workload),
+                (
+                    "/v1/chat/completions",
+                    {"messages": [{"role": "user", "content": "go"}], "web_search_options": {}},
+                    workload,
+                ),
+                # Anthropic's API is not OpenAI's; the relay refuses it.
+                ("/v1/messages", {"messages": []}, workload),
+            ],
+        )
+        measurements = collector.finalize(exit_kind="completed")
+    statuses = [status for status, _ in outcomes]
+    assert statuses == [200, 200, 200, 400, 400, 400, 400, 404]
+    assert b"response.completed" in outcomes[0][1]
+    refusal = json.loads(outcomes[3][1])["error"]
+    assert refusal["code"] == "relay_refused_server_state"
+    assert refusal["param"] == "previous_response_id"
+    assert json.loads(outcomes[5][1])["error"]["code"] == "relay_refused_hosted_tool"
+    paths = Path(str(served.binary) + ".paths").read_text().split()
+    assert paths == ["/v1/responses", "/v1/responses", "/v1/chat/completions"]
+    for line in Path(str(served.binary) + ".headers").read_text().splitlines():
+        sent = json.loads(line)
+        # The host's key replaces the workload's; no header of the workload's passes.
+        assert sent["authorization"] == "Bearer " + OPENAI_HOST_KEY
+        for name in ("openai-organization", "openai-beta", "x-api-key"):
+            assert name not in sent
+    streamed_row, whole_row, chat_row = measurements["requests"]
+    assert streamed_row["model"] == "gpt-6.2-sol"
+    assert streamed_row["finish_reason"] == "completed"
+    assert streamed_row["usage"] == {
+        "input_tokens": 100,
+        "cached_input_tokens": 60,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 7,
+        "reasoning_output_tokens": 4,
+        "total_tokens": 107,
+    }
+    assert whole_row["usage"] == streamed_row["usage"]
+    assert chat_row["finish_reason"] == "tool_calls"
+    assert chat_row["usage"]["cached_input_tokens"] == 60
+    # Priced from the standard table: 40 uncached at $2, 60 cached at $0.10 and 7 output at
+    # $10 per million tokens.
+    prices = {row["response_id"]: row for row in measurements["request_prices"]}
+    assert prices[streamed_row["response_id"]]["usd"] == "0.000156"
+    assert measurements["coverage"]["relayed_requests"] == 7
+    assert measurements["coverage"]["failed_requests"] == 4
+    assert "relayed_request_incomplete" in measurements["usage"]["reasons"]
+    events = [json.loads(line) for line in (run_dir / "observations.events.jsonl").open()]
+    responses = [event for event in events if event["kind"] == "response"]
+    assert {event["upstream"] for event in responses} == {"openai"}
+    assert all("anthropic_beta" not in event for event in responses)
+    first = responses[0]
+    # The effort passes as an ordinary key, and the event keeps what it asked for.
+    assert first["request_parameters"] == {}
+    assert first["reasoning_effort"] == "low"
+    assert responses[1]["reasoning_effort"] is None
+    assert first["tool_calls"] == 1 and first["request_messages"] == 1
+    refused = [event for event in responses if event["status"] == 400]
+    assert [event["error"] for event in refused] == [
+        "request_uses_server_state:previous_response_id",
+        "request_uses_server_state:item_reference",
+        "request_uses_hosted_tool:web_search",
+        "request_uses_hosted_tool:web_search_options",
+    ]
+    transcript = [json.loads(line) for line in (run_dir / "model-transcript.jsonl").open()]
+    assert transcript[0]["system"] == "You are a coding agent."
+    assert transcript[0]["response"]["reasoning"] == "think"
+    assert transcript[0]["response"]["tool_calls"] == [
+        {"id": "call_1", "name": "shell", "arguments": '{"command":"ls"}'}
+    ]
+    # Only what the agent added after the model's last output item.
+    assert transcript[1]["new_messages"] == [
+        {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
+    ]
+    assert "system" not in transcript[1]
+    for name in ("observations.events.jsonl", "model-transcript.jsonl"):
+        assert OPENAI_HOST_KEY not in (run_dir / name).read_text()
+    assert summarize_events(events, exit_kind="completed", adapter="model_server") == measurements
+
+
+@pytest.mark.parametrize(
+    ("last", "stream", "error", "finish"),
+    [
+        ("fail", True, "upstream_response_failed", "failed"),
+        ("fail", False, "upstream_response_failed", "failed"),
+        ("cut", True, None, "max_output_tokens"),
+        ("eof-stream", True, "upstream_response_incomplete", None),
+    ],
+)
+def test_a_responses_result_counts_only_when_openai_finished_it(
+    openai_upstream, tmp_path, last, stream, error, finish
+):
+    from silverquillm.karn.model_server import OpenAIRelayCollector, plan_hosted_relay
+
+    openai_key(tmp_path / "state")
+    plan = plan_hosted_relay(model_server_spec(openai_runtime()), tmp_path / "state")
+    with OpenAIRelayCollector(tmp_path / "run", plan=plan) as collector:
+        relay_through(
+            collector,
+            [
+                (
+                    "/v1/responses",
+                    {"stream": stream, "input": [{"role": "user", "content": last}]},
+                    {},
+                )
+            ],
+        )
+        measurements = collector.finalize(exit_kind="completed")
+    (event,) = [
+        json.loads(line)
+        for line in (tmp_path / "run" / "observations.events.jsonl").open()
+        if json.loads(line)["kind"] == "response"
+    ]
+    assert event["error"] == error and event["finish_reason"] == finish
+    assert measurements["coverage"]["failed_requests"] == (error is not None)
+
+
+def test_openai_and_anthropic_runs_hold_relay_slots_of_their_own(tmp_path):
+    from silverquillm.karn.model_server import (
+        OpenAIRelayBusyError,
+        claim_relay_slot,
+        relay_slot_availability,
+    )
+
+    anthropic = claim_relay_slot(tmp_path, 1)
+    assert relay_slot_availability(tmp_path, 1) is False
+    # Every Anthropic slot held leaves the OpenAI slots free.
+    assert relay_slot_availability(tmp_path, 1, engine="openai") is True
+    openai = claim_relay_slot(tmp_path, 1, "openai")
+    assert openai.slot.lock_path.name == "openai-relay-0.lock"
+    assert anthropic.slot.lock_path.name == "anthropic-relay-0.lock"
+    with pytest.raises(OpenAIRelayBusyError, match="openai_relay_busy"):
+        claim_relay_slot(tmp_path, 1, "openai")
+    openai.release()
+    anthropic.release()
+
+
+def test_the_host_config_sets_how_many_openai_runs_may_be_live(tmp_path):
+    from silverquillm.host_config import HostConfigError, load_host_config
+
+    path = tmp_path / "config.toml"
+    assert load_host_config(path).openai_concurrency is None
+    assert ModelServerHost().relay_concurrency("openai") == 5
+    path.write_text("[model_server]\nopenai_concurrency = 3\nanthropic_concurrency = 2\n")
+    config = load_host_config(path)
+    assert (config.openai_concurrency, config.anthropic_concurrency) == (3, 2)
+    host = ModelServerHost(openai_concurrency=3, anthropic_concurrency=2)
+    assert (host.relay_concurrency("openai"), host.relay_concurrency("anthropic")) == (3, 2)
+    for value in ("0", "65", '"3"', "true", "2.5"):
+        path.write_text(f"[model_server]\nopenai_concurrency = {value}\n")
+        with pytest.raises(HostConfigError, match="openai_concurrency must be an integer"):
+            load_host_config(path)
+
+
+class ResponsesRelayHost(RelayHost):
+    def run(self, candidate, workspace, evidence_dir, prompt, *, model_endpoint, **kwargs):
+        post(
+            model_endpoint + "/v1/responses",
+            {"model": "gpt-6.2-sol", "input": [{"role": "user", "content": "task"}]},
+        )
+        return self.inner.run(candidate, workspace, evidence_dir, prompt, **kwargs)
+
+
+def openai_run(tmp_path):
+    from .test_karn_execution import options
+    from .test_karn_host import make_candidate
+
+    candidate = make_candidate(
+        tmp_path / "recipe",
+        network={"mode": "restricted", "https_hosts": []},
+        environment={
+            "CONSTRUCT_MODEL": "gpt-6.2-sol",
+            "CONSTRUCT_PI_BASE_URL": "http://model-server:8080/v1",
+            MODEL_SERVER_ENV: json.dumps({"engine": "openai"}),
+        },
+    )
+    return options(
+        tmp_path,
+        build_output=candidate.build_output,
+        host=ResponsesRelayHost(),
+        model_server_host=ModelServerHost(),
+        collector_host="127.0.0.1",
+    )
+
+
+def test_an_openai_run_claims_its_own_relay_slot_and_recovers_as_recorded(
+    openai_upstream, tmp_path, monkeypatch
+):
+    from silverquillm.karn.execution import run_benchmark
+
+    opts = openai_run(tmp_path)
+    with pytest.raises(KarnError, match="model_relay_api_key_unavailable"):
+        run_benchmark(**opts, run_id="refused")
+    assert not (opts["results_dir"] / "refused").exists()
+    openai_key(opts["state_root"])
+    gpu, relay = [], []
+    record = run_benchmark(
+        **opts,
+        run_id="whole",
+        on_gpu_slot_selected=gpu.append,
+        on_relay_slot_selected=lambda *slot: relay.append(slot),
+    )
+    assert gpu == [] and relay == [(0, "openai")]
+    server = record.run_metadata["model_server"]
+    assert server == {
+        "engine": "openai",
+        "upstream": "https://api.openai.com",
+        "served_model": "gpt-6.2-sol",
+        "host": {"api_key": "host_secret", "api_key_name": "default", "relay_slot": 0},
+    }
+    (row,) = record.run_metadata["measurements"]["requests"]
+    assert row["usage"]["reasoning_output_tokens"] == 4
+    assert record.run_metadata["measurements"]["run_cost"]["value"] is not None
+    run_dir = interrupted_run(opts, "cut")
+    inputs = json.loads((run_dir / "run-input.json").read_text())
+    recovered = recover(opts, "cut", monkeypatch, tmp_path)
+    assert recovered.run_metadata["model_server"] == inputs["model_server"] == server
+    for name in ("run-input.json", "observations.events.jsonl", "model-transcript.jsonl"):
+        assert OPENAI_HOST_KEY not in (run_dir / name).read_text()
+
+
+def test_responses_input_as_text_is_one_user_turn():
+    from silverquillm.karn.model_server import RESPONSES, _new_messages, _opens_conversation
+
+    request = {"input": "task"}
+    assert _new_messages(request, RESPONSES) == [{"role": "user", "content": "task"}]
+    assert _opens_conversation([{"role": "user", "content": "task"}])
+    assert not _opens_conversation([{"type": "reasoning", "summary": []}])
+
+
+@pytest.mark.parametrize(
+    ("request_document", "target", "refusal"),
+    [
+        ({"tools": [{"type": "function", "name": "shell"}]}, "/v1/responses", None),
+        ({"tools": [{"type": "custom", "name": "apply_patch"}]}, "/v1/responses", None),
+        ({"background": False, "previous_response_id": None}, "/v1/responses", None),
+        ({"conversation": "conv_1"}, "/v1/responses", ("server_state", "conversation")),
+        ({"prompt": {"id": "pmpt_1"}}, "/v1/responses", ("server_state", "prompt")),
+        ({"background": True}, "/v1/responses", ("server_state", "background")),
+        ({"tools": [{"type": "mcp"}]}, "/v1/responses", ("hosted_tool", "mcp")),
+        ({"tools": [{"type": "file_search"}]}, "/v1/responses", ("hosted_tool", "file_search")),
+        ({"tools": ["web_search"]}, "/v1/responses", ("hosted_tool", "None")),
+        ({"tools": {"type": "web_search"}}, "/v1/responses", ("hosted_tool", "tools")),
+        ({"web_search_options": {}}, "/v1/chat/completions", ("hosted_tool", "web_search_options")),
+        # Server state is a Responses notion; Chat Completions has no such keys to refuse.
+        ({"prompt": "x"}, "/v1/chat/completions", None),
+    ],
+)
+def test_the_openai_engine_refuses_state_and_tools_it_cannot_observe(
+    request_document, target, refusal
+):
+    from silverquillm.karn.model_server import _openai_refusal
+
+    assert _openai_refusal(request_document, target) == refusal
+
+
+def test_an_openai_request_naming_a_key_twice_is_refused(openai_upstream, tmp_path):
+    from silverquillm.karn.model_server import OpenAIRelayCollector, plan_hosted_relay
+
+    openai_key(tmp_path / "state")
+    plan = plan_hosted_relay(model_server_spec(openai_runtime()), tmp_path / "state")
+    with OpenAIRelayCollector(tmp_path / "run", plan=plan) as collector:
+        body = b'{"input": "task", "tools": [], "tools": [{"type": "web_search"}]}'
+        request = urllib.request.Request(
+            collector.endpoint + "/v1/responses",
+            data=body,
+            headers={"Content-Type": "application/json"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(request, timeout=10)
+        assert refused.value.code == 400
+        collector.finalize(exit_kind="completed")
+    assert not Path(str(openai_upstream.binary) + ".paths").exists()

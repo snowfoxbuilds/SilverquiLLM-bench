@@ -140,9 +140,14 @@ MAX_KEY_FILE_BYTES = 257
 # How many Anthropic-engine runs a host keeps live without ``[model_server]
 # anthropic_concurrency`` (#291).
 DEFAULT_ANTHROPIC_CONCURRENCY = 5
+# The same for OpenAI-engine runs, which hold relay slots of their own (#322).
+DEFAULT_OPENAI_CONCURRENCY = 5
 # A key file's name in a directory of keys, 1 to 64 characters, since the record holds it; the
 # single-file form is the key ``default``.
 _KEY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# The engine that relays to OpenAI's API, built like the Anthropic one (#322).
+OPENAI_ENGINE = "openai"
+OPENAI_HOST = "api.openai.com"
 # Sent when the workload names no API version; pi and Claude Code both send this one.
 ANTHROPIC_VERSION = "2023-06-01"
 # Request headers the relay passes on to Anthropic; every other header, the workload's key
@@ -164,8 +169,12 @@ MAX_KEPT_FIELD_CHARS = 4096
 MAX_KEPT_MESSAGES_CHARS = 1024 * 1024
 CHAT_COMPLETIONS = "/v1/chat/completions"
 MESSAGES = "/v1/messages"
+RESPONSES = "/v1/responses"
 # Request keys that shape a request without choosing how the server samples, per API: pi's,
-# and the Messages API's. Any other is a per-request override of the recipe's server settings.
+# the Messages API's and the Responses API's. Any other is a per-request override of the
+# recipe's server settings, kept as ``request_parameters``, as Messages' ``thinking`` is.
+# Responses' ``reasoning`` is how every OpenAI agent asks for its effort, so it is ordinary;
+# an OpenAI-engine event records the effort it asked for as ``reasoning_effort`` (#322).
 ORDINARY_REQUEST_KEYS = {
     CHAT_COMPLETIONS: frozenset(
         {"model", "messages", "tools", "stream", "stream_options", "store", "max_completion_tokens"}
@@ -173,9 +182,38 @@ ORDINARY_REQUEST_KEYS = {
     MESSAGES: frozenset(
         {"model", "messages", "system", "tools", "tool_choice", "stream", "max_tokens", "metadata"}
     ),
+    RESPONSES: frozenset(
+        {
+            *("model", "input", "instructions", "tools", "tool_choice", "parallel_tool_calls"),
+            *("stream", "stream_options", "store", "include", "prompt_cache_key", "metadata"),
+            "max_output_tokens",
+            "reasoning",
+        }
+    ),
 }
 # The request key that caps one response's output tokens, per API.
-OUTPUT_LIMIT_KEYS = {CHAT_COMPLETIONS: "max_completion_tokens", MESSAGES: "max_tokens"}
+OUTPUT_LIMIT_KEYS = {
+    CHAT_COMPLETIONS: "max_completion_tokens",
+    MESSAGES: "max_tokens",
+    RESPONSES: "max_output_tokens",
+}
+# Responses request keys that make a response depend on, or leave, state kept at OpenAI that
+# the relay never sees, so neither the transcript nor the record would show what the model was
+# given: a stored response or conversation to continue, a stored prompt, or a response run in
+# the background and fetched later (#322). The relay refuses such a request.
+SERVER_STATE_KEYS = ("previous_response_id", "conversation", "prompt", "background")
+# An input item that names a stored item by id instead of carrying it.
+SERVER_STATE_ITEM = "item_reference"
+# Tools the agent runs itself. Any other tool type is one OpenAI runs on its own servers, as
+# web search, file search, a code interpreter, image generation or a remote MCP server do,
+# which would reach the internet the run's restricted network denies it (#322).
+CLIENT_TOOL_TYPES = frozenset({"function", "custom", "local_shell"})
+# A Chat Completions key that has OpenAI search the web for the answer.
+HOSTED_SEARCH_KEY = "web_search_options"
+# Responses output items the model wrote, as opposed to input the agent added.
+RESPONSE_OUTPUT_ITEMS = frozenset(
+    {"reasoning", "function_call", "custom_tool_call", "local_shell_call", "web_search_call"}
+)
 # How long finalizing waits for cancelled requests to write their terminal records. A request
 # still unsettled after it is counted from its start record as unfinished.
 SETTLE_SECONDS = 10
@@ -183,14 +221,48 @@ REQUEST_STARTED = "request_started"
 TRANSCRIPT_LOST = "transcript_lost"
 # Completions the relay records, and requests it passes on without recording: the model list,
 # and the Messages API's token count, which generates nothing.
-COMPLETION_PATHS = frozenset({CHAT_COMPLETIONS, MESSAGES})
+COMPLETION_PATHS = frozenset({CHAT_COMPLETIONS, MESSAGES, RESPONSES})
 RELAYED_PATHS = frozenset(
     {
-        *(("POST", path) for path in COMPLETION_PATHS),
+        ("POST", CHAT_COMPLETIONS),
+        ("POST", MESSAGES),
         ("POST", MESSAGES + "/count_tokens"),
         ("GET", "/v1/models"),
     }
 )
+
+
+@dataclass(frozen=True)
+class HostedApi:
+    """A provider's API the relay forwards to with a host-held key instead of starting a
+    server: where it is, what it passes on, and the host's key file and relay slots for it."""
+
+    engine: str
+    host: str
+    relayed_paths: frozenset[tuple[str, str]]
+
+    @property
+    def key_file(self) -> Path:
+        """Under ``state_root``, which is never published or backed up."""
+        return Path("api-keys") / self.engine
+
+    @property
+    def busy_reason(self) -> str:
+        return self.engine + "_relay_busy"
+
+
+HOSTED_APIS = {
+    ANTHROPIC_ENGINE: HostedApi(
+        ANTHROPIC_ENGINE,
+        ANTHROPIC_HOST,
+        frozenset({("POST", MESSAGES), ("POST", MESSAGES + "/count_tokens")}),
+    ),
+    OPENAI_ENGINE: HostedApi(
+        OPENAI_ENGINE,
+        OPENAI_HOST,
+        frozenset({("POST", RESPONSES), ("POST", CHAT_COMPLETIONS)}),
+    ),
+}
 # A GPU with more memory in use than this runs someone's job, even when ``nvidia-smi`` lists
 # no process to this user; an idle card uses tens of MiB.
 BUSY_MEMORY_MIB = 1024
@@ -251,6 +323,12 @@ class ModelServerSpec:
         return self.engine == ANTHROPIC_ENGINE
 
     @property
+    def hosted_api(self) -> HostedApi | None:
+        """The provider's API the relay forwards to, starting no server (#289, #322); None for
+        a local server."""
+        return HOSTED_APIS.get(self.engine)
+
+    @property
     def ready_timeout(self) -> int:
         if self.ready_timeout_seconds is None:
             return DEFAULT_READY_SECONDS
@@ -263,10 +341,10 @@ class ModelServerSpec:
         return self.request_timeout_seconds
 
     def to_dict(self) -> dict[str, Any]:
-        if self.relays_to_anthropic:
+        if self.hosted_api is not None:
             document = {
                 "engine": self.engine,
-                "upstream": "https://" + ANTHROPIC_HOST,
+                "upstream": "https://" + self.hosted_api.host,
                 "served_model": self.served_model,
             }
             if self.request_timeout_seconds is not None:
@@ -406,8 +484,8 @@ def model_server_spec(runtime: dict) -> ModelServerSpec | None:
         document = json.loads(environment[MODEL_SERVER_ENV])
     except ValueError:
         raise KarnError("model_server_spec_invalid") from None
-    if isinstance(document, dict) and document.get("engine") == ANTHROPIC_ENGINE:
-        return _anthropic_spec(document, runtime)
+    if isinstance(document, dict) and document.get("engine") in HOSTED_APIS:
+        return _hosted_spec(document, runtime)
     optional = {"environment", "ready_timeout_seconds", "request_timeout_seconds"}
     if (
         not isinstance(document, dict)
@@ -465,14 +543,14 @@ def _served_model(runtime: dict) -> str:
     return served
 
 
-def _anthropic_spec(document: dict, runtime: dict) -> ModelServerSpec:
-    """The Anthropic engine: the recipe names only the engine and, optionally, how long one
-    request may stay silent; the model is the construct's own."""
+def _hosted_spec(document: dict, runtime: dict) -> ModelServerSpec:
+    """A provider's API engine, Anthropic's or OpenAI's: the recipe names only the engine and,
+    optionally, how long one request may stay silent; the model is the construct's own."""
     if set(document) - {"engine", "request_timeout_seconds"}:
         raise KarnError("model_server_spec_invalid")
     request = _timeout(document, "request_timeout_seconds")
     return ModelServerSpec(
-        ANTHROPIC_ENGINE, "", "", "", (), _served_model(runtime), request_timeout_seconds=request
+        document["engine"], "", "", "", (), _served_model(runtime), request_timeout_seconds=request
     )
 
 
@@ -488,13 +566,32 @@ class ModelServerHost:
     """``[model_server] gpu_slots``; None for the host's one unpinned GPU Slot."""
     anthropic_concurrency: int = DEFAULT_ANTHROPIC_CONCURRENCY
     """``[model_server] anthropic_concurrency``: how many Anthropic-engine runs may be live."""
+    openai_concurrency: int = DEFAULT_OPENAI_CONCURRENCY
+    """``[model_server] openai_concurrency``: how many OpenAI-engine runs may be live."""
+
+    def relay_concurrency(self, engine: str) -> int:
+        """How many runs of a hosted API's engine may be live; each engine has its own."""
+        return self.openai_concurrency if engine == OPENAI_ENGINE else self.anthropic_concurrency
 
 
-class AnthropicRelayBusyError(KarnError):
-    """Every relay slot of the host is held by a live Anthropic-engine run (#291)."""
+class RelayBusyError(KarnError):
+    """Every relay slot of the host for one engine is held by a live run of it (#291)."""
+
+    engine = ANTHROPIC_ENGINE
 
     def __init__(self):
-        super().__init__("anthropic_relay_busy")
+        super().__init__(HOSTED_APIS[self.engine].busy_reason)
+
+
+class AnthropicRelayBusyError(RelayBusyError):
+    engine = ANTHROPIC_ENGINE
+
+
+class OpenAIRelayBusyError(RelayBusyError):
+    engine = OPENAI_ENGINE
+
+
+RELAY_BUSY_ERRORS = {ANTHROPIC_ENGINE: AnthropicRelayBusyError, OPENAI_ENGINE: OpenAIRelayBusyError}
 
 
 class ModelServerBusyError(KarnError):
@@ -1259,17 +1356,21 @@ class ModelServerPlan:
 
 @dataclass(frozen=True)
 class RelaySlot:
-    """One of the host's ``anthropic_concurrency`` relay slots, held by a lock file."""
+    """One of the host's relay slots for one engine, ``anthropic_concurrency`` or
+    ``openai_concurrency`` of them, held by a lock file."""
 
     index: int
     lock_path: Path
 
 
-def relay_slots(state_root: Path, concurrency: int) -> tuple[RelaySlot, ...]:
-    """The host's relay slots; a lock is named by its slot's index."""
+def relay_slots(
+    state_root: Path, concurrency: int, engine: str = ANTHROPIC_ENGINE
+) -> tuple[RelaySlot, ...]:
+    """The host's relay slots for *engine*; a lock is named by its engine and slot index, so
+    the engines never share slots."""
     root = Path(state_root).resolve()
     return tuple(
-        RelaySlot(index, root / f"anthropic-relay-{index}.lock") for index in range(concurrency)
+        RelaySlot(index, root / f"{engine}-relay-{index}.lock") for index in range(concurrency)
     )
 
 
@@ -1285,9 +1386,11 @@ class RelaySlotClaim:
             self._handle = None
 
 
-def claim_relay_slot(state_root: Path, concurrency: int) -> RelaySlotClaim:
-    """The first free relay slot; ``anthropic_relay_busy`` when every one is held."""
-    for slot in relay_slots(state_root, concurrency):
+def claim_relay_slot(
+    state_root: Path, concurrency: int, engine: str = ANTHROPIC_ENGINE
+) -> RelaySlotClaim:
+    """The first free relay slot of *engine*; ``<engine>_relay_busy`` when every one is held."""
+    for slot in relay_slots(state_root, concurrency, engine):
         try:
             handle = _lock(slot)
         except OSError:
@@ -1295,10 +1398,15 @@ def claim_relay_slot(state_root: Path, concurrency: int) -> RelaySlotClaim:
             continue
         if handle is not None:
             return RelaySlotClaim(slot, handle)
-    raise AnthropicRelayBusyError()
+    raise RELAY_BUSY_ERRORS[engine]()
 
 
-def relay_slot_availability(state_root: Path, concurrency: int, locks: Path | None = None) -> bool:
+def relay_slot_availability(
+    state_root: Path,
+    concurrency: int,
+    locks: Path | None = None,
+    engine: str = ANTHROPIC_ENGINE,
+) -> bool:
     """Whether some relay slot looks free, read from the kernel's lock table without taking a
     lock: the scheduler's admission hint. The claim stays authoritative."""
     from silverquillm.monitor.locks import PROC_LOCKS, held_locks, lock_held
@@ -1307,14 +1415,14 @@ def relay_slot_availability(state_root: Path, concurrency: int, locks: Path | No
     return any(
         lock_held(slot.lock_path, held, follow_symlinks=True) is not True
         and not _unusable(slot.lock_path)
-        for slot in relay_slots(state_root, concurrency)
+        for slot in relay_slots(state_root, concurrency, engine)
     )
 
 
-def anthropic_keys(state_root: Path) -> tuple[tuple[str, Path], ...]:
-    """The host's keys by name: each file of a ``api-keys/anthropic`` directory, in name
-    order, or the one file there as ``default``. Each is checked when a run reads it."""
-    path = Path(state_root).resolve() / ANTHROPIC_KEY_FILE
+def api_keys(state_root: Path, engine: str = ANTHROPIC_ENGINE) -> tuple[tuple[str, Path], ...]:
+    """The host's keys for *engine* by name: each file of an ``api-keys/<engine>`` directory,
+    in name order, or the one file there as ``default``. Each is checked when a run reads it."""
+    path = Path(state_root).resolve() / HOSTED_APIS[engine].key_file
     try:
         status = os.lstat(path)
     except OSError:
@@ -1326,9 +1434,13 @@ def anthropic_keys(state_root: Path) -> tuple[tuple[str, Path], ...]:
     )
 
 
+def anthropic_keys(state_root: Path) -> tuple[tuple[str, Path], ...]:
+    return api_keys(state_root, ANTHROPIC_ENGINE)
+
+
 @dataclass(frozen=True)
-class AnthropicRelayPlan:
-    """The Anthropic engine resolved against this host: its relay slot and the key that slot
+class HostedRelayPlan:
+    """A hosted API's engine resolved against this host: its relay slot and the key that slot
     uses. It claims no GPU Slot and starts no server."""
 
     spec: ModelServerSpec
@@ -1345,17 +1457,25 @@ class AnthropicRelayPlan:
         return {**self.spec.to_dict(), "host": host}
 
 
-def plan_anthropic_relay(
+# The Anthropic engine's names from before the OpenAI engine, which callers still use.
+AnthropicRelayPlan = HostedRelayPlan
+
+
+def plan_hosted_relay(
     spec: ModelServerSpec, state_root: Path, claim: RelaySlotClaim | None = None
-) -> AnthropicRelayPlan:
+) -> HostedRelayPlan:
     """Refuse a run this host has no usable key for, before any evidence exists. Relay slot
-    *i* uses the *i*-th key modulo their number, so runs spread across the host's keys."""
-    keys = anthropic_keys(state_root)
+    *i* uses the *i*-th key of the spec's engine modulo their number, so runs spread across the
+    host's keys."""
+    keys = api_keys(state_root, spec.engine)
     if not keys:
         raise KarnError("model_relay_api_key_unavailable")
     name, key_file = keys[(claim.slot.index if claim is not None else 0) % len(keys)]
     _read_api_key(key_file)
-    return AnthropicRelayPlan(spec, Path(state_root).resolve(), key_file, name, claim)
+    return HostedRelayPlan(spec, Path(state_root).resolve(), key_file, name, claim)
+
+
+plan_anthropic_relay = plan_hosted_relay
 
 
 def _read_api_key(path: Path) -> str:
@@ -1623,6 +1743,33 @@ def _usage(usage: Any) -> dict[str, int | None] | None:
     }
 
 
+def _count(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _details(usage: dict, key: str) -> dict:
+    details = usage.get(key)
+    return details if isinstance(details, dict) else {}
+
+
+def _responses_usage(usage: Any) -> dict[str, int | None] | None:
+    """Responses API usage in the record's token keys. OpenAI counts cached tokens within
+    input and reasoning tokens within output, the convention the record follows, and bills no
+    cache writes (#322)."""
+    if not isinstance(usage, dict):
+        return None
+    return {
+        "input_tokens": _count(usage.get("input_tokens")),
+        "cached_input_tokens": _count(_details(usage, "input_tokens_details").get("cached_tokens")),
+        "cache_write_input_tokens": 0,
+        "output_tokens": _count(usage.get("output_tokens")),
+        "reasoning_output_tokens": _count(
+            _details(usage, "output_tokens_details").get("reasoning_tokens")
+        ),
+        "total_tokens": _count(usage.get("total_tokens")),
+    }
+
+
 def _messages_usage(usage: Any) -> dict[str, int | None] | None:
     """Messages API usage in the record's token keys, by the rules every Claude run's usage
     follows (``claude_usage``): input includes cache reads and writes, and the one-hour share
@@ -1648,18 +1795,26 @@ class _Response:
         self.reasoning: list[str] = []
         self.tool_calls: dict[int, dict[str, Any]] = {}
         self.stream_done = self._streamed = False
+        # A Responses response OpenAI reports as failed, or a stream's error event: it ends
+        # without a result, however the HTTP response ends.
+        self.failed = False
         self._pending = b""
         # A Messages stream's content blocks by index, each "thinking", "text" or "tool_use".
         self._blocks: dict[int, str] = {}
 
     def usage_row(self) -> dict[str, int | None] | None:
-        return (_messages_usage if self.api == MESSAGES else _usage)(self.usage)
+        reader = {MESSAGES: _messages_usage, RESPONSES: _responses_usage}.get(self.api, _usage)
+        return reader(self.usage)
 
     @property
     def complete(self) -> bool:
         """The server finished the completion: a final choice and, for a stream, its end
         marker. An upstream that closes early can still end the HTTP response cleanly."""
-        return self.finish_reason is not None and (self.stream_done or not self._streamed)
+        return (
+            self.finish_reason is not None
+            and not self.failed
+            and (self.stream_done or not self._streamed)
+        )
 
     def feed_stream(self, chunk: bytes) -> None:
         self._streamed = True
@@ -1677,6 +1832,8 @@ class _Response:
                 document = json.loads(payload)
                 if self.api == MESSAGES:
                     self.ingest_event(document)
+                elif self.api == RESPONSES:
+                    self.ingest_response_event(document)
                 else:
                     self.ingest(document, delta=True)
 
@@ -1685,6 +1842,9 @@ class _Response:
             return
         if self.api == MESSAGES:
             self.ingest_message(document)
+            return
+        if self.api == RESPONSES:
+            self.ingest_response(document)
             return
         self.response_id = document.get("id") or self.response_id
         self.model = document.get("model") or self.model
@@ -1778,6 +1938,75 @@ class _Response:
         elif kind == "message_stop":
             self.stream_done = True
 
+    def ingest_response(self, document: dict) -> None:
+        """A Responses API response: whole, or as a stream's events carry it. Its output is
+        read only once it has finished, so a stream's deltas are never counted twice.
+
+        The finish reason is the response's own ``status`` when it completed, and for one cut
+        short, ``incomplete_details.reason`` (``max_output_tokens`` or ``content_filter``)."""
+        self.response_id = document.get("id") or self.response_id
+        self.model = document.get("model") or self.model
+        status = document.get("status")
+        if status == "completed":
+            self.finish_reason = "completed"
+        elif status == "incomplete":
+            details = document.get("incomplete_details")
+            reason = details.get("reason") if isinstance(details, dict) else None
+            self.finish_reason = reason if isinstance(reason, str) and reason else "incomplete"
+        elif status in ("failed", "cancelled"):
+            self.failed = True
+            self.finish_reason = status
+        else:
+            return
+        if isinstance(document.get("usage"), dict):
+            self.usage = document["usage"]
+            self.usage_reports += 1
+        self.content, self.reasoning, self.tool_calls = [], [], {}
+        for item in document.get("output") or []:
+            if isinstance(item, dict):
+                self._output_item(item)
+
+    def _output_item(self, item: dict) -> None:
+        kind = item.get("type")
+        if kind == "message":
+            for part in item.get("content") or []:
+                if isinstance(part, dict):
+                    text = part.get("text") if part.get("type") == "output_text" else None
+                    text = part.get("refusal") if part.get("type") == "refusal" else text
+                    if isinstance(text, str):
+                        self.content.append(text)
+        elif kind == "reasoning":
+            for part in [*(item.get("summary") or []), *(item.get("content") or [])]:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    self.reasoning.append(part["text"])
+        elif kind in RESPONSE_OUTPUT_ITEMS:
+            given = item.get("arguments", item.get("input", item.get("action")))
+            self.tool_calls[len(self.tool_calls)] = {
+                "id": item.get("call_id") or item.get("id"),
+                "name": item.get("name") or kind,
+                "arguments": given if isinstance(given, str) else json.dumps(given),
+            }
+
+    def ingest_response_event(self, event: Any) -> None:
+        """One Responses API stream event. A stream ends with ``response.completed``,
+        ``response.incomplete`` or ``response.failed``, each carrying the whole response, or
+        with an ``error`` event; it sends no ``[DONE]``."""
+        if not isinstance(event, dict):
+            return
+        kind = event.get("type")
+        response = event.get("response")
+        if kind in ("response.created", "response.in_progress") and isinstance(response, dict):
+            self.response_id = response.get("id") or self.response_id
+            self.model = response.get("model") or self.model
+        elif kind in ("response.completed", "response.incomplete", "response.failed"):
+            if isinstance(response, dict):
+                self.ingest_response(response)
+            self.stream_done = True
+        elif kind == "error":
+            self.failed = True
+            self.finish_reason = self.finish_reason or "error"
+            self.stream_done = True
+
     def message(self) -> dict[str, Any]:
         return {
             "content": "".join(self.content),
@@ -1794,14 +2023,30 @@ def _kept(value: Any, limit: int) -> Any:
     return {"truncated_from_chars": len(text), "head": text[:limit]}
 
 
-def _new_messages(request: dict) -> Any:
-    """The messages after the last assistant turn: what the agent added since its last reply."""
-    messages = request.get("messages")
+def _conversation(request: dict, target: str) -> Any:
+    """The turns a request carries: its ``messages``, or a Responses request's ``input``, a
+    list of items or one user message as text."""
+    if target != RESPONSES:
+        return request.get("messages")
+    given = request.get("input")
+    return [{"role": "user", "content": given}] if isinstance(given, str) else given
+
+
+def _from_model(turn: Any) -> bool:
+    """A turn the model wrote: an assistant message, or a Responses output item."""
+    return isinstance(turn, dict) and (
+        turn.get("role") == "assistant" or turn.get("type") in RESPONSE_OUTPUT_ITEMS
+    )
+
+
+def _new_messages(request: dict, target: str = CHAT_COMPLETIONS) -> Any:
+    """The turns after the model's last: what the agent added since its last reply."""
+    messages = _conversation(request, target)
     if not isinstance(messages, list):
         return []
     added = messages
     for position in range(len(messages) - 1, -1, -1):
-        if isinstance(messages[position], dict) and messages[position].get("role") == "assistant":
+        if _from_model(messages[position]):
             added = messages[position + 1 :]
             break
     return _kept(added, MAX_KEPT_MESSAGES_CHARS)
@@ -1810,9 +2055,51 @@ def _new_messages(request: dict) -> Any:
 def _opens_conversation(messages: Any) -> bool:
     """Whether a request starts its conversation afresh: no assistant turn yet, as on the first
     request and the first after a compaction."""
-    return not isinstance(messages, list) or not any(
-        isinstance(message, dict) and message.get("role") == "assistant" for message in messages
-    )
+    return not isinstance(messages, list) or not any(_from_model(turn) for turn in messages)
+
+
+def _reasoning_effort(request: dict) -> Any:
+    """The effort an OpenAI request asked for: the Responses API's ``reasoning.effort``, or
+    Chat Completions' ``reasoning_effort``; None when it names none and the model's default
+    applies."""
+    reasoning = request.get("reasoning")
+    if isinstance(reasoning, dict) and "effort" in reasoning:
+        return reasoning["effort"]
+    return request.get("reasoning_effort")
+
+
+def _openai_refusal(request: dict, target: str) -> tuple[str, str] | None:
+    """Why the OpenAI engine refuses a request, as its error code and the key or tool type at
+    fault: state kept at OpenAI, or a tool OpenAI runs itself; None when it passes."""
+    if target == CHAT_COMPLETIONS:
+        if request.get(HOSTED_SEARCH_KEY) is not None:
+            return "hosted_tool", HOSTED_SEARCH_KEY
+    else:
+        for key in SERVER_STATE_KEYS:
+            if request.get(key) not in (None, False):
+                return "server_state", key
+        given = request.get("input")
+        if isinstance(given, list) and any(
+            isinstance(item, dict) and item.get("type") == SERVER_STATE_ITEM for item in given
+        ):
+            return "server_state", SERVER_STATE_ITEM
+    tools = request.get("tools")
+    if tools is not None and not isinstance(tools, list):
+        return "hosted_tool", "tools"
+    for tool in tools or []:
+        kind = tool.get("type") if isinstance(tool, dict) else None
+        if kind not in CLIENT_TOOL_TYPES:
+            return "hosted_tool", str(kind)[:64]
+    return None
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A JSON object with no key twice: a parser that keeps another copy than this one would
+    see a request other than the one the relay checked."""
+    document = dict(pairs)
+    if len(document) != len(pairs):
+        raise ValueError("duplicate_key")
+    return document
 
 
 class _EventFile:
@@ -2007,7 +2294,9 @@ class ModelRelayCollector:
             self._forward(handler, target, body, None)
             return
         try:
-            request = json.loads(body)
+            # The OpenAI engine checks what it forwards, so OpenAI must read the same request.
+            unique = _unique_keys if self.upstream == OPENAI_ENGINE else None
+            request = json.loads(body, object_pairs_hook=unique)
         except (ValueError, RecursionError):
             handler.send_error(400)
             return
@@ -2016,7 +2305,56 @@ class ModelRelayCollector:
         if target == CHAT_COMPLETIONS and request.get("n", 1) != 1:
             handler.send_error(400)
             return
+        if self.upstream == OPENAI_ENGINE and (refusal := _openai_refusal(request, target)):
+            self._refuse(handler, request, *refusal)
+            return
         self._forward(handler, target, body, request)
+
+    def _refuse(self, handler, request: dict, kind: str, state: str) -> None:
+        """Refuses a request that relies on state at OpenAI or a tool OpenAI runs itself, and
+        records it as a failed request that never reached the API, so the run's measurements
+        say why (#322)."""
+        reason = f"request_uses_{kind}:{state}"
+        now = int(time.time() * 1000)
+        identity = "relay-" + uuid.uuid4().hex
+        self.record(
+            {
+                "id": identity,
+                "kind": "response",
+                "response_id": identity,
+                "thread_id": THREAD_ID,
+                "requested_model": _kept(request.get("model"), 256),
+                "status": 400,
+                "error": reason,
+                "usage": None,
+                "timestamp_ms": now,
+                "completed_ms": now,
+                **({"upstream": self.upstream} if self.upstream is not None else {}),
+            },
+            None,
+        )
+        body = json.dumps(
+            {
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "relay_refused_" + kind,
+                    "param": state,
+                    "message": (
+                        f"The benchmark relay refuses {state}: it cannot record state kept at"
+                        " OpenAI. Send the whole conversation in each request."
+                        if kind == "server_state"
+                        else f"The benchmark relay refuses {state}: the run has no internet,"
+                        " and a tool OpenAI runs itself would reach it. Use function tools."
+                    ),
+                }
+            }
+        ).encode()
+        with contextlib.suppress(OSError):
+            handler.send_response(400)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
 
     def _admit(self, identity, client: socket.socket, request, started_ms) -> bool:
         """Registers a request, and durably records its start before the server sees it: a
@@ -2116,7 +2454,11 @@ class ModelRelayCollector:
             if upstream.length:
                 error = error or "upstream_response_truncated"
             if request is not None and status == 200 and not error and not response.complete:
-                error = "upstream_response_incomplete"
+                error = (
+                    "upstream_response_failed"
+                    if response.failed
+                    else "upstream_response_incomplete"
+                )
         except (OSError, http.client.HTTPException) as failure:
             error = error or "upstream_failed:" + type(failure).__name__
             if status is None:
@@ -2154,7 +2496,7 @@ class ModelRelayCollector:
         self, identity, target, request, response: _Response, status, error, started_ms, sent
     ):
         message = response.message()
-        messages = request.get("messages")
+        messages = _conversation(request, target)
         overrides = sorted(set(request) - ORDINARY_REQUEST_KEYS[target])
         event = {
             "id": identity,
@@ -2181,21 +2523,26 @@ class ModelRelayCollector:
         }
         if self.upstream is not None:
             event["upstream"] = self.upstream
+        if self.upstream == ANTHROPIC_ENGINE:
             beta = sent.get("anthropic-beta")
             event["anthropic_beta"] = beta.split(",") if beta else []
+        if self.upstream == OPENAI_ENGINE:
+            event["reasoning_effort"] = _kept(_reasoning_effort(request), 64)
         transcript = {
             "id": identity,
             "response_id": event["response_id"],
             "timestamp_ms": started_ms,
-            "new_messages": _new_messages(request),
+            "new_messages": _new_messages(request, target),
             "response": _kept(message, MAX_KEPT_MESSAGES_CHARS),
             "finish_reason": response.finish_reason,
             "status": status,
             "error": error,
         }
-        if target == MESSAGES and "system" in request and _opens_conversation(messages):
-            # The Messages API carries the system prompt beside the messages, not among them.
-            transcript["system"] = _kept(request["system"], MAX_KEPT_MESSAGES_CHARS)
+        system = {MESSAGES: "system", RESPONSES: "instructions"}.get(target)
+        if system in request and _opens_conversation(messages):
+            # The Messages API carries the system prompt beside the messages, not among them,
+            # and the Responses API its instructions.
+            transcript["system"] = _kept(request[system], MAX_KEPT_MESSAGES_CHARS)
         return self.record(event, transcript)
 
     def _settle(self) -> None:
@@ -2240,14 +2587,13 @@ class ModelRelayCollector:
         self._exit.close()
 
 
-class AnthropicRelayCollector(ModelRelayCollector):
-    """Relays the run's Messages API requests to Anthropic, adding the host's API key, and
-    records them as a local server's are (#289). No server starts and no GPU Slot is held."""
+class HostedRelayCollector(ModelRelayCollector):
+    """Relays the run's requests to a provider's API, adding the host's API key, and records
+    them as a local server's are (#289, #322). No server starts and no GPU Slot is held."""
 
-    relayed_paths = frozenset({("POST", MESSAGES), ("POST", MESSAGES + "/count_tokens")})
-    upstream = ANTHROPIC_ENGINE
+    api: HostedApi
 
-    def __init__(self, run_dir: Path, *, plan: AnthropicRelayPlan, bind_host: str = "127.0.0.1"):
+    def __init__(self, run_dir: Path, *, plan: HostedRelayPlan, bind_host: str = "127.0.0.1"):
         super().__init__(run_dir, plan=plan, bind_host=bind_host)
         self._key: str | None = None
         self._tls = ssl.create_default_context()
@@ -2271,8 +2617,16 @@ class AnthropicRelayCollector(ModelRelayCollector):
 
     def _connection(self) -> http.client.HTTPConnection:
         return http.client.HTTPSConnection(
-            ANTHROPIC_HOST, timeout=self.plan.spec.request_timeout, context=self._tls
+            self.api.host, timeout=self.plan.spec.request_timeout, context=self._tls
         )
+
+
+class AnthropicRelayCollector(HostedRelayCollector):
+    """The Messages API to Anthropic, with the host's key as ``x-api-key`` (#289)."""
+
+    api = HOSTED_APIS[ANTHROPIC_ENGINE]
+    relayed_paths = api.relayed_paths
+    upstream = api.engine
 
     def _upstream_headers(self, handler, body: bytes) -> dict[str, str]:
         headers = {"Content-Type": "application/json", "x-api-key": self._key}
@@ -2282,6 +2636,24 @@ class AnthropicRelayCollector(ModelRelayCollector):
                 headers[name] = value
         headers.setdefault("anthropic-version", ANTHROPIC_VERSION)
         return headers
+
+
+class OpenAIRelayCollector(HostedRelayCollector):
+    """The Responses and Chat Completions APIs to OpenAI, with the host's key as a bearer token
+    (#322). No header of the workload's passes: the sidecar forwards none of OpenAI's."""
+
+    api = HOSTED_APIS[OPENAI_ENGINE]
+    relayed_paths = api.relayed_paths
+    upstream = api.engine
+
+    def _upstream_headers(self, handler, body: bytes) -> dict[str, str]:
+        return {"Content-Type": "application/json", "Authorization": "Bearer " + self._key}
+
+
+HOSTED_COLLECTORS = {
+    ANTHROPIC_ENGINE: AnthropicRelayCollector,
+    OPENAI_ENGINE: OpenAIRelayCollector,
+}
 
 
 def _sum(rows, key):
@@ -2386,8 +2758,8 @@ def summarize_model_events(events, *, exit_kind: str, collection_reasons=()) -> 
         subagents=None,
         subagents_reason="threads_not_observable",
         # A local server's name is an alias the recipe chose, so no hosted model's price
-        # applies to it; requests relayed to Anthropic are priced like any Claude run's.
-        prices=MODEL_PRICES if any(row.get("upstream") == ANTHROPIC_ENGINE for row in rows) else {},
+        # applies to it; requests relayed to a provider's API are priced like its CLI's runs.
+        prices=MODEL_PRICES if any(row.get("upstream") in HOSTED_APIS for row in rows) else {},
     )
     measurements["server_timings"] = server_timings(completed)
     return measurements
