@@ -162,6 +162,8 @@ The baseline tells a defect the change introduced from one it inherited, which t
 - Out of scope: a claim about style, missing tests, multiplayer or hypothetical cards becomes a neutral entry, since it breaks the prompt's rules without being false; it is counted and shown.
 - A failed attempt to reproduce it is no refutation: the claim stays pending.
 
+When a rule shows that the Test Oracle Workspace itself is wrong, the rule decides in its place, the entry's evidence names the rule, and the operator approves that ruling like any other.
+
 A claim bundled into a Finding that also reports a listed defect is adjudicated like any other, so grouping claims neither helps nor hurts.
 Every ruling re-scores every reviewer, and scores compare only on the same version of the Defect Lists.
 
@@ -201,9 +203,16 @@ A single review has only Review Counts, its defects found and missed, False Clai
 
 - Reporting nothing scores 0, a perfect review scores 1, and there is no floor.
 - All defects weigh the same.
-- Recall and precision are shown beside it.
+- Recall and precision are shown beside it; a candidate that made no judged claim has no precision.
 - Pending claims are left out but counted, and a score with any is provisional.
 - Results also show each reviewer on implementations from its own model family and from the other.
+
+`silverquillm net-review-score` derives the score when asked, from the Run Records, the judges' answers and the current Defect Lists; it is never stored.
+Each line is one candidate at one time limit and names the versions it was made on; two scores compare only when those are the same.
+The prompt is compared as each reviewer got it, with its own findings path filled in, so candidates with different output mounts differ there even on the same public prompt.
+There is no score, and the line says why, while a scored Review Item has no review or no Defect List, a review is not fully judged, an item's reviews were given different Workspaces, or the candidate's reviews were given different prompts, because a number over part of the Review Set would read as one over all of it.
+A candidate with unequal numbers of reviews per item is still scored, and flagged.
+Excluded runs, failed or interrupted runs, and runs without valid Findings are left out and listed.
 
 ### Pilot and publication
 

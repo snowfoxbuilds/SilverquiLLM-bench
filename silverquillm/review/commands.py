@@ -235,6 +235,44 @@ def judge_command(
         raise click.exceptions.Exit(1)
 
 
+@click.command("net-review-score")
+@click.option(
+    "--candidate",
+    "candidates",
+    multiple=True,
+    metavar="HASH",
+    help="Candidate hash or prefix; repeatable.",
+)
+@click.option(
+    "--run", "runs", multiple=True, metavar="RUN_ID", help="Run id or prefix; repeatable."
+)
+@click.option(
+    "--reviews", "each", is_flag=True, help="Also print every review's own Review Counts."
+)
+@BENCH_ROOT_OPTION
+@RESULTS_REPO_OPTION
+def net_review_score_command(candidates, runs, each, bench_root, results_repo):
+    """Print each candidate's Net Review Score over the Review Set, one JSON line each.
+
+    One line covers one candidate at one execution budget. The score is derived from the Run
+    Records, the judges' answers and the current Defect Lists, never stored; a line without
+    one says why. Two scores compare only when their `comparable` blocks are equal, with one
+    exception: `prompt_digest` covers the prompt as each reviewer got it, which names its own
+    findings path, so it also differs between candidates whose output mounts differ.
+    """
+    from .judging import benchmark_tier
+    from .score import score_reviews
+
+    try:
+        rows = score_reviews(
+            results_repo, benchmark_tier(bench_root), candidates=candidates, runs=runs, each=each
+        )
+    except (KarnError, OSError) as error:
+        raise click.ClickException(str(error)) from None
+    for row in rows:
+        click.echo(json.dumps(row, sort_keys=True))
+
+
 @review.command("judge-accuracy")
 @BENCH_ROOT_OPTION
 @RESULTS_REPO_OPTION
