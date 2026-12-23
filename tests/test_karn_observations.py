@@ -928,7 +928,22 @@ def nested_call(call, tool="exec_command", kind="codex.tool_result"):
 
 
 SHELL_SCRIPT = "await tools.exec_command({cmd: 'ls'})"
+POLL_SCRIPT = "await tools.write_stdin({session_id: 1, chars: ''})"
+LOST = ["otel_tool_call_without_transcript"]
 NESTED = {
+    "a poll beside a launch": (POLL_SCRIPT, [nested_call("exec-1")], LOST),
+    "a poll": (POLL_SCRIPT, [nested_call("exec-1", "write_stdin")], []),
+    "a launch beside input": (SHELL_SCRIPT, [nested_call("exec-1", "write_stdin")], LOST),
+    "a launch without a call id": (
+        SHELL_SCRIPT,
+        [otlp(name="codex.tool_result", tool_name="exec_command")],
+        LOST,
+    ),
+    "another tool without a call id": (
+        SHELL_SCRIPT,
+        [otlp(name="codex.tool_result", tool_name="view_image")],
+        [],
+    ),
     "accounted for": (SHELL_SCRIPT, [nested_call("exec-1")], []),
     "one call reported twice": (
         SHELL_SCRIPT,
@@ -976,7 +991,28 @@ def test_a_nested_shell_call_needs_a_script_that_makes_one(case):
     assert summarize_events(replayed, exit_kind="completed")["executed_code"] == measured
 
 
-@pytest.mark.parametrize("named", [{}, {"name": None}, {"name": ["exec_command"]}, {"name": {}}])
+@pytest.mark.parametrize(
+    "command, expected",
+    [
+        ('files=(a.py b.py); cat "${files[@]}"', (0, 1)),
+        ("files=($(pytest)); cat a.py", (0, 1)),
+        ('cmd=ls; export cmd=pytest; "$cmd"', (0, 1)),
+        ('cmd=pytest; export cmd=ls; "$cmd"', (0, 1)),
+        ('pytest; cat "${files[@]}"; x=(a)', (1, 1)),
+    ],
+)
+def test_what_the_grammar_leaves_out_is_neither_a_count_nor_a_clean_zero(command, expected):
+    measured, events = executed_code([*journal(), shell_call("call-1", command)])
+    replayed = [json.loads(json.dumps(event)) for event in events]
+    for summary in (measured, summarize_events(replayed, exit_kind="completed")["executed_code"]):
+        assert (summary["value"]["commands"], summary["value"]["unparsed"]) == expected
+        assert summary["completeness"] == "partial"
+
+
+@pytest.mark.parametrize(
+    "named",
+    [{}, {"name": None}, {"name": ["exec_command"]}, {"name": {}}, {"name": ""}, {"name": "a b"}],
+)
 def test_a_call_without_a_usable_name_leaves_only_the_executed_code_partial(named):
     after = [
         shell_call("call-2", "pytest"),
