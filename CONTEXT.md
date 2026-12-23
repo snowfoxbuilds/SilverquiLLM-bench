@@ -15,6 +15,12 @@ Italicized flavor label printed on a card naming a triggered or static effect (e
 
 _Avoid_: "keyword" (Ability Words are not Keyword Abilities), "flag", "tag"
 
+**Adjudication** *(analysis)*
+
+The ruling on a Finding's claim that no Defect List entry covers: confirmed or refuted by evidence the operator approves, and pending until then (grilling 2026-12-22; ADR-026).
+
+_Avoid_: "judging" (judges only match Findings with the Defect List), "triage"
+
 **Agent Container** *(legacy image-based candidate)*
 
 Docker image packaging a single coding agent with its CLI, entrypoint, mode (blind/tested), strategy, model selection, and prompt — the full benchmark configuration. The runner launches it with mounted volumes and API key env vars. The runner has zero knowledge of agent internals. Image name encodes the variant (e.g. `silverquillm-pi-blind:latest`).
@@ -122,6 +128,7 @@ _Avoid_: "execution mode" (Automaton versus Vehicle is an upstream distinction),
 
 One budgeted execution of a Benchmark Candidate against a benchmark's entire Card Pool and instruction data, followed by harvesting and Audited Eval.
 Each run has its own observations and results, including when it belongs to a Resume Chain.
+On the code review benchmark a run is one review of one Review Item, and its Findings are judged instead of its code being graded (grilling 2026-12-22).
 A Karn run executes in one or more Run Legs and is still one Benchmark Run with one Run Record (grilling 2026-11-29; ADR-025).
 
 _Avoid_: "workload" (retired), "session" (ambiguous)
@@ -260,6 +267,13 @@ A Cooldown already in force and one that starts in the future are the same kind 
 
 _Avoid_: "login schedule", "slot schedule", "reservations"
 
+**Defect List**
+
+The hidden record of what is wrong with one Review Item: its confirmed defects, neutral entries that neither earn nor cost, false claims, and claims still pending Adjudication (grilling 2026-12-22).
+It alone sets how many defects there are, one per root cause.
+
+_Avoid_: "answer key", "rubric", Known Defects (those belong to a benchmark's baseline, not to an implementation)
+
 **Dependency Test**
 
 An Audited Test that fails because of a Known Defect (grilling 2026-10-14).
@@ -348,6 +362,13 @@ _Avoid_: "FDN Card Regression", "regression check", "FDN tests" alone (say "FDN 
 Illustrative pytest files colocated with FDN reference implementations at `cards/fdn/{collector_number}/tests.py`. Agent-visible inside the Workspace. Demonstrate the testing pattern (DeterministicPlayer scripts, expected-state asserts) so agents can model `cards/sos/{card_id}/tests.py` after them in Tested Mode. Distinct from FDN Card Regression — these are learning material, not grading input. One kind of Reference Tests: editable, and may be wrong (grilling 2026-10-02).
 
 _Avoid_: "FDN tests" alone (say "FDN Reference Tests" or "FDN Audited Tests"), "FDN illustrative tests" (use "FDN Reference Tests")
+
+**Finding** *(run data)*
+
+One entry in a review's output, claiming that a Review Item misbehaves in a stated scenario (grilling 2026-12-22).
+It may report several listed defects, one, or none.
+
+_Avoid_: "defect" for an unproven claim, "comment", "issue"
 
 **Game Refs**
 
@@ -541,6 +562,13 @@ An unmodified Workspace scores 0 and the Known-Best Workspace with the Test Orac
 
 _Avoid_: "overall score", the target-card test pass rate as the headline
 
+**Net Review Score** *(analysis)*
+
+The headline score of a candidate's reviews over the whole Review Set, never of one review: distinct defects found minus distinct false claims, over the number of listed defects (grilling 2026-12-22).
+Reporting nothing scores 0 and a perfect review scores 1, with no floor.
+
+_Avoid_: "review accuracy", "F1", using it for one review (that has Review Counts)
+
 **Output Snapshot** *(run data)*
 
 A periodic runner-retained copy of the Workspace during a Benchmark Run, used as progress evidence and a possible fallback for grading.
@@ -672,6 +700,25 @@ _Avoid_: "resumed session", "continuation run", "Run Leg" (a stretch of one Karn
 Extra lines the runner appends to the User Prompt when staging a Resume Leg. Always informs the agent (a) that this is a resume of `<prior-run-id>`, (b) that prior tests/implementations may already exist, and (c) that the workspace `.git` records prior commits. Conditional additional lines disclose (i) prior-run snapshot-fallback rollback when applicable, and (ii) image change when `--image` differs from the prior run's image. Image-agnostic — agents with no internal coordinator/cycle structure benefit equally.
 
 _Avoid_: "resume notice", "resume header"
+
+**Review Counts** *(analysis)*
+
+What one review came to: listed defects found and missed, false claims, and claims still pending (grilling 2026-12-22).
+
+_Avoid_: "review score" (only the whole Review Set has one)
+
+**Review Item**
+
+One finished implementation, with the baseline it started from, that a Benchmark Candidate reviews (grilling 2026-12-22).
+
+_Avoid_: "sample", "submission", "PR"
+
+**Review Set**
+
+The ten scored Review Items every candidate reviews, which one Net Review Score covers (grilling 2026-12-22).
+The practice Review Items are not in it.
+
+_Avoid_: "Card Pool", "Cohort"
 
 **Run Attribute** *(run data)*
 
@@ -903,3 +950,4 @@ _Avoid_: "persistent engine" (deprecated — implied per-card sequential accumul
 - Mechanics absent from the canonical engine (sos_57 `mana_spent` refund, sos_226 casualty, sos_201 miracle, sos_245 affinity, sos_1 / sos_120 graveyard→exile redirect, sos_97 coin-flip RNG) are exercised indirectly through canonical entrypoints + observable-state assertions, with RNG made deterministic test-side via seed-replacement (`game.rng = random.Random(seed)`); no mechanic-specific test-API support and no engine change.
 - Player-initiated casts/activations carry their targets on the directive; engine-initiated (triggered) objects take no directive and pull targets/choices from the choice script. `ActivateAbility` names the ability by its index into `get_activated_abilities()` / `get_loyalty_abilities()` (printed order).
 - On a host that lists GPU Slots, a model-server run holds exactly one GPU Slot while its model server runs, and no two GPU Slots of a host share a GPU; a host without them serves one model-server run at a time (grilling 2026-11-16).
+- A Review Item has exactly one Defect List; a Benchmark Run on the code review benchmark reviews exactly one Review Item (grilling 2026-12-22).
