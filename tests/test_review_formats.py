@@ -312,7 +312,7 @@ def test_a_root_cause_changes_the_list_version_and_nothing_a_judge_was_asked():
     assert before.version != after.version
 
 
-def test_every_entry_without_a_root_cause_of_its_own_is_named():
+def test_every_entry_with_a_wrong_root_cause_is_named_at_once():
     missing = entry("d01")
     del missing["root_cause"]
     with pytest.raises(ReviewFormatError) as refused:
@@ -323,10 +323,13 @@ def test_every_entry_without_a_root_cause_of_its_own_is_named():
             entry("d04", root_cause="c07"),
             entry("d05", root_cause="c07"),
             entry("d06"),
+            entry("d07", "pending", root_cause="c06"),
+            entry("d08", "neutral", root_cause=None),
         )
     assert str(refused.value) == (
         "entries: d01 is missing root_cause; d02 has the invalid root_cause 'c1'; "
-        "d03 has the invalid root_cause None; d04, d05 share root_cause c07"
+        "d03 has the invalid root_cause None; d07 is pending and must have no root_cause; "
+        "d08 is neutral and must have no root_cause; d04, d05 share root_cause c07"
     )
 
 
