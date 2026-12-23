@@ -212,7 +212,10 @@ def stage_review(
     destination = Path(destination).absolute()
     with rebuilt_change(benchmark, results_repo, item_id) as change:
         # From the baseline: the author's change must not decide what they were asked to do.
-        assigned = selected_directories(benchmark.reviewed, change.before)
+        assigned = [
+            f"- {json.loads((change.before / path / 'card_spec.json').read_bytes())['name']} (`{path}`)"
+            for path in selected_directories(benchmark.reviewed, change.before)
+        ]
         try:
             destination.mkdir(mode=0o700, parents=True, exist_ok=False)
         except FileExistsError:
@@ -225,8 +228,8 @@ def stage_review(
         except BaseException:
             shutil.rmtree(destination, ignore_errors=True)
             raise
-    cards = "\n".join(f"- `{path}`" for path in assigned)
-    prompt = benchmark.prompt_template.replace(CARDS_FIELD, cards).replace(FINDINGS_FIELD, findings)
+    prompt = benchmark.prompt_template.replace(CARDS_FIELD, "\n".join(assigned))
+    prompt = prompt.replace(FINDINGS_FIELD, findings)
     return prompt, {
         **benchmark.identity,
         "review_item": item_id,

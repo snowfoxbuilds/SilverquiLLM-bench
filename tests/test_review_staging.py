@@ -227,6 +227,7 @@ def test_other_test_results_give_another_digest(staged):
 
 
 SPEC = "cards/fdn/fdn_1/card_spec.json"
+ASSIGNED = "\n- Example (`cards/fdn/fdn_1`)\n"
 
 
 @pytest.mark.parametrize(
@@ -241,7 +242,7 @@ def test_the_assignment_comes_from_the_code_the_author_started_from(staged, edit
     unedited, _ = staged.stage("unedited")
     edit(change)
     prompt, _ = staged.stage()
-    assert prompt == unedited and "- `cards/fdn/fdn_1`" in prompt
+    assert prompt == unedited and ASSIGNED in prompt
     code = staged.path / "implementation"
     assert git(code, "diff", "--name-only", "HEAD~1", "HEAD", "--", SPEC).strip() == SPEC
     assert '"collector_number":"1"' in git(code, "show", "HEAD~1:" + SPEC)
@@ -266,7 +267,7 @@ def test_staging_twice_gives_the_same_input(staged, tmp_path):
 
 def test_the_prompt_names_the_cards_and_where_the_findings_go(staged):
     prompt, _ = staged.stage()
-    assert "- `cards/fdn/fdn_1`" in prompt and f"`{FINDINGS}`" in prompt and "{{" not in prompt
+    assert ASSIGNED in prompt and f"`{FINDINGS}`" in prompt and "{{" not in prompt
 
 
 def test_the_prompts_example_is_a_valid_findings_file():
