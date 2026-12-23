@@ -15,17 +15,13 @@ BENCHMARK_ID = "fra-review"
 REVIEWED_BENCHMARK = "fra-hard-v2"
 # Opaque, so an id seen in a queue or a record tells nothing about the implementation.
 ITEM_ID = re.compile(r"[rp][0-9]{2}")
-ROLES = {"r": "scored", "p": "practice"}
+ROLES = ("scored", "practice")
 
 ITEM = "item.json"
 TEST_RESULTS = "test-results.json"
 DEFECTS = "defects.json"
 JUDGES = "judges.json"
 LABELS = "labels.json"
-
-
-def item_role(item_id: str) -> str:
-    return ROLES[item_id[0]]
 
 
 def check_review_item(benchmark_id: object, item: object) -> None:

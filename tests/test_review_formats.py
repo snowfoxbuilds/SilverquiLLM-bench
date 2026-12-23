@@ -256,10 +256,17 @@ def test_nothing_is_written_that_could_not_be_read_back(tmp_path, monkeypatch):
     assert path.read_bytes() == kept and [p.name for p in tmp_path.iterdir()] == [path.name]
 
 
+@pytest.mark.parametrize(("item_id", "role"), [("p01", "scored"), ("r05", "practice")])
+def test_an_item_keeps_its_id_when_it_changes_role(tmp_path, item_id, role):
+    item = ReviewItem(item_id, role, SOURCE, "run-1", "gpt")
+    write_item(tmp_path / "item.json", item)
+    assert read_item(tmp_path / "item.json") == item and item.scored == (role == "scored")
+
+
 @pytest.mark.parametrize(
     "changes",
     [
-        {"role": "scored"},
+        {"role": "reserve"},
         {"id": "item-1"},
         {"implementer_family": "llama"},
         {"omitted_paths": ("b", "a")},
