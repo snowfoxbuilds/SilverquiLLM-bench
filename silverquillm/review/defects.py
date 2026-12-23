@@ -120,7 +120,7 @@ def _entry(value: object, where: str) -> dict:
         value,
         where,
         common | ({STATUS_KEY[status]} if status in STATUS_KEY else set()),
-        {"root_cause"} if status == "confirmed" else (),
+        {"root_cause"},
     )
     matching(entry["id"], where + ".id", ENTRY_ID)
     _claim(entry["claim"], where + ".claim")
@@ -250,7 +250,8 @@ def _check_references(defects: DefectList) -> None:
 
 
 def _check_root_causes(entries: list[dict]) -> None:
-    """Every confirmed entry names a root cause of its own: one root cause is one defect here.
+    """Every confirmed entry, and no other, names a root cause, one of its own: one root cause
+    is one defect here.
 
     All entries at fault are named at once, so a list is repaired in one pass.
     """
@@ -258,6 +259,8 @@ def _check_root_causes(entries: list[dict]) -> None:
     named: dict[str, list[str]] = defaultdict(list)
     for entry in entries:
         if entry["status"] != "confirmed":
+            if "root_cause" in entry:
+                problems.append(f"{entry['id']} is {entry['status']} and must have no root_cause")
             continue
         cause = entry.get("root_cause")
         if "root_cause" not in entry:
