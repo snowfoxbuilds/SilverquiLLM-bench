@@ -167,7 +167,11 @@ Only a review that counts in a score is judged: it executed, no exclusion names 
 A Finding is asked about again only when a judge says that it reports an entry it was not shown as the entry now reads, or when an entry it covered was merged away, split or reworded.
 The same holds for an entry its own claim became: once that entry no longer describes the claim, the claim would otherwise be lost with the old wording.
 Merging that entry into another settles the claim instead: the Finding then reports the entry it was merged into.
-Asked again, a Finding may state its claims in other words, so as many as it has unmatched entries are taken for the claims of those entries, and it never has more than 20 entries; otherwise judges who keep calling a listed claim a separate one would open the duplicate anew without end.
+An answer is stored as the judge gave it, with the entry of each separate claim beside the claim.
+A claim keeps an entry that this Finding opened earlier only when it is that entry's claim word for word; any other opens an entry of its own, since the judge was shown the earlier ones and still called this one separate.
+The cost is a duplicate that the operator merges, where taking a new claim for an old one would lose it.
+An entry the Finding no longer claims stays on the list for the operator and no longer counts for this review.
+A Finding never has more than 20 entries, because judges who put a listed claim in new words each time would open duplicates without end: past that none is opened, and the review stays incomplete with that reason.
 
 A judge is shown what was claimed and nothing else: no entry's status, ruling or evidence, and nothing about the review's author.
 Each question is asked in a session of its own, with every tool its CLI can turn off turned off, and an answer that breaks the format, names something the judge was not shown or quotes a secret of its login is refused and asked for again.

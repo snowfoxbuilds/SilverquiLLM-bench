@@ -211,7 +211,7 @@ def net_review_score(
         ],
         "several_prompts": prompts if len(prompts) > 1 else [],
         "reviews_not_fully_judged": [
-            f"{review.run_id}: {review.problem}" if review.problem else review.run_id
+            f"{review.run_id}: {stuck}" if (stuck := _stuck(review, outcome)) else review.run_id
             for item in scored
             for review, outcome in by_item[item.id]
             if review.problem or isinstance(outcome, Incomplete)
@@ -374,6 +374,13 @@ def score_reviews(
     return rows
 
 
+def _stuck(review: Review, outcome: Resolution | Incomplete | None) -> str | None:
+    """Why judging the review once more would not complete it."""
+    if review.problem or not isinstance(outcome, Incomplete) or not outcome.full:
+        return review.problem
+    return "too many entries for finding " + ", ".join(map(str, outcome.full))
+
+
 def _review_row(
     review: Review,
     outcome: Resolution | Incomplete | None,
@@ -393,7 +400,8 @@ def _review_row(
     if review.problem or isinstance(outcome, Incomplete):
         missing = len(outcome.missing) if isinstance(outcome, Incomplete) else 0
         row.update(available=False, reason="not_fully_judged", missing_answers=missing)
-        return {**row, "problem": review.problem} if review.problem else row
+        stuck = _stuck(review, outcome)
+        return {**row, "problem": stuck} if stuck else row
     defects = lists[review.item]
     return {
         **row,
