@@ -43,7 +43,7 @@ from silverquillm.review.prompts import (
 )
 from silverquillm.review.resolution import TIERS, Incomplete, Resolution, resolve
 
-from .review_fixtures import as_review
+from .review_fixtures import as_review, invented_bench
 from .test_monitor import valid_record
 
 RULING = {"by": "operator", "date": "2026-12-22", "note": "Settled."}
@@ -1220,8 +1220,9 @@ def test_the_command_says_how_many_reviews_it_left_out_and_why(repo, monkeypatch
     assert refused.exit_code == 1 and "two: execution_failed" in refused.output
 
 
-def test_the_check_accepts_what_judging_writes(judged):
-    problems = [p for p in check_reviews(judged.root).problems if "item.json" not in p.path]
+def test_the_check_accepts_what_judging_writes(judged, tmp_path):
+    report = check_reviews(judged.root, invented_bench(tmp_path / "bench"))
+    problems = [p for p in report.problems if "item.json" not in p.path]
     assert problems == []
 
 
