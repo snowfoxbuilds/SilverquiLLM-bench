@@ -35,7 +35,7 @@ from .judging import select_reviews
 from .judgments import ENTRY_ID, read_judges
 from .layout import Layout
 from .prompts import judging_version
-from .resolution import BOTH, Incomplete, Question, current_answers, resolve
+from .resolution import BOTH, Incomplete, Question, both_claim_apart, current_answers, resolve
 
 THRESHOLD = 0.95
 
@@ -136,7 +136,7 @@ def measure_accuracy(results_repo: Path, labels: list[dict], tier: str) -> dict:
         for index, label in labelled.items():
             truth[index] = _labelled_entries(label, defects)
             first, second = (current[Question("finding", index, judge)]["value"] for judge in BOTH)
-            if index in outcome.uncompared_findings:
+            if both_claim_apart(first, second):
                 findings.asked += 1
                 findings.uncompared += 1
                 continue
