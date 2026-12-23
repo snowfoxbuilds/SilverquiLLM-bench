@@ -460,11 +460,18 @@ JUDGES = Judges(
 
 @pytest.fixture(scope="module")
 def results_repo_template(tmp_path_factory) -> Path:
-    """A Results Repo with one complete Review Item and one judged review of it."""
+    """A Results Repo with one complete Review Item and one judged review of it, beside a
+    bench checkout whose locked Workspace is the one the item's source started from."""
     repo = tmp_path_factory.mktemp("review") / "repo"
     repo.mkdir()
     archived_source(repo, "run-1", benchmark="fra-hard-v2")
     recorded_review(repo)
+    workspace = repo.parent / "bench" / "benchmarks" / "fra-hard-v2" / "workspace"
+    (workspace / "engine").mkdir(parents=True)
+    (workspace / "engine" / "core.py").write_text("base")
+    (workspace.parent / "config.json").write_text(
+        json.dumps({"draft_set": {"primary_set_code": "XYZ"}, "cards": ["1"]})
+    )
     layout = Layout(repo)
     write_item(layout.item("r01"), ReviewItem("r01", "scored", SOURCE, "run-1", "claude"))
     write_test_results(layout.test_results("r01"), PytestResults(SHA, suite("pass"), suite("fail")))
@@ -487,11 +494,17 @@ def results_repo_template(tmp_path_factory) -> Path:
 
 @pytest.fixture
 def results_repo(results_repo_template, tmp_path) -> Path:
+    shutil.copytree(results_repo_template.parent / "bench", tmp_path / "bench")
     return shutil.copytree(results_repo_template, tmp_path / "repo")
 
 
 def check(repo: Path):
-    return CliRunner().invoke(main, ["review", "check", "--results-repo", str(repo)])
+    locations = ["--results-repo", str(repo), "--bench-root", str(repo.parent / "bench")]
+    return CliRunner().invoke(main, ["review", "check", *locations])
+
+
+def problems_in(repo: Path) -> list:
+    return check_reviews(repo, repo.parent / "bench").problems
 
 
 def edit(path: Path, change) -> None:
@@ -527,28 +540,64 @@ def test_an_absent_directory_is_no_problem(results_repo):
 
 def test_a_finding_is_looked_up_in_the_record_its_origin_names(results_repo):
     recorded_review(results_repo, item="r09", identity=OTHER_IDENTITY)
-    assert check_reviews(results_repo).problems == []
+    assert problems_in(results_repo) == []
     shutil.rmtree(results_repo / "results" / SOURCE / "review-1")
-    problems = check_reviews(results_repo).problems
+    problems = problems_in(results_repo)
     assert any("d02 comes from review-1, which is no recorded" in p.message for p in problems)
 
 
 def test_every_item_is_rebuilt_from_its_own_archive(results_repo):
     _another_item(results_repo)
-    assert check_reviews(results_repo).problems == []
+    assert problems_in(results_repo) == []
     (_archive(results_repo, "run-2") / "workspace.patch").unlink()
-    assert [p.path for p in check_reviews(results_repo).problems] == [
-        "reviews/fra-review/items/r02/item.json"
-    ]
+    assert [p.path for p in problems_in(results_repo)] == ["reviews/fra-review/items/r02/item.json"]
+
+
+def test_sources_sharing_a_wrong_baseline_are_both_refused(results_repo):
+    shutil.rmtree(Layout(results_repo).item_dir("r01"))
+    shutil.rmtree(Layout(results_repo).judgments)
+    _another_item(results_repo, 2, base="other")
+    _another_item(results_repo, 3, base="other")
+    found = {(p.path[-len("r02/item.json") :], p.message) for p in problems_in(results_repo)}
+    assert found == {
+        (f"{item}/item.json", message)
+        for item in ("r02", "r03")
+        for message in (
+            "the source did not start from the locked Workspace",
+            "the source's archive has a baseline other than the locked Workspace",
+        )
+    }
+
+
+def test_the_host_configuration_names_both_checkouts(results_repo, tmp_path, monkeypatch):
+    bench = (tmp_path / "bench").rename(tmp_path / "elsewhere")
+    config = tmp_path / "config" / "silverquillm" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f'results_repo = "{results_repo}"\nbench_root = "{bench}"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("SILVERQUILLM_RESULTS_REPO", raising=False)
+    result = CliRunner().invoke(main, ["review", "check"])
+    assert result.exit_code == 0, result.output
+
+
+def test_items_are_never_passed_without_the_locked_workspace(results_repo, tmp_path):
+    shutil.rmtree(tmp_path / "bench" / "benchmarks")
+    result = check(results_repo)
+    assert result.exit_code == 1
+    assert "no usable fra-hard-v2 Workspace in the bench checkout" in result.output
+    shutil.rmtree(Layout(results_repo).items)
+    shutil.rmtree(Layout(results_repo).judgments)
+    assert check(results_repo).exit_code == 0
 
 
 def _archive(repo: Path, run_id: str = "run-1") -> Path:
     return archive_dir(repo, SOURCE, run_id)
 
 
-def _another_item(repo: Path, **source) -> None:
-    archived_source(repo, "run-2", **{"benchmark": "fra-hard-v2", **source})
-    write_item(Layout(repo).item("r02"), ReviewItem("r02", "scored", SOURCE, "run-2", "gpt"))
+def _another_item(repo: Path, number: int = 2, **source) -> None:
+    item, run_id = f"r0{number}", f"run-{number}"
+    archived_source(repo, run_id, **{"benchmark": "fra-hard-v2", **source})
+    write_item(Layout(repo).item(item), ReviewItem(item, "scored", SOURCE, run_id, "gpt"))
 
 
 def _replaced_by_a_file(directory: Path) -> None:
@@ -598,7 +647,7 @@ def _judgment(repo: Path) -> Path:
                 _archive(r) / "workspace.json", lambda d: d["baseline"].update(content_digest=SHA)
             ),
             "items/r01/item.json",
-            "did not start from its archive's baseline",
+            "a baseline other than the locked Workspace",
         ),
         (
             lambda r: _another_item(r, benchmark="hob-medium"),
@@ -613,7 +662,15 @@ def _judgment(repo: Path) -> Path:
         (
             lambda r: _another_item(r, base="other"),
             "items/r02/item.json",
-            "not the other Review Items'",
+            "did not start from the locked Workspace",
+        ),
+        (
+            lambda r: edit(
+                r / "results" / SOURCE / "run-1" / "manifest.json",
+                lambda d: d["run_metadata"].update(benchmark_input=["staged"]),
+            ),
+            "items/r01/item.json",
+            "no readable benchmark_input",
         ),
         (
             lambda r: _replaced_by_a_file(Layout(r).items),
@@ -693,6 +750,6 @@ def _judgment(repo: Path) -> Path:
 )
 def test_the_check_names_each_problem_and_its_file(results_repo, breakage, file, message):
     breakage(results_repo)
-    problems = check_reviews(results_repo).problems
+    problems = problems_in(results_repo)
     assert any(p.path.endswith(file) and message in p.message for p in problems), problems
     assert check(results_repo).exit_code == 1

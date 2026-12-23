@@ -209,10 +209,12 @@ Claude Code can put usage-limit text into the model's context near or past a usa
 
 The measurements also record, as `executed_code`, which code the run's shell tool calls executed, so an analysis can tell whether a reviewer kept to reading ([Code Review Benchmark](CODE-REVIEW-BENCHMARK.md)).
 Each command is classified from the harvested transcripts as it was written, and only counts per kind are kept, never its text.
-Reading tools (`cat`, `grep`, `sed`, `git diff`) never count; inline Python and the inline programs of other interpreters may only process text, so they have kinds of their own and the analysis decides which kinds matter.
-The reader never guesses: a call that is not plainly readable is counted as unparsed, beside the kinds that are known.
-The counts are a lower bound when a transcript went unread or a call was unparsed, and an interpreter hidden inside another program's arguments is not seen.
-Codex offers some models only a JavaScript tool that calls the shell, and its journal keeps the script alone, so the commands are read out of the script: only a literal, or a constant bound once to one, given directly to a shell call counts, and a call that computes its command is unparsed.
+Programs that only read count nothing; inline Python and the inline programs of other interpreters may only process text, so they have kinds of their own and the analysis decides which kinds matter.
+The reader accepts a small grammar of plain commands: known reading programs, known ways to run code and known wrappers, by literal name, with variables and command substitutions only as data (`silverquillm/karn/executed_code.py` states it).
+Anything else makes the call unparsed, whether or not it ran code, beside the kinds already found in it.
+So a complete zero means that every call was plainly readable and none ran code.
+The counts are a lower bound when a transcript went unread or a call was unparsed.
+Codex offers some models only a JavaScript tool that calls the shell, and its journal keeps the script alone, so the commands are read out of the script: only a literal given directly to a shell call counts, and any other shell call is unparsed.
 It is recorded for every run and is never an exclusion or a completeness reason for cost.
 
 The integration qualifies response, tool-call, and usage capture against the pinned native CLI.

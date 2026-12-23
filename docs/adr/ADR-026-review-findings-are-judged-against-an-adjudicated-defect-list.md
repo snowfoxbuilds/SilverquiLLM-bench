@@ -19,7 +19,7 @@ Once the lists are locked by release, such a claim stays pending with the review
 
 ## Consequences
 
-- **Positive**: A reviewer that finds a real defect the Audited Tests miss gains from it instead of being penalised.
+- **Positive**: A reviewer that finds a real defect the Audited Tests miss gains from it instead of being penalised, when the reviewed change introduced that defect; an inherited one counts only when a target-card Audited Test fails because of it.
 - **Positive**: The Review Items never change, so the lists converge and adjudication tapers off.
 - **Negative**: Models enter the scoring path, so scores depend on judges whose accuracy must be measured.
 - **Negative**: A score is provisional while claims are pending, and scores compare only on one version of the lists.

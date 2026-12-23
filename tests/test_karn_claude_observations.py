@@ -1437,6 +1437,36 @@ def test_executed_code_is_a_lower_bound_when_telemetry_saw_an_unread_tool_call(t
         assert summary["executed_code"]["reasons"] == ["otel_tool_call_without_transcript"]
 
 
+@pytest.mark.parametrize(
+    ("observed", "reasons"),
+    [
+        ({"tool_name": "Bash"}, ["otel_shell_result_without_call_id"]),
+        ({"tool_name": "Bash", "tool_use_id": "not an id"}, ["otel_shell_result_without_call_id"]),
+        ({}, ["otel_shell_result_without_call_id"]),
+        ({"tool_name": "Read"}, []),
+        ({"tool_name": "Bash", "tool_use_id": "toolu_01"}, []),
+    ],
+)
+def test_a_shell_result_that_names_no_call_leaves_only_the_executed_code_partial(
+    tmp_path, observed, reasons
+):
+    otel = (api_payload("req_01"), api_payload("req_02"))
+    result, recovered, _ = collect(
+        tmp_path,
+        bash_transcript("pytest"),
+        *otel,
+        otlp(name="claude_code.tool_result", **observed),
+    )
+    for summary in (result, recovered):
+        assert summary["executed_code"] == {
+            "value": {"commands": 1, "kinds": {"pytest": 1}, "unparsed": 0},
+            "completeness": "partial" if reasons else "complete",
+            "reasons": reasons,
+        }
+        assert summary["agent_turns"]["tool_calls"]["value"] == 1
+        assert "otel_shell_result_without_call_id" not in summary["usage"]["reasons"]
+
+
 @pytest.mark.parametrize("named", [{}, {"name": ["Bash"]}, {"name": {"a": 1}}])
 def test_a_call_without_a_usable_name_is_unread_and_later_rows_survive(tmp_path, named):
     damaged = {"type": "tool_use", "id": "toolu_01", "input": {"command": "ls"}, **named}
@@ -1464,3 +1494,23 @@ def test_a_call_without_a_usable_name_is_unread_and_later_rows_survive(tmp_path,
     if not named:
         # A name of the wrong type was always flagged as a rejected label; a missing one not.
         assert result["usage"]["completeness"] == "complete"
+
+
+def test_a_skipped_response_leaves_the_executed_code_partial():
+    skipped = [
+        json.dumps({**row, "message": {k: v for k, v in row["message"].items() if k != "id"}})
+        for row in map(json.loads, assistant("msg_01", "req_01", [tool_use("toolu_01")]))
+    ]
+    rows, problems = normalize_transcript([prompt(), *skipped, *bash_transcript("ls")[1:]])
+    assert problems == ["native_response_identity_missing"]
+    summary = summarize_events(
+        [json.loads(json.dumps(row)) for row in rows],
+        exit_kind="completed",
+        collection_reasons=problems,
+        adapter="claude",
+    )
+    assert summary["executed_code"] == {
+        "value": {"commands": 0, "kinds": {}, "unparsed": 0},
+        "completeness": "partial",
+        "reasons": ["native_response_identity_missing"],
+    }
