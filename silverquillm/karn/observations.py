@@ -23,6 +23,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from .executed_code import (
+    CODEX_SCRIPT_TOOL,
+    CODEX_STDIN_TOOL,
+    CODEX_TOOLS,
+    codex_tool_fields,
+    executed_code_value,
+)
 from .pricing import MODEL_PRICES, ModelPrice, price_requests, price_table_metadata, total_breakdown
 
 TOKEN_KEYS = (
@@ -89,6 +96,22 @@ _TOOL_TYPES = {
     "file_search_call",
     "code_interpreter_call",
     "mcp_call",
+}
+# What leaves some of a run's tool calls unread, so code it ran may have gone unseen.
+_TOOL_CALL_REASONS = {
+    "interrupted_observation_line",
+    "measurement_finalization_failed",
+    "native_journal_missing_for_observed_thread",
+    "native_journal_size_limit",
+    "native_journal_size_or_type_invalid",
+    "native_journal_unreadable",
+    "native_journals_unavailable",
+    "native_record_malformed",
+    "native_session_identity_missing",
+    "native_sessions_unavailable",
+    "native_state_belongs_to_other_run",
+    "native_state_unavailable",
+    "native_tool_identity_missing",
 }
 _SAFE = re.compile(r"[A-Za-z0-9_./:@+-]{1,256}\Z")
 
@@ -256,12 +279,15 @@ def normalize_rollout(lines: Iterable[str]) -> tuple[list[dict[str, Any]], list[
                     )
                     or thread_id
                 )
+                name = _label(payload.get("name"))
                 emit(
                     "tool_call",
                     "tool:" + (origin or "unknown") + ":" + call,
                     timestamp,
                     call_id=call,
-                    tool_name=_label(payload.get("name")) or payload["type"],
+                    tool_name=name or payload["type"],
+                    # Only which kinds of code the command runs, never the command.
+                    **codex_tool_fields(name, payload),
                 )
             else:
                 problems.append("native_tool_identity_missing")
@@ -436,7 +462,7 @@ def summarize_events(
         response_count = max(response_count, len(otel_usage))
     if present and not opened:
         reasons.append("native_turn_start_unobserved")
-    return _measurements(
+    measurements = _measurements(
         requests,
         response_count,
         len(tools),
@@ -460,6 +486,47 @@ def summarize_events(
             efforts,
         ),
     )
+    measurements["executed_code"] = derive_executed_code(
+        rows,
+        CODEX_TOOLS,
+        [
+            *(reason for reason in reasons if reason in _TOOL_CALL_REASONS),
+            *_unjournaled_tool_calls(rows),
+        ],
+        present=bool(sessions),
+    )
+    return measurements
+
+
+def _unjournaled_tool_calls(rows: list[dict[str, Any]]) -> list[str]:
+    """Why the journals miss a tool call the telemetry saw. A code-mode script's nested calls
+    are never journaled, only the script; Codex reports them as ``exec-<uuid>``.
+
+    A nested command is accounted for only by a script of its thread that launches one, and
+    input to a running command only by one that sends some. How many there are proves
+    nothing: a call written once in a loop runs, and is reported, many times, so an excess
+    over the script's own calls is no gap."""
+    native = [e for e in rows if e["kind"] == "tool_call"]
+    calls = {e["call_id"] for e in native}
+    scripts = [e for e in native if e.get("tool_name") == CODEX_SCRIPT_TOOL]
+    scripted = {e["thread_id"] for e in scripts}
+    nested = {(e["thread_id"], tool) for e in scripts for tool in e.get("nested_tools", ())}
+    sending = {thread for thread, tool in nested if tool == CODEX_STDIN_TOOL}
+    launching = {thread for thread, tool in nested if tool != CODEX_STDIN_TOOL}
+    for event in rows:
+        if event["kind"] not in ("codex.tool_decision", "codex.tool_result"):
+            continue
+        call, tool = (event["attributes"].get(key) for key in ("call_id", "tool_name"))
+        if tool is None or tool in CODEX_TOOLS:
+            accounting = sending if tool == CODEX_STDIN_TOOL else launching
+        elif call is None:
+            continue  # a tool that runs no commands
+        else:
+            accounting = scripted
+        accounted = event.get("thread_id") in accounting and str(call).startswith("exec-")
+        if call not in calls and not accounted:
+            return ["otel_tool_call_without_transcript"]
+    return []
 
 
 def _main_thread(*sources: list[dict[str, Any]]) -> str | None:
@@ -543,6 +610,22 @@ def derive_subagents(requests: list[dict[str, Any]], threads, efforts=None) -> d
         "subagents": rows,
         "subagents_truncated": unlisted,
     }
+
+
+def derive_executed_code(
+    rows: list[dict[str, Any]], shell_tools: set[str], reasons: Iterable[str], *, present: bool
+) -> dict[str, Any]:
+    """What code the run's shell tool calls executed, as counts per kind (executed_code.py).
+
+    An observation for analysis, never a reason against the run or its cost; the counts are a
+    lower bound when a transcript or a command went unread."""
+    # A call without a usable name has a fallback one, but is marked unread all the same.
+    value, unread = executed_code_value(
+        e
+        for e in rows
+        if e["kind"] == "tool_call" and ("executed_code" in e or e.get("tool_name") in shell_tools)
+    )
+    return _measurement(value, [*reasons, *unread], present=present)
 
 
 def _agrees(reported: Decimal, estimated: Decimal) -> bool:

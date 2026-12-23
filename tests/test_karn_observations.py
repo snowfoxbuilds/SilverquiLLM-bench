@@ -865,3 +865,200 @@ def test_subagent_efforts_are_bounded():
     )
     assert unlisted == 0
     assert rows[0]["requested_efforts"] == [f"e{i:02d}" for i in range(SUBAGENT_EFFORTS_MAX)]
+
+
+def codex_call(call, *, millis=6, **payload):
+    return record("response_item", {"type": "function_call", "call_id": call, **payload}, millis)
+
+
+def shell_call(call, command):
+    return codex_call(call, name="exec_command", arguments=json.dumps({"cmd": command}))
+
+
+def script_call(call, script):
+    return codex_call(call, type="custom_tool_call", name="exec", input=script)
+
+
+def executed_code(lines, *otel, reasons=()):
+    events, problems = normalize_rollout(lines)
+    for payload in otel:
+        events += normalize_otlp(payload)
+    result = summarize_events(
+        events, exit_kind="completed", collection_reasons=[*problems, *reasons]
+    )
+    return result["executed_code"], events
+
+
+def test_executed_code_counts_what_shell_calls_ran_and_keeps_no_command():
+    measured, events = executed_code(
+        [
+            *journal(),
+            shell_call("call-1", "cat private_card.py"),
+            shell_call("call-2", "python3 -m pytest private_card.py; python3 private_card.py"),
+            script_call("call-3", "await tools.exec_command({cmd: 'pytest private_card.py'})"),
+            codex_call("call-4", name="view_image", arguments="{}"),
+        ]
+    )
+    assert measured == {
+        "value": {"commands": 3, "kinds": {"pytest": 2, "python_file": 1}, "unparsed": 0},
+        "completeness": "complete",
+        "reasons": [],
+    }
+    assert "private_card" not in json.dumps(events)
+
+
+def test_a_run_whose_shell_calls_only_read_is_a_complete_zero():
+    measured, _ = executed_code([*journal(), shell_call("call-1", "git diff | head")])
+    assert measured == {
+        "value": {"commands": 0, "kinds": {}, "unparsed": 0},
+        "completeness": "complete",
+        "reasons": [],
+    }
+
+
+def test_an_unreadable_shell_call_makes_the_executed_code_a_lower_bound():
+    measured, _ = executed_code([*journal(), shell_call("call-1", "pytest; $RUNNER x")])
+    assert measured["value"] == {"commands": 1, "kinds": {"pytest": 1}, "unparsed": 1}
+    assert measured["completeness"] == "partial"
+    assert measured["reasons"] == ["shell_call_unparsed"]
+
+
+def nested_call(call, tool="exec_command", kind="codex.tool_result"):
+    return otlp(name=kind, call_id=call, tool_name=tool)
+
+
+SHELL_SCRIPT = "await tools.exec_command({cmd: 'ls'})"
+POLL_SCRIPT = "await tools.write_stdin({session_id: 1, chars: ''})"
+LOST = ["otel_tool_call_without_transcript"]
+NESTED = {
+    "a poll beside a launch": (POLL_SCRIPT, [nested_call("exec-1")], LOST),
+    "a poll": (POLL_SCRIPT, [nested_call("exec-1", "write_stdin")], []),
+    "a launch beside input": (SHELL_SCRIPT, [nested_call("exec-1", "write_stdin")], LOST),
+    "a launch without a call id": (
+        SHELL_SCRIPT,
+        [otlp(name="codex.tool_result", tool_name="exec_command")],
+        LOST,
+    ),
+    "another tool without a call id": (
+        SHELL_SCRIPT,
+        [otlp(name="codex.tool_result", tool_name="view_image")],
+        [],
+    ),
+    "accounted for": (SHELL_SCRIPT, [nested_call("exec-1")], []),
+    "one call reported twice": (
+        SHELL_SCRIPT,
+        [nested_call("exec-1", kind="codex.tool_decision"), nested_call("exec-1")],
+        [],
+    ),
+    # A call written once in a loop runs many times, so an excess is no gap.
+    "a call in a loop": (
+        "for (const n of [1, 2]) " + SHELL_SCRIPT,
+        [nested_call("exec-1"), nested_call("exec-2")],
+        [],
+    ),
+    "another tool of a script without a shell call": (
+        "await tools.apply_patch(p)",
+        [nested_call("exec-1", "apply_patch")],
+        [],
+    ),
+    "a script that makes no shell call": (
+        "text(1)",
+        [nested_call("exec-1")],
+        ["otel_tool_call_without_transcript"],
+    ),
+    "no script at all": (
+        None,
+        [nested_call("exec-1")],
+        ["otel_tool_call_without_transcript"],
+    ),
+    "a call outside any script": (
+        SHELL_SCRIPT,
+        [nested_call("exec-1"), nested_call("call-9")],
+        ["otel_tool_call_without_transcript"],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", NESTED)
+def test_a_nested_shell_call_needs_a_script_that_makes_one(case):
+    script, otel, reasons = NESTED[case]
+    measured, events = executed_code(
+        [*journal(), *([script_call("call-1", script)] if script else [])], *otel
+    )
+    assert measured["reasons"] == reasons
+    assert measured["completeness"] == ("partial" if reasons else "complete")
+    replayed = [json.loads(json.dumps(event)) for event in events]
+    assert summarize_events(replayed, exit_kind="completed")["executed_code"] == measured
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    [
+        ('files=(a.py b.py); cat "${files[@]}"', (0, 1)),
+        ("files=($(pytest)); cat a.py", (0, 1)),
+        ('cmd=ls; export cmd=pytest; "$cmd"', (0, 1)),
+        ('cmd=pytest; export cmd=ls; "$cmd"', (0, 1)),
+        ('pytest; cat "${files[@]}"; x=(a)', (1, 1)),
+    ],
+)
+def test_what_the_grammar_leaves_out_is_neither_a_count_nor_a_clean_zero(command, expected):
+    measured, events = executed_code([*journal(), shell_call("call-1", command)])
+    replayed = [json.loads(json.dumps(event)) for event in events]
+    for summary in (measured, summarize_events(replayed, exit_kind="completed")["executed_code"]):
+        assert (summary["value"]["commands"], summary["value"]["unparsed"]) == expected
+        assert summary["completeness"] == "partial"
+
+
+@pytest.mark.parametrize(
+    "named",
+    [{}, {"name": None}, {"name": ["exec_command"]}, {"name": {}}, {"name": ""}, {"name": "a b"}],
+)
+def test_a_call_without_a_usable_name_leaves_only_the_executed_code_partial(named):
+    after = [
+        shell_call("call-2", "pytest"),
+        record(
+            "token_usage_record",
+            {"response_id": "response-2", "thread_id": "thread-1", "usage": usage(7)},
+            8,
+        ),
+    ]
+    damaged = codex_call("call-1", arguments="{}", **named)
+    events, problems = normalize_rollout([*journal(), damaged, *after])
+    clean, _ = normalize_rollout([*journal(), codex_call("call-1", name="view_image"), *after])
+    assert problems == []
+    for rows in (events, [json.loads(json.dumps(event)) for event in events]):
+        result = summarize_events(rows, exit_kind="completed")
+        expected = summarize_events(clean, exit_kind="completed")
+        assert result.pop("executed_code") == {
+            "value": {"commands": 1, "kinds": {"pytest": 1}, "unparsed": 1},
+            "completeness": "partial",
+            "reasons": ["shell_call_unparsed"],
+        }
+        expected.pop("executed_code")
+        assert result == expected
+        assert result["usage"]["value"]["input_tokens"] == 107
+
+
+def test_executed_code_is_missing_without_journals_and_partial_with_an_unread_one():
+    events = normalize_otlp(otlp(name="codex.tool_result", call_id="call-1"))
+    missing = summarize_events(events, exit_kind="completed")["executed_code"]
+    assert missing["value"] is None and missing["completeness"] == "missing"
+    measured, _ = executed_code(journal(), reasons=["native_journal_unreadable"])
+    assert measured["reasons"] == ["native_journal_unreadable"]
+
+
+def test_events_from_before_the_classification_are_unknown_not_zero():
+    events, _ = normalize_rollout([*journal(), shell_call("call-1", "ls")])
+    for event in events:
+        event.pop("executed_code", None)
+    measured = summarize_events(events, exit_kind="completed")["executed_code"]
+    assert measured["completeness"] == "partial"
+    assert measured["reasons"] == ["tool_call_not_classified"]
+
+
+def test_executed_code_changes_no_other_measurement():
+    plain, _ = normalize_rollout([*journal(), shell_call("call-1", "ls")])
+    running, _ = normalize_rollout([*journal(), shell_call("call-1", "pytest; $X y")])
+    first, second = (summarize_events(rows, exit_kind="completed") for rows in (plain, running))
+    assert first.pop("executed_code") != second.pop("executed_code")
+    assert first == second

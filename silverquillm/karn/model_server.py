@@ -44,7 +44,7 @@ from typing import Any, Literal
 from .claude_observations import claude_usage
 from .cooldowns import drop_ended, ending_cooldown, extend_ending, read_schedule
 from .definition import KarnError
-from .observations import TOKEN_KEYS, _measurements
+from .observations import TOKEN_KEYS, _measurement, _measurements
 from .pricing import MODEL_PRICES
 
 MODEL_SERVER_ENV = "SILVERQUILLM_MODEL_SERVER"
@@ -2390,4 +2390,6 @@ def summarize_model_events(events, *, exit_kind: str, collection_reasons=()) -> 
         prices=MODEL_PRICES if any(row.get("upstream") == ANTHROPIC_ENGINE for row in rows) else {},
     )
     measurements["server_timings"] = server_timings(completed)
+    # The relay counts tool calls but does not read their commands.
+    measurements["executed_code"] = _measurement(None, ["tool_commands_not_read"], present=False)
     return measurements

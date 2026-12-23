@@ -23,6 +23,7 @@ from typing import Any
 
 from silverquillm.safe_files import TreeLimitExceeded, iter_regular_files, open_directory
 
+from .executed_code import CLAUDE_SHELL_TOOLS, claude_tool_fields
 from .observations import (
     CodexTelemetryCollector,
     _fingerprint,
@@ -30,6 +31,7 @@ from .observations import (
     _measurement,
     _measurements,
     _stamp,
+    derive_executed_code,
     derive_subagents,
 )
 
@@ -119,6 +121,26 @@ _TRANSCRIPT_REASONS = {
     "native_usage_unavailable_for_request",
     "otel_tool_call_without_transcript",
 }
+# What leaves a tool call unread, beyond an unread transcript.
+_TOOL_CALL_REASONS = _TRANSCRIPT_REASONS | {
+    "interrupted_observation_line",
+    "measurement_finalization_failed",
+    "native_state_belongs_to_other_run",
+    "native_state_unavailable",
+    "native_tool_identity_missing",
+    # A response without its id is skipped with the tool calls in it.
+    "native_response_identity_missing",
+}
+
+
+def _unmatchable_shell_result(event: dict) -> bool:
+    """A tool result that may be a shell's and names no call, so no transcript accounts for it."""
+    attrs = event["attributes"]
+    return (
+        event["kind"] == "claude_code.tool_result"
+        and not attrs.get("tool_use_id")
+        and attrs.get("tool_name") in (None, *CLAUDE_SHELL_TOOLS)
+    )
 
 
 def _shaped(value: Any, shape: str, problems: list[str]) -> str | None:
@@ -285,13 +307,15 @@ def normalize_transcript(lines: Iterable[str]) -> tuple[list[dict[str, Any]], li
                 if isinstance(block, dict) and block.get("type") == "tool_use":
                     call = _shaped(block.get("id"), "tool_use", problems)
                     if call:
+                        name = _shaped(block.get("name"), "tool_name", problems)
                         tools[call] = base(
                             "tool_call",
                             "tool:" + call,
                             timestamp,
                             call_id=call,
-                            tool_name=_shaped(block.get("name"), "tool_name", problems)
-                            or "tool_use",
+                            tool_name=name or "tool_use",
+                            # Only which kinds of code the command runs, never the command.
+                            **claude_tool_fields(name, block.get("input")),
                         )
                     else:
                         problems.append("native_tool_identity_missing")
@@ -631,6 +655,16 @@ def summarize_claude_events(
             {d for e in note_events for d in e.get("diagnostics") or () if d in _NOTE_DIAGNOSTICS}
         ),
     }
+    # Like the usage notes: a flag for analysis, outside ``coverage``.
+    unread = [reason for reason in reasons if reason in _TOOL_CALL_REASONS]
+    if any(_unmatchable_shell_result(event) for event in otel):
+        unread.append("otel_shell_result_without_call_id")
+    measurements["executed_code"] = derive_executed_code(
+        rows,
+        CLAUDE_SHELL_TOOLS,
+        unread,
+        present=bool(sessions),
+    )
     return measurements
 
 

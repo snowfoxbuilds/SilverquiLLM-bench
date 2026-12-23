@@ -1384,3 +1384,133 @@ def test_harvested_usage_limit_notes_reach_the_summary_and_replay_in_recovery(tm
     ]
     recovered = summarize_events(replayed, exit_kind="interrupted", adapter="claude")
     assert recovered["usage_wrap_up"]["value"] == {"messages": 1, "kinds": {"near_limit": 1}}
+
+
+def bash_transcript(command):
+    block = {**tool_use("toolu_01"), "input": {"command": command}}
+    return [
+        prompt(),
+        *assistant("msg_01", "req_01", [block], stop="tool_use"),
+        *assistant("msg_02", "req_02", [{"type": "text", "text": "done"}], stop="end_turn"),
+    ]
+
+
+def test_executed_code_reaches_the_summary_and_replays_in_recovery_without_the_command(tmp_path):
+    otel = (api_payload("req_01"), api_payload("req_02"))
+    result, recovered, retained = collect(
+        tmp_path, bash_transcript("cd private && python3 -m pytest private.py"), *otel
+    )
+    for summary in (result, recovered):
+        assert summary["executed_code"] == {
+            "value": {"commands": 1, "kinds": {"pytest": 1}, "unparsed": 0},
+            "completeness": "complete",
+            "reasons": [],
+        }
+    assert "private" not in retained
+
+
+def test_a_subagents_command_counts_as_the_runs():
+    subagent = [
+        line("user", sidechain=True, second=3, message={"content": "private prompt"}),
+        *assistant(
+            "msg_09",
+            "req_09",
+            [{**tool_use("toolu_09"), "input": {"command": "python3 x.py"}}],
+            sidechain=True,
+        ),
+    ]
+    events = events_of(bash_transcript("ls"), subagent)
+    measured = summarize_events(events, exit_kind="completed", adapter="claude")["executed_code"]
+    assert measured["value"] == {"commands": 1, "kinds": {"python_file": 1}, "unparsed": 0}
+
+
+def test_executed_code_is_a_lower_bound_when_telemetry_saw_an_unread_tool_call(tmp_path):
+    otel = (api_payload("req_01"), api_payload("req_02"))
+    result, recovered, _ = collect(
+        tmp_path,
+        bash_transcript("ls"),
+        *otel,
+        otlp(name="claude_code.tool_result", tool_use_id="toolu_99"),
+    )
+    for summary in (result, recovered):
+        assert summary["executed_code"]["completeness"] == "partial"
+        assert summary["executed_code"]["reasons"] == ["otel_tool_call_without_transcript"]
+
+
+@pytest.mark.parametrize(
+    ("observed", "reasons"),
+    [
+        ({"tool_name": "Bash"}, ["otel_shell_result_without_call_id"]),
+        ({"tool_name": "Bash", "tool_use_id": "not an id"}, ["otel_shell_result_without_call_id"]),
+        ({}, ["otel_shell_result_without_call_id"]),
+        ({"tool_name": "Read"}, []),
+        ({"tool_name": "Bash", "tool_use_id": "toolu_01"}, []),
+    ],
+)
+def test_a_shell_result_that_names_no_call_leaves_only_the_executed_code_partial(
+    tmp_path, observed, reasons
+):
+    otel = (api_payload("req_01"), api_payload("req_02"))
+    result, recovered, _ = collect(
+        tmp_path,
+        bash_transcript("pytest"),
+        *otel,
+        otlp(name="claude_code.tool_result", **observed),
+    )
+    for summary in (result, recovered):
+        assert summary["executed_code"] == {
+            "value": {"commands": 1, "kinds": {"pytest": 1}, "unparsed": 0},
+            "completeness": "partial" if reasons else "complete",
+            "reasons": reasons,
+        }
+        assert summary["agent_turns"]["tool_calls"]["value"] == 1
+        assert "otel_shell_result_without_call_id" not in summary["usage"]["reasons"]
+
+
+@pytest.mark.parametrize("named", [{}, {"name": ["Bash"]}, {"name": {"a": 1}}])
+def test_a_call_without_a_usable_name_is_unread_and_later_rows_survive(tmp_path, named):
+    damaged = {"type": "tool_use", "id": "toolu_01", "input": {"command": "ls"}, **named}
+    transcript = [
+        prompt(),
+        *assistant("msg_01", "req_01", [damaged], stop="tool_use"),
+        *assistant(
+            "msg_02",
+            "req_02",
+            [{**tool_use("toolu_02"), "input": {"command": "pytest"}}],
+            stop="end_turn",
+        ),
+    ]
+    result, recovered, _ = collect(
+        tmp_path, transcript, api_payload("req_01"), api_payload("req_02")
+    )
+    for summary in (result, recovered):
+        assert summary["executed_code"] == {
+            "value": {"commands": 1, "kinds": {"pytest": 1}, "unparsed": 1},
+            "completeness": "partial",
+            "reasons": ["shell_call_unparsed"],
+        }
+        assert summary["agent_turns"]["tool_calls"]["value"] == 2
+        assert len(summary["requests"]) == 2
+    if not named:
+        # A name of the wrong type was always flagged as a rejected label; a missing one not.
+        assert result["usage"]["completeness"] == "complete"
+
+
+def test_a_skipped_response_leaves_the_executed_code_partial():
+    skipped = [
+        json.dumps({**row, "message": {k: v for k, v in row["message"].items() if k != "id"}})
+        for row in map(json.loads, assistant("msg_01", "req_01", [tool_use("toolu_01")]))
+    ]
+    rows, problems = normalize_transcript([prompt(), *skipped, *bash_transcript("ls")[1:]])
+    assert problems == ["native_response_identity_missing"]
+    summary = summarize_events(
+        [json.loads(json.dumps(row)) for row in rows],
+        exit_kind="completed",
+        collection_reasons=problems,
+        adapter="claude",
+    )
+    assert summary["executed_code"] == {
+        "value": {"commands": 0, "kinds": {}, "unparsed": 0},
+        "completeness": "partial",
+        "reasons": ["native_response_identity_missing"],
+    }
