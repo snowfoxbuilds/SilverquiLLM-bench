@@ -39,9 +39,9 @@ Ten are scored, together the Review Set, and two more are for practice: tuning t
 All are completed fra-hard-v2 runs on its locked Workspace, picked by hand (grilling 2026-12-22):
 
 - their defects are natural, never planted;
-- seven of the scored ten are defective, chosen for breadth of root causes rather than of failing tests;
-- one broke existing cards;
-- two are clean, so a reviewer that invents problems is exposed;
+- seven of the scored ten have defects in their target cards and broke no existing card, chosen for breadth of root causes rather than of failing tests;
+- one more broke existing cards, and may have target-card defects too;
+- the other two are clean, so a reviewer that invents problems is exposed;
 - implementers are split evenly between the Claude and GPT families, since a reviewer may share blind spots with its own family;
 - none leaves most target cards unimplemented.
 
@@ -54,13 +54,18 @@ Existing Benchmark Candidates review unchanged; only the task prompt differs.
 The time limit is set from pilot timings, and subagent use stays a Run Attribute (grilling 2026-12-22).
 
 The reviewer sees the change, the Card Specs and `RULEBOOK.txt`, with the implementer's own tests and the results of running them, as a pull request shows its CI results (grilling 2026-12-22).
-The results are the Workspace's whole `pytest` run before and after the change, so that new failures stand out from the inherited ones: the untouched fra-hard-v2 Workspace already fails 30 of its 1,739 staged tests.
+The results are the Workspace's whole `pytest` run before and after the change, so that new failures stand out from the inherited ones: the untouched fra-hard-v2 Workspace already fails 26 of its 1,739 staged tests.
 They are produced once per Review Item in the network-less grader and never change afterwards.
 Planning notes, progress logs and anything naming the implementer's model are stripped.
 It never sees Audited Tests, grades or the Test Oracle Workspace.
 
+The implementation is a directory inside the reviewer's working directory, with the test results beside it, never the working directory itself.
+The implemented Workspace carries its own `AGENTS.md` and `instructions.md`, which tell an agent to implement the cards and run `pytest`, and an agent CLI loads such files from the directory it starts in.
+They stay readable as part of what is reviewed, in the baseline and in the change, but the task prompt is the only instruction the reviewer is given.
+
 The reviewer executes no Workspace code: it neither writes nor runs tests, and works by reading and reasoning (grilling 2026-12-22).
 The prompt says so, the Workspace is mounted read-only, and the pytest toolchain other Karn runs receive is left out.
+The Findings go to the construct's own writable output mount, so nothing in the Workspace needs to be written.
 Execution is not made impossible; a violation seen in the session logs is a Run Attribute that analyses select on.
 
 ### Findings
@@ -111,7 +116,17 @@ About 100 hand-labelled Findings from the pilot check the judges, which must be 
 ### Adjudication
 
 A claim that no entry covers becomes a pending entry, so the same claim from a later review matches it and is adjudicated once (grilling 2026-12-22).
-A strong agent writes a reproduction, the grader runs it against both the reviewed Workspace and the Test Oracle Workspace, and the operator approves the ruling before it enters the Defect List.
+A strong agent writes a reproduction, the grader runs it against the reviewed Workspace, its baseline and the Test Oracle Workspace, and the operator approves the ruling before it enters the Defect List.
+The three outcomes are kept as the entry's evidence.
+The baseline tells a defect the change introduced from one it inherited, which the other two cannot:
+
+| Reviewed Workspace | Baseline | Oracle | Ruling |
+| --- | --- | --- | --- |
+| Fails | Passes | Passes | Confirmed: the change introduced it |
+| Fails | Fails | Passes | Confirmed when a target card misbehaves because of it, otherwise neutral |
+| Fails | Cannot tell: the scenario needs something the change added, or does not finish | Passes | Confirmed when the scenario shows a target card misbehaving, otherwise still pending |
+| Passes | Any | Passes | The scenario does not show the claim: still pending, unless it tests exactly what was claimed, which refutes it |
+| Any | Any | Fails or does not finish | The scenario or the oracle is wrong: still pending |
 
 - Confirmed: it becomes a listed defect, or a neutral one when it is an inherited defect no target card depends on.
 - Refuted: it becomes a known false claim.
@@ -133,6 +148,7 @@ What each event does to an entry (grilling 2026-12-22):
 | A judge's model or prompt changes | Judged again | Judged again | Judged again | Judged again |
 
 - One comparison never mixes judge versions.
+- Once the Defect Lists are locked, a claim that no entry covers opens none: it stays in that review's judge answers, which name the version of the list they were made on, and counts as pending there.
 - Reviews judged at the same time may each open a pending entry for one claim; the entries are merged when either is adjudicated.
 - Judge answers name the version of the Defect List they were made on, and an answer made on an older one is brought up to date before a score is derived.
 - A judge call that fails is retried; until it succeeds the review has no Review Counts, never zeros.
@@ -177,7 +193,9 @@ Later candidates may be published as provisional while their new claims are pend
 | Benchmarking | The Review Items, their test results and the prompt |
 | Released | Those and the Defect Lists |
 
-A claim first made after release can never be adjudicated and stays pending, so the benchmark is released only once new candidates stop raising new claims.
+A claim first made after release is never adjudicated, so the benchmark is released only once new candidates stop raising new claims.
+Such a claim leaves the list and the number of listed defects as they are.
+If two later reviews both make it, each has one more pending claim and a provisional score, however often either is read again.
 The Results Repo's own check enforces the tier over what it holds (grilling 2026-12-22).
 
 ## Relevant ADRs
