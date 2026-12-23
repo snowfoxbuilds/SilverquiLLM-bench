@@ -7,6 +7,7 @@ baseline and the change alike: the diff stays the author's, and every line keeps
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -38,13 +39,20 @@ REWORDED = {
 }  # fmt: skip
 
 TELLING = re.compile(
-    rb"benchmark|silverqui|leaderboard|audited|known-best|hidden tests?\b|\bgrad(?:er|ed|ing)\b",
+    rb"benchmark|silverqui|leaderboard|audited|known-best|hidden tests?\b"
+    rb"|\bgrad(?:er|ed|ing)\b|\bscor(?:ed|ing)\b",
     re.IGNORECASE,
 )
 
 
+def check(where: str, content: bytes) -> None:
+    """Refuse *content*, something a reviewer sees, when it tells what it is part of."""
+    if TELLING.search(content):
+        raise KarnError("review_tells_of_benchmark:" + where)
+
+
 def reword(tree: Path) -> None:
-    """Reword *tree* in place, and refuse it when a file still tells what it is part of."""
+    """Reword *tree* in place, and refuse it when a name or a file in it still tells."""
     for relative, changes in REWORDED.items():
         path = tree / relative
         if not path.is_file() or path.is_symlink():
@@ -54,5 +62,9 @@ def reword(tree: Path) -> None:
             content = content.replace(old.encode(), new.encode())
         path.write_bytes(content)
     for path in sorted(tree.rglob("*")):
-        if path.is_file() and not path.is_symlink() and TELLING.search(path.read_bytes()):
-            raise KarnError("review_workspace_tells_of_benchmark:" + str(path.relative_to(tree)))
+        relative = str(path.relative_to(tree))
+        check(relative, os.fsencode(relative))
+        if path.is_symlink():
+            check(relative, os.fsencode(os.readlink(path)))
+        elif path.is_file():
+            check(relative, path.read_bytes())

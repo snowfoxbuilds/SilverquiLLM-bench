@@ -508,7 +508,7 @@ def test_the_reviewed_workspace_does_not_tell_that_it_is_a_benchmark(tmp_path):
 
 def test_a_workspace_that_still_tells_is_not_staged(tmp_path):
     (tmp_path / "notes.md").write_text("The hidden tests of this benchmark\n")
-    with pytest.raises(KarnError, match="review_workspace_tells_of_benchmark:notes.md"):
+    with pytest.raises(KarnError, match="review_tells_of_benchmark:notes.md"):
         reword(tmp_path)
 
 
@@ -520,3 +520,23 @@ def test_neither_the_prompt_nor_the_history_tells_that_a_review_is_scored(staged
         prompt + history,
         re.IGNORECASE,
     )
+
+
+def test_nothing_that_tells_reaches_a_reviewer(staged, edit):
+    def refused(where):
+        with pytest.raises(KarnError, match="review_tells_of_benchmark:" + where):
+            staged.stage()
+        assert not staged.path.exists()
+
+    edit(lambda before, after: (before / "benchmark-summary.txt").write_text("Totals\n"))
+    refused("benchmark-summary.txt")
+    edit(lambda before, after: (after / "notes.md").write_text("This review is scored.\n"))
+    refused("notes.md")
+    edit(lambda before, after: None)
+    layout = Layout(staged.repo)
+    kept = layout.test_results("r01").read_bytes()
+    layout.test_results("r01").write_bytes(kept.replace(b"broke", b"error in benchmark fixture"))
+    refused("test-results/results.md")
+    layout.test_results("r01").write_bytes(kept)
+    staged.stage()
+    assert staged.path.is_dir()

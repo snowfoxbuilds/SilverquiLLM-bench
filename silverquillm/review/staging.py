@@ -37,7 +37,7 @@ from silverquillm.results_repo import RESULTS_DIRNAME, InvalidRunRecordError
 from .findings import FINDINGS_FILE
 from .items import ReviewItem, read_item, read_test_results
 from .layout import BENCHMARK_ID, Layout
-from .neutral_wording import reword
+from .neutral_wording import check, reword
 from .results_page import render_test_results
 
 IMPLEMENTATION = "implementation"
@@ -227,13 +227,17 @@ def stage_review(
             f"- {json.loads((change.before / path / 'card_spec.json').read_bytes())['name']} (`{path}`)"
             for path in selected_directories(benchmark.reviewed, change.before)
         ]
+        prompt = benchmark.prompt_template.replace(CARDS_FIELD, "\n".join(assigned))
+        prompt = prompt.replace(FINDINGS_FIELD, findings)
+        check("prompt", prompt.encode())
+        check(TEST_RESULTS_PAGE, results_page)
+        reword(change.before)
+        reword(change.after)
         try:
             destination.mkdir(mode=0o700, parents=True, exist_ok=False)
         except FileExistsError:
             raise KarnError("review_destination_exists") from None
         try:
-            reword(change.before)
-            reword(change.after)
             before, after = _commit(change, destination / IMPLEMENTATION)
             page = destination / TEST_RESULTS_PAGE
             page.parent.mkdir()
@@ -241,8 +245,6 @@ def stage_review(
         except BaseException:
             shutil.rmtree(destination, ignore_errors=True)
             raise
-    prompt = benchmark.prompt_template.replace(CARDS_FIELD, "\n".join(assigned))
-    prompt = prompt.replace(FINDINGS_FIELD, findings)
     return prompt, {
         **benchmark.identity,
         "review_item": item_id,
