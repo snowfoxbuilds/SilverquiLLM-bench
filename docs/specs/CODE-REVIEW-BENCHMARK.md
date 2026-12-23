@@ -118,6 +118,7 @@ Everything private is under `reviews/fra-review/` in the Results Repo:
 - A Review Item's id is opaque (`r01`, `p01`), so it says nothing about the implementation in a queue or a Run Record.
 - A confirmed entry gives its root cause an opaque id (`c01`), shared by the entries of other Review Items with the same cause and by none of its own (grilling 2026-12-23).
 - A Defect List entry keeps its id for good: one that is merged or split stays, naming what replaced it.
+- A merged entry says in `names_root_cause` whether its claim names the root cause of the entry it went into.
 - A judge's answer is tied to an entry's claim and not to its ruling, so a ruling never needs new judging.
 - Only answers are stored; Review Counts and scores are derived from them and the current Defect List.
 - The Findings themselves are in the Run Record.
@@ -149,17 +150,19 @@ Reporting a defect and naming its root cause are two tests (grilling 2026-12-23)
 | "Protection is broken" | No | No |
 
 A Finding with the right misbehaviour and a wrong explanation reports the defect, and the explanation is no False Claim; a separate claim in it is judged as any other.
-A Finding names the root cause of the entry its own claim became, so a claim with a wrong or narrower cause is reworded before it is confirmed, which has the Finding judged against the new wording.
+A Finding names the root cause of the entry its own claim became, so a claim with a wrong or narrower cause is merged into an entry that words it rightly before that is confirmed.
+At a merge the operator says whether the merged claim names the root cause of the entry it goes into, or a symptom would be credited with a cause; through several merges, each must say so.
+No judge is asked about that, and no merge changes a stored answer.
 Where the two judges agree, their answer stands.
 Where they differ, or the two directions contradict each other, a stronger model decides; how often the directions do is a health check on the judges (grilling 2026-12-22).
-It decides about a Finding, by answering the second direction's question, and that one answer then says both which entries the Finding reports and which of its claims are separate.
+It decides about a Finding, by answering the second direction's question, and that one answer then says which entries the Finding reports, whose root causes it names and which of its claims are separate.
 Every Finding therefore ends with at least one matched entry or one separate claim, all from one answer: taken from two answers, one fault could count twice, or a claim could vanish when its only match was rejected.
 An entry is reported when the answer that stands for some Finding matches it.
 
 About a Finding, the stronger model is asked when:
 
 - the judges match it to different entries or find a different number of separate claims in it;
-- they match it to the same entries but differ on whose root cause it names; its answer may then deny the root cause and keep the match;
+- they match it to the same entries but differ on whose root cause it names; its answer may then deny the root cause and keep the match, and the difference is counted apart from those about entries;
 - both find a separate claim, though nothing shows that they differ: the claims are texts of their own wording, and code cannot tell whether two of them mean the same, so the disagreement statistics leave these Findings out;
 - the judges asked about a defect both say that this Finding reports it, or both that it does not, and the judges asked about the Finding say otherwise, which is a contradiction of the two directions;
 - only one of the judges asked about a defect names this Finding, and they agree on no other that reports it.
@@ -181,7 +184,7 @@ Their answers are kept beside the Run Record as Regrades are, and the Findings i
 
 About 100 hand-labelled Findings from the pilot check the judges, which must be at least 95% accurate where they agree; otherwise stronger judges replace them.
 A label names every entry the Finding reports and those whose root cause it names, and says whether it also claims something no entry covers, so a claim that both judges leave out counts against them.
-Naming root causes is the finer call, so its accuracy is measured apart, against the same 95%, over the matches where the judges agree on it.
+Naming root causes is the finer call, so its accuracy is measured apart, against the same 95%, over the entries that both judges matched and the label confirms, where they agree on the naming.
 Findings in which both state a separate claim are counted apart and are no part of the accuracy, since nothing shows whether the two mean the same claim; with no other labelled Finding there is no result.
 After an entry is split, only a person can say which part a Finding reports, so a label naming it must be made again.
 
