@@ -8,8 +8,10 @@ claim alone: a ruling changes what the entry is worth, never what a judge was as
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date
+from functools import cached_property
 from pathlib import Path
 
 from silverquillm.karn.definition import canonical, digest
@@ -139,6 +141,14 @@ def entry_digest(entry: dict) -> str:
 
 
 @dataclass(frozen=True)
+class Listed:
+    """An active entry as a judge sees it: its claim, and those of the entries merged into it."""
+
+    claims: list[dict]
+    digest: str
+
+
+@dataclass(frozen=True)
 class DefectList:
     item: str
     entries: list[dict]
@@ -147,7 +157,7 @@ class DefectList:
     def __post_init__(self):
         object.__setattr__(self, "_by_id", {entry["id"]: entry for entry in self.entries})
 
-    @property
+    @cached_property
     def version(self) -> str:
         """The digest scores and judge answers name the list by."""
         return digest(canonical(self.to_document()))
@@ -159,6 +169,27 @@ class DefectList:
         """The entries judges are asked about, or those of one status."""
         wanted = ACTIVE if status is None else (status,)
         return [entry for entry in self.entries if entry["status"] in wanted]
+
+    @cached_property
+    def listed(self) -> dict[str, Listed]:
+        """The active entries by id, as a judge sees them. One that others were merged into
+        reads differently from before, so it is asked about again."""
+        merged: dict[str, list[dict]] = defaultdict(list)
+        for entry in self.entries:
+            target = entry
+            while target["status"] == "merged":
+                target = self._by_id[target["into"][0]]
+            if target is not entry and target["status"] not in TOMBSTONES:
+                merged[target["id"]].append(entry)
+        listed = {}
+        for entry in self.active():
+            others = merged[entry["id"]]
+            digests = [entry_digest(described) for described in (entry, *others)]
+            listed[entry["id"]] = Listed(
+                [entry["claim"], *(other["claim"] for other in others)],
+                digest(canonical(digests)) if others else digests[0],
+            )
+        return listed
 
     def replacements(self, entry_id: str) -> list[str]:
         """The active entries *entry_id* now stands for: itself, or what replaced it."""

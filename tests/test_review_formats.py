@@ -132,6 +132,7 @@ def judgment_document(*answers: dict, **changes) -> dict:
         "findings_digest": SHA,
         "judging_version": SHA,
         "answers": list(answers),
+        "lists": {SHA: {}} if answers else {},
         **changes,
     }
 

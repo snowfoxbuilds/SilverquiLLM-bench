@@ -17,6 +17,7 @@ from silverquillm.karn.records import KarnRunRecord, read_record
 from silverquillm.karn.workspace_archive import archive_dir, materialize, read_metadata
 from silverquillm.results_repo import RESULTS_DIRNAME, InvalidRunRecordError
 
+from .accuracy import read_labels
 from .defects import DefectList, read_defects
 from .documents import CANDIDATE_HASH, ReviewFormatError
 from .findings import validate_review_block
@@ -71,10 +72,17 @@ class _Check:
             return None
 
     def run(self) -> CheckReport:
-        known = {self.layout.items, self.layout.judgments, self.layout.judges}
+        known = {
+            self.layout.items,
+            self.layout.judgments,
+            self.layout.judges,
+            self.layout.labels,
+        }
         self.unexpected(self.layout.root, known)
         if self.layout.judges.exists():
             self.read(self.layout.judges, read_judges)
+        if self.layout.labels.exists():
+            self.read(self.layout.labels, read_labels)
         self.check_items()
         self.check_rebuilds()
         self.check_judgments()

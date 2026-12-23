@@ -98,6 +98,9 @@ class Judgments:
     findings_digest: str
     judging_version: str
     answers: list[dict]
+    lists: dict[str, dict[str, str]]
+    """For each Defect List version an answer was asked on, every entry then in it and the
+    digest of how it read, which tells what the judge never saw."""
 
     def named_entries(self) -> set[str]:
         """Every Defect List entry the answers mention."""
@@ -124,6 +127,7 @@ class Judgments:
             "findings_digest": self.findings_digest,
             "judging_version": self.judging_version,
             "answers": self.answers,
+            "lists": self.lists,
         }
 
 
@@ -131,6 +135,14 @@ def judgments_from_document(document: dict) -> Judgments:
     answers = rows(document["answers"], "answers", _answer)
     if len({answer_key(answer) for answer in answers}) != len(answers):
         refuse("answers", "a judge answers one question twice")
+    lists = document["lists"]
+    if not isinstance(lists, dict) or lists.keys() != {a["list_version"] for a in answers}:
+        refuse("lists", "must hold exactly the list versions the answers were asked on")
+    for version, entries in lists.items():
+        if not isinstance(entries, dict):
+            refuse(f"lists.{version}", "must be an object")
+        for entry_id, value in entries.items():
+            sha256(value, f"lists.{version}.{_entry_id(entry_id, 'lists')}")
     return Judgments(
         run_id=matching(document["run_id"], "run_id", RUN_ID),
         candidate_hash=matching(document["candidate_hash"], "candidate_hash", CANDIDATE_HASH),
@@ -138,6 +150,7 @@ def judgments_from_document(document: dict) -> Judgments:
         findings_digest=sha256(document["findings_digest"], "findings_digest"),
         judging_version=sha256(document["judging_version"], "judging_version"),
         answers=answers,
+        lists=lists,
     )
 
 
@@ -145,7 +158,15 @@ def read_judgments(path: Path) -> Judgments:
     return judgments_from_document(
         read_document(
             path,
-            {"run_id", "candidate_hash", "item", "findings_digest", "judging_version", "answers"},
+            {
+                "run_id",
+                "candidate_hash",
+                "item",
+                "findings_digest",
+                "judging_version",
+                "answers",
+                "lists",
+            },
         )
     )
 

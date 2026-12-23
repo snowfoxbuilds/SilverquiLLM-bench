@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from pathlib import Path
 
 import click
 
-from silverquillm.karn.commands import BENCH_ROOT_OPTION, RESULTS_REPO_OPTION
+from silverquillm.karn.commands import (
+    BENCH_ROOT_OPTION,
+    RESULTS_DIR_OPTION,
+    RESULTS_REPO_OPTION,
+    STATE_ROOT_OPTION,
+)
 from silverquillm.karn.definition import KarnError
+from silverquillm.karn.host import DockerHost
+from silverquillm.karn.interruption import terminate_as_interrupt
+
+BUILD = click.Path(exists=True, file_okay=False, path_type=Path)
 
 
 @click.group()
@@ -141,3 +151,105 @@ def reproduce_command(item, test_file, grader_image, bench_root, results_repo):
         raise click.ClickException(str(error)) from None
     for line in reproduction.lines():
         click.echo(line)
+
+
+@review.command("judge")
+@click.option(
+    "--run", "runs", multiple=True, metavar="RUN_ID", help="Run id or prefix; repeatable."
+)
+@click.option("--item", "items", multiple=True, metavar="ID", help="Review Item; repeatable.")
+@click.option("--first-build", required=True, type=BUILD, help="Build output of the first judge.")
+@click.option("--second-build", required=True, type=BUILD, help="Build output of the second judge.")
+@click.option("--decider-build", required=True, type=BUILD, help="Build output of the decider.")
+@click.option(
+    "--budget-seconds",
+    type=click.IntRange(min=1),
+    default=4 * 60 * 60,
+    show_default=True,
+    help="Time limit of one judge container; the answers it gave by then are kept.",
+)
+@BENCH_ROOT_OPTION
+@RESULTS_DIR_OPTION
+@RESULTS_REPO_OPTION
+@STATE_ROOT_OPTION
+def judge_command(
+    runs, items, first_build, second_build, decider_build, budget_seconds, bench_root,
+    results_dir, results_repo, state_root,
+):  # fmt: skip
+    """Match recorded reviews' Findings with the Defect Lists, asking only what is missing.
+
+    Answers go to judgments/ in the results repo, and a claim no entry covers becomes a
+    pending entry, unless the benchmark is Released. Exits 1 while a review still lacks an
+    answer; run it again to ask what is left.
+
+    Only reviews that count in a score are judged: executed (completed or deadline), not
+    excluded, with valid Findings. The others are counted by reason, and naming one with
+    --run is refused.
+    """
+    from .judge_host import JudgeContainers, load_judges
+    from .judging import benchmark_tier, judge_reviews
+    from .judgments import read_judges
+    from .layout import Layout
+
+    def say(message):
+        click.echo(message, err=True)
+
+    builds = {"first": first_build, "second": second_build, "decider": decider_build}
+    host = DockerHost(plugin_cache=Path(state_root).resolve() / "plugins")
+    try:
+        with terminate_as_interrupt():
+            tier = benchmark_tier(bench_root)
+            judging = JudgeContainers(
+                load_judges(read_judges(Layout(results_repo).judges), builds, host=host),
+                state_root=state_root,
+                results_dir=results_dir,
+                results_repo=results_repo,
+                host=host,
+                budget_seconds=budget_seconds,
+                report=say,
+            )
+            report = judge_reviews(
+                results_repo, judging, tier=tier, runs=runs, items=items, report=say
+            )
+    except (KarnError, OSError) as error:
+        raise click.ClickException(str(error)) from None
+    except KeyboardInterrupt:
+        click.echo("judging interrupted; the answers given are kept, run it again", err=True)
+        raise click.exceptions.Exit(130) from None
+    for problem in report.problems:
+        say(problem)
+    for reason, count in sorted(Counter(row.reason for row in report.left_out).items()):
+        click.echo(f"left out {count} reviews: {reason}")
+    for item, entries in sorted(report.opened.items()):
+        click.echo(f"{item}: opened {', '.join(entries)}")
+    for run_id, lacking in sorted(report.incomplete.items()):
+        click.echo(
+            f"incomplete {run_id}: {len(lacking.missing)} answers missing, "
+            f"{len(lacking.unopened)} findings with claims not yet entered"
+        )
+    click.echo(
+        f"{report.answered} answers, {len(report.complete)} reviews fully judged, "
+        f"{len(report.incomplete)} incomplete"
+    )
+    if report.incomplete:
+        raise click.exceptions.Exit(1)
+
+
+@review.command("judge-accuracy")
+@BENCH_ROOT_OPTION
+@RESULTS_REPO_OPTION
+def judge_accuracy_command(bench_root, results_repo):
+    """Compare the judges with the hand-labelled Findings in labels.json, as JSON.
+
+    Accuracy counts only the answers on which the first two judges agree, in each direction.
+    """
+    from .accuracy import measure_accuracy, read_labels
+    from .judging import benchmark_tier
+    from .layout import Layout
+
+    try:
+        labels = read_labels(Layout(results_repo).labels)
+        measured = measure_accuracy(results_repo, labels, benchmark_tier(bench_root))
+    except (KarnError, OSError) as error:
+        raise click.ClickException(str(error)) from None
+    click.echo(json.dumps(measured, indent=2, sort_keys=True))

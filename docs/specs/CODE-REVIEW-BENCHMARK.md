@@ -106,6 +106,7 @@ Everything private is under `reviews/fra-review/` in the Results Repo:
 | `items/<item>/defects.json` | Its Defect List |
 | `judgments/<candidate-hash>/<run-id>.json` | The judges' answers about one review |
 | `judges.json` | The three judges in use |
+| `labels.json` | Findings matched with the Defect Lists by hand, which the judges are measured against |
 
 - A Review Item's id is opaque (`r01`, `p01`), so it says nothing about the implementation in a queue or a Run Record.
 - A Defect List entry keeps its id for good: one that is merged or split stays, naming what replaced it.
@@ -130,6 +131,11 @@ The first direction finds the missed defects and counts each found one once, how
 A defect is reported only when fixing what the Finding describes would fix it, so "copying is broken" reports nothing.
 Where the two judges agree, their answer stands.
 Where they differ, or the two directions contradict each other, a stronger model decides; how often the directions do is a health check on the judges (grilling 2026-12-22).
+The two directions contradict each other when both judges agree within each and the results differ.
+Only a review that counts in a score is judged: it executed, no exclusion names it, and its Findings are valid.
+A Finding that was judged before an entry existed is asked about again only when a judge says it reports that entry, or when an entry it covered was merged, split or reworded.
+A judge is shown what was claimed and nothing else: no entry's status, ruling or evidence, and nothing about the review's author.
+Each question is asked in a session of its own, with every tool its CLI can turn off turned off, and an answer that breaks the format or names something the judge was not shown is refused and asked for again.
 The judges run on the same subscription logins as other runs (grilling 2026-12-22).
 Their answers are kept beside the Run Record as Regrades are, and the Findings in the record never change.
 
@@ -172,6 +178,9 @@ What each event does to an entry (grilling 2026-12-22):
 - One comparison never mixes judge versions.
 - Once the Defect Lists are locked, a claim that no entry covers opens none: it stays in that review's judge answers, which name the version of the list they were made on, and counts as pending there.
 - Reviews judged at the same time may each open a pending entry for one claim; the entries are merged when either is adjudicated.
+  `silverquillm review judge` makes this rare: it opens entries for one review of an item at a time, then asks the item's other reviews about them first.
+- An entry others were merged into is shown to the judges with their wording beside its own.
+- Rulings, merges and splits are edits to the Defect List file, which `silverquillm review check` validates.
 - Judge answers name the version of the Defect List they were made on, and an answer made on an older one is brought up to date before a score is derived.
 - A judge call that fails is retried; until it succeeds the review has no Review Counts, never zeros.
 
