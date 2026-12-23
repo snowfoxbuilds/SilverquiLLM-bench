@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,7 +24,13 @@ from silverquillm.karn.grader import GraderError, NodeOutcome, SuiteOutcome
 from silverquillm.karn.workspace_archive import ArchiveRefused, content_digest
 from silverquillm.net_card_score import benchmark_scoring_data, benchmark_scoring_targets
 from silverquillm.review import staging
-from silverquillm.review.findings import validate_findings
+from silverquillm.review.documents import MAX_TEXT
+from silverquillm.review.findings import (
+    MAX_CARDS,
+    MAX_FINDINGS,
+    MAX_FINDINGS_BYTES,
+    validate_findings,
+)
 from silverquillm.review.items import (
     PytestResults,
     ReviewItem,
@@ -163,16 +171,25 @@ def test_nothing_in_the_repository_names_the_author_or_the_archive(staged):
     assert b"sq-review" not in left and b"/records" not in left
 
 
-@pytest.mark.parametrize("edited", [True, False])
-def test_the_authors_instructions_stay_below_the_reviewers_directory(staged, monkeypatch, edited):
-    if not edited:
-        original = staging._omit
+@pytest.fixture
+def edit(monkeypatch):
+    """Edit the item's two trees before they are staged: ``edit(lambda before, after: ...)``."""
+    original = staging._omit
 
-        def keep_the_instructions(before, after, omitted):
+    def install(change):
+        def omit(before, after, omitted):
             original(before, after, omitted)
-            shutil.copyfile(before / "AGENTS.md", after / "AGENTS.md")
+            change(before, after)
 
-        monkeypatch.setattr(staging, "_omit", keep_the_instructions)
+        monkeypatch.setattr(staging, "_omit", omit)
+
+    return install
+
+
+@pytest.mark.parametrize("edited", [True, False])
+def test_the_authors_instructions_stay_below_the_reviewers_directory(staged, edit, edited):
+    if not edited:
+        edit(lambda before, after: shutil.copyfile(before / "AGENTS.md", after / "AGENTS.md"))
     staged.stage()
     assert sorted(p.name for p in staged.path.iterdir()) == ["implementation", "test-results"]
     assert not any((staged.path / name).exists() for name in INSTRUCTIONS)
@@ -181,10 +198,68 @@ def test_the_authors_instructions_stay_below_the_reviewers_directory(staged, mon
     assert ("+Implement the cards. Edited by the author." in diff) is edited
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda before, after: (before / "engine/old.py").write_text("value = 5\n"),
+        lambda before, after: (after / "engine/card.py").chmod(0o755),
+    ],
+    ids=["a deleted file's content", "a file mode"],
+)
+def test_a_different_diff_with_the_same_final_files_has_another_digest(
+    staged, edit, tmp_path, change
+):
+    _, first = staged.stage()
+    edit(change)
+    _, second = staged.stage("again")
+    assert content_digest(staged.path) == content_digest(tmp_path / "again")
+    assert first["workspace_digest"] != second["workspace_digest"]
+
+
+def test_other_test_results_give_another_digest(staged):
+    _, first = staged.stage()
+    path = Layout(staged.repo).test_results("r01")
+    path.unlink()
+    write_test_results(path, PytestResults(RESULTS.grader_image_id, RESULTS.before, RESULTS.before))
+    _, second = staged.stage("again")
+    assert first["change_commit"] == second["change_commit"]
+    assert first["workspace_digest"] != second["workspace_digest"]
+
+
+SPEC = "cards/fdn/fdn_1/card_spec.json"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda before, after: (after / SPEC).unlink(),
+        lambda before, after: (after / SPEC).write_text('{"collector_number":"9","name":"Other"}'),
+    ],
+    ids=["removed", "renumbered"],
+)
+def test_the_assignment_comes_from_the_code_the_author_started_from(staged, edit, change):
+    unedited, _ = staged.stage("unedited")
+    edit(change)
+    prompt, _ = staged.stage()
+    assert prompt == unedited and "- `cards/fdn/fdn_1`" in prompt
+    code = staged.path / "implementation"
+    assert git(code, "diff", "--name-only", "HEAD~1", "HEAD", "--", SPEC).strip() == SPEC
+    assert '"collector_number":"1"' in git(code, "show", "HEAD~1:" + SPEC)
+
+
+def test_a_failed_staging_leaves_nothing_and_can_be_retried(staged, monkeypatch):
+    with monkeypatch.context() as broken:
+        broken.setattr(staging, "TEST_RESULTS_PAGE", "implementation/results.md")
+        with pytest.raises(FileExistsError):
+            staged.stage()
+    assert not staged.path.exists()
+    staged.stage()
+
+
 def test_staging_twice_gives_the_same_input(staged, tmp_path):
     first, second = staged.stage(), staged.stage("again")
     assert first == second
-    assert first[1]["workspace_digest"] == content_digest(tmp_path / "again")
+    assert content_digest(staged.path) == content_digest(tmp_path / "again")
     assert first[1]["review_item"] == "r01" and first[1]["id"] == "fra-review"
     assert first[1]["cards"] == ["1"] and first[1]["target_set"] == "fdn"
 
@@ -198,6 +273,18 @@ def test_the_prompts_example_is_a_valid_findings_file():
     prompt = (REPO / "benchmarks/fra-review/prompt.md").read_text()
     example = prompt.split("```json\n")[1].split("```")[0]
     assert len(validate_findings(json.loads(example))) == 1
+
+
+def test_the_prompt_states_every_limit_the_findings_file_is_read_with():
+    prompt = (REPO / "benchmarks/fra-review/prompt.md").read_text()
+    assert MAX_FINDINGS_BYTES % 2**20 == 0
+    for limit in (
+        f"{MAX_FINDINGS_BYTES // 2**20} MiB for the file",
+        f"{MAX_FINDINGS} findings",
+        f"{MAX_CARDS} cards in a finding",
+        f"{MAX_TEXT:,} characters in each text",
+    ):
+        assert limit in prompt
 
 
 @pytest.mark.parametrize("omitted", ["engine/card.py", "tasks", "tasks/absent.md", "AGENTS.md"])
@@ -292,6 +379,56 @@ def test_the_frozen_results_come_from_the_trees_a_reviewer_sees_and_are_written_
     assert read_test_results(path) == written
 
 
+def test_of_two_freezes_at_once_one_wins_and_the_other_is_refused(staged):
+    path = Layout(staged.repo).test_results("r01")
+    path.unlink()
+    both = threading.Barrier(2, timeout=60)
+
+    def freeze(image):
+        grader = Grader()
+        grader.image_id = "sha256:" + image * 64
+
+        def choose(record):
+            both.wait()  # Each is past the early check before either writes.
+            return grader
+
+        try:
+            return freeze_test_results(staged.bench, staged.repo, "r01", choose)
+        except KarnError as error:
+            return str(error)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ended = list(pool.map(freeze, "cd"))
+    [winner] = [result for result in ended if isinstance(result, PytestResults)]
+    assert [r for r in ended if isinstance(r, str)] == ["review_test_results_exist:r01"]
+    assert read_test_results(path) == winner
+    assert sorted(p.name for p in path.parent.iterdir()) == ["item.json", "test-results.json"]
+
+
+def test_frozen_results_keep_their_bytes_when_written_again(staged):
+    path = Layout(staged.repo).test_results("r01")
+    before = path.read_bytes()
+    with pytest.raises(FileExistsError):
+        write_test_results(path, PytestResults("sha256:" + "e" * 64, RESULTS.after, RESULTS.after))
+    assert path.read_bytes() == before
+    assert sorted(p.name for p in path.parent.iterdir()) == ["item.json", "test-results.json"]
+
+
+def test_a_failed_freeze_writes_nothing_and_can_be_retried(staged):
+    path = Layout(staged.repo).test_results("r01")
+    path.unlink()
+
+    class Broken(Grader):
+        def run_workspace_tests(self, workspace):
+            raise GraderError("tests_incomplete:timeout")
+
+    with pytest.raises(GraderError):
+        freeze_test_results(staged.bench, staged.repo, "r01", lambda record: Broken())
+    assert [p.name for p in path.parent.iterdir()] == ["item.json"]
+    freeze_test_results(staged.bench, staged.repo, "r01", lambda record: Grader())
+    assert path.is_file()
+
+
 @pytest.fixture
 def oracle(staged):
     root = staged.bench_root / "benchmarks/example/data/test_oracle_workspace/engine"
@@ -337,7 +474,7 @@ def test_the_stage_command_prints_the_digest_a_campaign_needs(staged, tmp_path):
                  str(staged.bench_root), "--results-repo", str(staged.repo)]  # fmt: skip
     done = CliRunner().invoke(main, arguments)
     assert done.exit_code == 0, done.output
-    assert json.loads(done.output)["workspace_digest"] == content_digest(tmp_path / "out")
+    assert json.loads(done.output) == staged.stage()[1]
     again = CliRunner().invoke(main, arguments)
     assert again.exit_code == 1 and "review_destination_exists" in again.output
 

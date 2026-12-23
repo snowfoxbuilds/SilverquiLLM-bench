@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from collections.abc import Iterator
@@ -30,7 +31,7 @@ from silverquillm.karn.benchmark import (
 )
 from silverquillm.karn.definition import KarnError, canonical, digest, inside
 from silverquillm.karn.records import KarnRunRecord, read_record
-from silverquillm.karn.workspace_archive import Scratch, content_digest, materialize
+from silverquillm.karn.workspace_archive import Scratch, materialize
 from silverquillm.results_repo import RESULTS_DIRNAME, InvalidRunRecordError
 
 from .findings import FINDINGS_FILE
@@ -200,25 +201,31 @@ def stage_review(
     if not results_file.is_file():
         raise KarnError("review_item_has_no_test_results:" + item_id)
     results = read_test_results(results_file)
+    results_page = render_test_results(results).encode()
     destination = Path(destination).absolute()
-    repository = destination / IMPLEMENTATION
     with rebuilt_change(benchmark, results_repo, item_id) as change:
+        # From the baseline: the author's change must not decide what they were asked to do.
+        assigned = selected_directories(benchmark.reviewed, change.before)
         try:
             destination.mkdir(mode=0o700, parents=True, exist_ok=False)
         except FileExistsError:
             raise KarnError("review_destination_exists") from None
-        before, after = _commit(change, repository)
-    page = destination / TEST_RESULTS_PAGE
-    page.parent.mkdir()
-    page.write_text(render_test_results(results))
-    cards = "\n".join(
-        f"- `{path}`" for path in selected_directories(benchmark.reviewed, repository)
-    )
+        try:
+            before, after = _commit(change, destination / IMPLEMENTATION)
+            page = destination / TEST_RESULTS_PAGE
+            page.parent.mkdir()
+            page.write_bytes(results_page)
+        except BaseException:
+            shutil.rmtree(destination, ignore_errors=True)
+            raise
+    cards = "\n".join(f"- `{path}`" for path in assigned)
     prompt = benchmark.prompt_template.replace(CARDS_FIELD, cards).replace(FINDINGS_FIELD, findings)
     return prompt, {
         **benchmark.identity,
         "review_item": item_id,
-        "workspace_digest": content_digest(destination),
+        # The commits stand for the whole diff, deletions and file modes included, which a
+        # digest of the files on disk would miss.
+        "workspace_digest": digest(canonical([before, after, digest(results_page)])),
         "baseline_commit": before,
         "change_commit": after,
         "prompt_digest": digest(prompt.encode()),

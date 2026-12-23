@@ -50,6 +50,7 @@ All are completed fra-hard-v2 runs on its locked Workspace, picked by hand (gril
 One Benchmark Run is one review of one Review Item, in its own container and session, so a reviewer never compares several implementations of the same cards (grilling 2026-12-22).
 A candidate reviews every Review Item of the Review Set the same number of times, five to start with (grilling 2026-12-22).
 Each Review Item is a Workspace of its own, so a candidate's reviews of it form their own Campaign, and a Study joins the Campaigns of the Review Set.
+The workspace digest a Campaign is keyed on covers the two commits, and so the whole change with its deletions and file modes, and the test results page.
 Existing Benchmark Candidates review unchanged; only the task prompt differs.
 The time limit is set from pilot timings, and subagent use stays a Run Attribute (grilling 2026-12-22).
 

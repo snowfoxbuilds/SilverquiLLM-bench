@@ -13,6 +13,7 @@ The cards the change implements, as directories in `implementation/`:
 - The repository has two commits: the code the author started from, and their change on top. In `implementation/`, `git show --stat HEAD` lists the changed files, `git diff HEAD~1 HEAD` shows the change, and `git show HEAD~1:<path>` shows a file as it was before. The files on disk are the code after the change.
 - `card_spec.json` in each card's directory defines the card.
 - `RULEBOOK.txt` in `implementation/` holds the Comprehensive Rules. They decide what correct behavior is.
+- The card definitions and rules that count are the ones in the first commit. Where the change edited, moved or removed a `card_spec.json` or `RULEBOOK.txt`, read the original with `git show HEAD~1:<path>`. Such an edit is itself part of what you review.
 - `test-results/results.md` holds the results of the repository's own test suite before and after the change, the author's tests included. The code before the change already failed some tests.
 
 # How to work
@@ -27,7 +28,7 @@ Report every defect that meets both rules:
 1. **One defect is one root cause.** Whatever a single fix would clear is one defect, however many symptoms it has or tests it fails. Use one finding for each.
 2. **A defect can be demonstrated.** There must be a two-player game, using only cards that exist in `implementation/`, that goes wrong under `RULEBOOK.txt`.
 
-A defect counts when it makes one of the listed cards misbehave, or when the change breaks a card or engine behavior that worked before. The code before the change has defects of its own: one of those counts only when it makes a listed card misbehave.
+A defect counts when it makes one of the listed cards misbehave, or when the change breaks a card or engine behavior that worked before. The code before the change has defects of its own. Report one only when it makes a listed card misbehave: some of those count, and the rest neither help nor hurt the review.
 
 Do not report style, naming, performance, missing tests, documentation, multiplayer games, or problems that need a card `implementation/` does not have.
 
@@ -61,4 +62,4 @@ Write one JSON file to `{{FINDINGS_PATH}}`, which is outside the Workspace and w
 - `cause`: why the code does that.
 - `rule`: the rule number that settles it. This key is optional.
 
-Every other key is required, and no further keys are allowed: a file with an extra key, a missing key or invalid JSON fails the whole review. Each text is at most 8,000 characters, and there are at most 200 findings. If you find no defect, write `{"findings": []}`, which is a valid review.
+Every other key is required, and no further keys are allowed: a file with an extra key, a missing key or invalid JSON fails the whole review. The limits are 1 MiB for the file, 200 findings, 50 cards in a finding and 8,000 characters in each text; a file over any of them fails the review too. If you find no defect, write `{"findings": []}`, which is a valid review.

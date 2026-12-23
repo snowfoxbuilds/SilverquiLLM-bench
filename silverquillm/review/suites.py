@@ -62,7 +62,11 @@ def freeze_test_results(
         before = _run(runner.run_workspace_tests(change.before))
         after = _run(runner.run_workspace_tests(change.after))
     results = PytestResults(runner.image_id, before, after)
-    write_test_results(path, results)
+    try:
+        write_test_results(path, results)
+    except FileExistsError:
+        # Another freeze finished while this one ran.
+        raise KarnError("review_test_results_exist:" + item_id) from None
     return results
 
 

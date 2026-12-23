@@ -121,8 +121,9 @@ def reproduce_command(item, test_file, grader_image, bench_root, results_repo):
 
     TEST_FILE is written against the reviewed benchmark's Test Interface, and imports a card
     as cards.<set>.<card>.card_impl. Prints each test's three outcomes, for an entry's
-    evidence. A card the change implements is a stub in the baseline, so a test of it always
-    fails there; for any other card the baseline tells an inherited defect from a new one. A tree on which the tests do not finish settles nothing, and no Defect List is
+    evidence. A card the change implements is only a stub in the baseline: a failure there does
+    not show an inherited defect, and a test can also pass on a stub. For any other card the
+    baseline tells an inherited defect from a new one. A tree on which the tests do not finish settles nothing, and no Defect List is
     changed.
     """
     from .staging import load_review_benchmark

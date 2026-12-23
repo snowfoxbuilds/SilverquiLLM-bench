@@ -6,8 +6,11 @@ from the message alone. Quoted values are bounded and escaped: some come from a 
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import re
+import tempfile
 from collections.abc import Callable, Collection
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -140,9 +143,28 @@ def read_document(path: Path, required: Collection[str]) -> dict:
 
 def write_document(path: Path, document: dict) -> None:
     """Write *document* atomically, one value a line, so a change to it reads as a diff."""
+    _write_atomically(path, _payload(path, document), prefix=".review-")
+    # The temporary file is private to its writer; a repository file is not.
+    path.chmod(0o644)
+
+
+def write_new_document(path: Path, document: dict) -> None:
+    """Write *document* as ``write_document`` does, but never over an existing file, even one
+    another writer publishes meanwhile: that is a ``FileExistsError``."""
+    payload = _payload(path, document)
+    descriptor, temporary = tempfile.mkstemp(prefix=".review-", suffix=".json", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+        os.chmod(temporary, 0o644)
+        os.link(temporary, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+
+
+def _payload(path: Path, document: dict) -> str:
     canonical(document)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(document, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False)
-    _write_atomically(path, payload + "\n", prefix=".review-")
-    # The temporary file is private to its writer; a repository file is not.
-    path.chmod(0o644)
+    return payload + "\n"
