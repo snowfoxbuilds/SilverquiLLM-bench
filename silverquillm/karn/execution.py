@@ -406,7 +406,7 @@ def run_benchmark(
     is released once the run's server is confirmed stopped.
 
     With ``review_item`` the run is a review of that Review Item: nothing is graded, so it
-    needs no grader and probes no Python, and its record carries Findings instead of scores.
+    needs no grader and none of its Python probes, and its record carries Findings instead of scores.
     """
     check_review_item(benchmark_id, review_item)
     candidate = load_candidate(
