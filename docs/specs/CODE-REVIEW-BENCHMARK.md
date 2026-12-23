@@ -54,7 +54,7 @@ Existing Benchmark Candidates review unchanged; only the task prompt differs.
 The time limit is set from pilot timings, and subagent use stays a Run Attribute (grilling 2026-12-22).
 
 The reviewer sees the change, the Card Specs and `RULEBOOK.txt`, with the implementer's own tests and the results of running them, as a pull request shows its CI results (grilling 2026-12-22).
-The results are the Workspace's whole `pytest` run before and after the change, so that new failures stand out from the inherited ones: the untouched fra-hard-v2 Workspace already fails 30 of its 1,739 staged tests.
+The results are the Workspace's whole `pytest` run before and after the change, so that new failures stand out from the inherited ones: the untouched fra-hard-v2 Workspace already fails 26 of its 1,739 staged tests.
 They are produced once per Review Item in the network-less grader and never change afterwards.
 Planning notes, progress logs and anything naming the implementer's model are stripped.
 It never sees Audited Tests, grades or the Test Oracle Workspace.
