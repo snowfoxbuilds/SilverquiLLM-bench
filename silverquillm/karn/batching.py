@@ -273,6 +273,7 @@ def read_state(path: Path, batch_id: str) -> dict | None:
 # The queue ledger: every Batch the scheduler has seen in this directory, in queue order. It is
 # not a ``*.json`` file in ``state/`` so that no Batch id can collide with it.
 LEDGER_FILENAME = "queue.json"
+STATE_TEMP_PREFIX = ".karn-state-"
 
 
 def read_ledger(directory: Path) -> list[dict] | None:
@@ -664,8 +665,14 @@ class KarnScheduler:
         mark_broken_launch_groups(state)
         path.parent.mkdir(parents=True, exist_ok=True)
         _write_atomically(
-            path, json.dumps(state, sort_keys=True, indent=2) + "\n", prefix=".karn-state-"
+            path, json.dumps(state, sort_keys=True, indent=2) + "\n", prefix=STATE_TEMP_PREFIX
         )
+
+    def _state_paths(self) -> list[Path]:
+        """Every Batch's state file. A temporary one a crash left is no Batch's; it is left in
+        place, since it may hold what the crash kept from being saved."""
+        paths = (self.directory / "state").glob("*.json")
+        return sorted(path for path in paths if not path.name.startswith(STATE_TEMP_PREFIX))
 
     def _save_ledger(self, entries: list[dict]) -> None:
         _write_atomically(
@@ -678,7 +685,7 @@ class KarnScheduler:
         """Write a Batch's empty state, never replacing a state file that appeared meanwhile."""
         state = {"schema_version": 2, "batch": batch_id, "runs": []}
         state_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=".karn-state-", suffix=".tmp", dir=state_path.parent)
+        fd, tmp = tempfile.mkstemp(prefix=STATE_TEMP_PREFIX, suffix=".tmp", dir=state_path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(json.dumps(state, sort_keys=True, indent=2) + "\n")
@@ -712,7 +719,7 @@ class KarnScheduler:
         changed = entries is None
         if entries is None:
             names = {path.stem for path in self.directory.glob("*.toml")}
-            names |= {path.stem for path in state_dir.glob("*.json")}
+            names |= {path.stem for path in self._state_paths()}
             entries = [
                 {
                     "batch": name,
@@ -955,7 +962,7 @@ class KarnScheduler:
         from .recovery import LoginSettlementPendingError, RunNeverLaunchedError
 
         states = {}
-        for state_path in sorted((self.directory / "state").glob("*.json")):
+        for state_path in self._state_paths():
             try:
                 header = json.loads(state_path.read_text())
             except (OSError, ValueError):
@@ -1184,7 +1191,13 @@ class KarnScheduler:
                             # Too few slots to ever start: dispatch it again to be refused.
                             claimable, plan = True, None
                     else:
-                        claimable = pool.has_claimable_slot(model=models, slots=slots)
+                        # Admission refuses a slot an entry queued earlier could take, so a
+                        # Launch Group keeping one would have this entry tried on every poll.
+                        # The other pools cannot: what frees them frees every waiting entry.
+                        claimable = any(
+                            not queued_first(name, plugin, f"{plugin}/{slot}")
+                            for slot in pool.claimable_slots(model=models, slots=slots)
+                        )
                 if not claimable:
                     continue
                 if at_idle:

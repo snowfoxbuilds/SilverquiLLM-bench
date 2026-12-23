@@ -353,6 +353,20 @@ def test_a_crash_s_temporary_ledger_files_are_removed(tmp_path):
     assert not stale.exists() and read_ledger(directory)
 
 
+@pytest.mark.parametrize("recorded", [True, False], ids=["ledger", "no_ledger"])
+def test_a_crash_s_temporary_state_file_is_no_batch_and_stops_nothing(tmp_path, recorded):
+    directory = tmp_path / "batches"
+    write_batch(directory, "a", ["a1"])
+    write_state(directory, "a")
+    if recorded:
+        write_ledger(directory, ("a", True))
+    stale = directory / "state" / ".karn-state-abcd1234.json"
+    stale.write_text("")
+    assert make_scheduler(tmp_path, directory, []).run_until_idle() == 1
+    assert [entry["batch"] for entry in read_ledger(directory)] == ["a"]
+    assert stale.exists()
+
+
 def test_a_replay_flag_for_a_new_batch_is_spent_by_its_automatic_start(tmp_path):
     directory = tmp_path / "batches"
     write_ledger(directory)

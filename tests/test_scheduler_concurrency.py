@@ -132,7 +132,7 @@ def _execute(**kwargs):
         kwargs["on_launch"]()
         assert any(
             row["run_id"] == kwargs["run_id"]
-            for path in (kwargs["build_output"] / "state").glob("*.json")
+            for path in (kwargs["build_output"] / "state").glob("[!.]*.json")
             for row in json.loads(path.read_text())["runs"]
         )
         # A spawned worker must not inherit the scheduler's flock descriptor.
@@ -2132,6 +2132,36 @@ def test_a_group_waiting_for_places_reserves_only_slots_its_members_could_use(tm
         _wait_file(state / "count")
     assert (state / "opus-single.started").read_text() == f"{CLAUDE}/slot-1"
     assert _rows(directory) == []
+
+
+def test_an_entry_behind_a_groups_reservation_is_not_tried_until_it_ends(tmp_path):
+    # The keeper and an outside run take two of three places, so the pair waits for room and
+    # keeps both slots.
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    (state / "max-live-runs").write_text("3")
+    (state / "containers").write_text("1")
+    _declare(directory, {"left": OPUS, "right": OPUS})
+    _keeper(directory, state, batch="a")
+    _batch(directory, ["left", "right"], batch="b", groups=["pair", "pair"])
+    with _running(directory, state):
+        _wait_file(state / "keeper.started")
+        _batch(directory, ["later"], batch="c")
+        _wait_file(state / "later.attempts")
+        # Many polls, each of which finds both slots free.
+        time.sleep(1.5)
+        assert _attempts(state, "later") == 1
+        (state / "containers").write_text("0")
+        _wait_file(state / "left.started")
+        _wait_file(state / "right.started")
+        (state / "left.release").touch()
+        # The place it leaves is the later entry's.
+        _wait_file(state / "later.started")
+        assert _attempts(state, "later") == 2
+        for name in ("right", "later", "keeper"):
+            (state / (name + ".release")).touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "4"
 
 
 def test_a_mixed_model_group_keeps_its_claim_and_starts_when_places_return(tmp_path):
