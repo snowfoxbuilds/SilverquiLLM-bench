@@ -9,6 +9,8 @@ from pathlib import Path
 from .documents import CANDIDATE_HASH, RUN_ID, matching
 
 BENCHMARK_ID = "fra-review"
+#: The benchmark whose finished runs are the Review Items.
+REVIEWED_BENCHMARK = "fra-hard-v2"
 # Opaque, so an id seen in a queue or a record tells nothing about the implementation.
 ITEM_ID = re.compile(r"[rp][0-9]{2}")
 ROLES = {"r": "scored", "p": "practice"}

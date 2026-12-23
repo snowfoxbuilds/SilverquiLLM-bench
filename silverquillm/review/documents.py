@@ -142,10 +142,11 @@ def read_document(path: Path, required: Collection[str]) -> dict:
 
 
 def write_document(path: Path, document: dict) -> None:
-    """Write *document* atomically, one value a line, so a change to it reads as a diff."""
+    """Write *document* atomically, one value a line, so a change to it reads as a diff.
+
+    The file stays readable by its owner alone: these are the benchmark's hidden answers.
+    """
     _write_atomically(path, _payload(path, document), prefix=".review-")
-    # The temporary file is private to its writer; a repository file is not.
-    path.chmod(0o644)
 
 
 def write_new_document(path: Path, document: dict) -> None:
@@ -156,7 +157,6 @@ def write_new_document(path: Path, document: dict) -> None:
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             stream.write(payload)
-        os.chmod(temporary, 0o644)
         os.link(temporary, path)
     finally:
         with contextlib.suppress(OSError):
@@ -164,7 +164,11 @@ def write_new_document(path: Path, document: dict) -> None:
 
 
 def _payload(path: Path, document: dict) -> str:
+    """The text of *document*, refused when its own reader would refuse it as too large."""
     canonical(document)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(document, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False)
-    return payload + "\n"
+    payload += "\n"
+    if len(payload.encode()) > MAX_FILE_BYTES:
+        refuse("", f"would be larger than {MAX_FILE_BYTES} bytes")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return payload

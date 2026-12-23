@@ -15,6 +15,7 @@ from pathlib import Path
 from silverquillm.karn.definition import canonical, digest
 
 from .documents import (
+    CANDIDATE_HASH,
     FORMAT_VERSION,
     RUN_ID,
     boolean,
@@ -71,9 +72,10 @@ def _evidence(value: object, where: str) -> dict:
 
 
 def _origin(value: object, where: str) -> dict:
-    origin = fields(value, where, {"kind"}, {"run_id", "finding"})
+    origin = fields(value, where, {"kind"}, {"candidate_hash", "run_id", "finding"})
     if one_of(origin["kind"], where + ".kind", ("audited_tests", "finding")) == "finding":
-        fields(origin, where, {"kind", "run_id", "finding"})
+        fields(origin, where, {"kind", "candidate_hash", "run_id", "finding"})
+        matching(origin["candidate_hash"], where + ".candidate_hash", CANDIDATE_HASH)
         matching(origin["run_id"], where + ".run_id", RUN_ID)
         integer(origin["finding"], where + ".finding")
     else:

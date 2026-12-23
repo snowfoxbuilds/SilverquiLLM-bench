@@ -65,7 +65,8 @@ The bench does not create a production issue claim or acquire authority to publi
 
 ### Implementation-only runs
 
-A Benchmark Run in the new integration asks the candidate to implement the benchmark's problem set in its Workspace (grilling 2026-09-26).
+The code review benchmark is the one exception: its runs ask for a review of a finished implementation and never for code ([Code Review Benchmark](CODE-REVIEW-BENCHMARK.md)).
+Every other Benchmark Run in the new integration asks the candidate to implement the benchmark's problem set in its Workspace (grilling 2026-09-26).
 The candidate need not produce a PR title, PR description, Decisions Section, commit message, or structured Implementer proposal.
 Missing PR metadata is not a contract failure.
 The bench imposes no production test, documentation, or lint workflow gate before accepting the implementation for evaluation.
@@ -87,6 +88,7 @@ Before launch the bench reads the version of `python3` on the candidate image's 
 A candidate without `python3`, or older than 3.13 (the floor SilverquiLLM itself requires), is refused as `candidate_python_unsupported`; a supported version without a built grader is refused as `grader_image_unavailable`.
 The Run Record states the candidate's Python version, and SilverquiLLM's tests run on every minor version that has a grader.
 The grader also runs two suites that are shown or compared and never scored: a Workspace's own whole `pytest` run, and one host-supplied test file with only the host's Test Interface beside it (grilling 2026-12-22).
+The Workspace's run uses the grader's own pytest, without pytest-timeout, so a per-test timeout in the Workspace's configuration does not apply and only the whole suite has a deadline.
 A suite that is cut short, leaves out a test it collected, or runs nothing is an error, never a partial result.
 Nothing is mounted writable: the result returns as one size-capped, framed line on the container's stdout and is untrusted data, accepted only in the exact evaluation shape with bounded counts; a timeout, failure, oversized or rejected output records absent grades with the reason.
 Each Run Record states its grading isolation and grader image ID.
@@ -208,8 +210,9 @@ Claude Code can put usage-limit text into the model's context near or past a usa
 The measurements also record, as `executed_code`, which code the run's shell tool calls executed, so an analysis can tell whether a reviewer kept to reading ([Code Review Benchmark](CODE-REVIEW-BENCHMARK.md)).
 Each command is classified from the harvested transcripts as it was written, and only counts per kind are kept, never its text.
 Reading tools (`cat`, `grep`, `sed`, `git diff`) never count; inline Python and the inline programs of other interpreters may only process text, so they have kinds of their own and the analysis decides which kinds matter.
-The counts are a lower bound when a transcript went unread or a command could not be read, and an interpreter hidden inside another program's arguments is not seen.
-Codex offers some models only a JavaScript tool that calls the shell, and its journal keeps the script alone, so the commands are read out of the script.
+The reader never guesses: a call that is not plainly readable is counted as unparsed, beside the kinds that are known.
+The counts are a lower bound when a transcript went unread or a call was unparsed, and an interpreter hidden inside another program's arguments is not seen.
+Codex offers some models only a JavaScript tool that calls the shell, and its journal keeps the script alone, so the commands are read out of the script: only a literal, or a constant bound once to one, given directly to a shell call counts, and a call that computes its command is unparsed.
 It is recorded for every run and is never an exclusion or a completeness reason for cost.
 
 The integration qualifies response, tool-call, and usage capture against the pinned native CLI.

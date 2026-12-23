@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 from .executed_code import (
     CODEX_SCRIPT_TOOL,
     CODEX_TOOLS,
-    codex_tool_kinds,
+    codex_tool_fields,
     executed_code_value,
 )
 from .pricing import MODEL_PRICES, ModelPrice, price_requests, price_table_metadata, total_breakdown
@@ -279,14 +279,13 @@ def normalize_rollout(lines: Iterable[str]) -> tuple[list[dict[str, Any]], list[
                     or thread_id
                 )
                 # Only which kinds of code the command runs, never the command.
-                kinds = codex_tool_kinds(payload)
                 emit(
                     "tool_call",
                     "tool:" + (origin or "unknown") + ":" + call,
                     timestamp,
                     call_id=call,
                     tool_name=_label(payload.get("name")) or payload["type"],
-                    **({} if kinds is None else {"executed_code": kinds}),
+                    **codex_tool_fields(payload),
                 )
             else:
                 problems.append("native_tool_identity_missing")
@@ -486,7 +485,8 @@ def summarize_events(
         ),
     )
     measurements["executed_code"] = derive_executed_code(
-        [e for e in rows if e["kind"] == "tool_call" and e.get("tool_name") in CODEX_TOOLS],
+        rows,
+        CODEX_TOOLS,
         [
             *(reason for reason in reasons if reason in _TOOL_CALL_REASONS),
             *_unjournaled_tool_calls(rows),
@@ -498,16 +498,23 @@ def summarize_events(
 
 def _unjournaled_tool_calls(rows: list[dict[str, Any]]) -> list[str]:
     """Why the journals miss a tool call the telemetry saw. A code-mode script's nested calls
-    are never journaled, only the script; Codex reports them as ``exec-<uuid>``."""
+    are never journaled, only the script; Codex reports them as ``exec-<uuid>``.
+
+    A nested shell call is accounted for by a script of its thread that makes one. How many
+    there are proves nothing: a call written once in a loop runs, and is reported, many
+    times, so an excess over the script's own calls is no gap."""
     native = [e for e in rows if e["kind"] == "tool_call"]
     calls = {e["call_id"] for e in native}
-    scripted = {e["thread_id"] for e in native if e.get("tool_name") == CODEX_SCRIPT_TOOL}
+    scripts = [e for e in native if e.get("tool_name") == CODEX_SCRIPT_TOOL]
+    scripted = {e["thread_id"] for e in scripts}
+    calling_shell = {e["thread_id"] for e in scripts if e.get("nested_shell")}
     for event in rows:
         if event["kind"] not in ("codex.tool_decision", "codex.tool_result"):
             continue
-        call = event["attributes"].get("call_id")
-        nested = event.get("thread_id") in scripted and str(call).startswith("exec-")
-        if call and call not in calls and not nested:
+        call, tool = (event["attributes"].get(key) for key in ("call_id", "tool_name"))
+        shell = tool is None or tool in CODEX_TOOLS
+        accounted = event.get("thread_id") in (calling_shell if shell else scripted)
+        if call and call not in calls and not (call.startswith("exec-") and accounted):
             return ["otel_tool_call_without_transcript"]
     return []
 
@@ -596,13 +603,18 @@ def derive_subagents(requests: list[dict[str, Any]], threads, efforts=None) -> d
 
 
 def derive_executed_code(
-    tool_calls: list[dict[str, Any]], reasons: Iterable[str], *, present: bool
+    rows: list[dict[str, Any]], shell_tools: set[str], reasons: Iterable[str], *, present: bool
 ) -> dict[str, Any]:
     """What code the run's shell tool calls executed, as counts per kind (executed_code.py).
 
     An observation for analysis, never a reason against the run or its cost; the counts are a
     lower bound when a transcript or a command went unread."""
-    value, unread = executed_code_value(tool_calls)
+    # A call without a usable name has a fallback one, but is marked unread all the same.
+    value, unread = executed_code_value(
+        e
+        for e in rows
+        if e["kind"] == "tool_call" and ("executed_code" in e or e.get("tool_name") in shell_tools)
+    )
     return _measurement(value, [*reasons, *unread], present=present)
 
 
