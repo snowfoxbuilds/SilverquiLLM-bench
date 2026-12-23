@@ -131,21 +131,31 @@ The first direction finds the missed defects and counts each found one once, how
 A defect is reported only when fixing what the Finding describes would fix it, so "copying is broken" reports nothing.
 Where the two judges agree, their answer stands.
 Where they differ, or the two directions contradict each other, a stronger model decides; how often the directions do is a health check on the judges (grilling 2026-12-22).
-About a Finding, the judges differ when they match it to different entries or find a different number of separate claims in it.
-Whenever both find a separate claim, the stronger model answers for that Finding as well, though nothing shows that they differ: the claims are texts of their own wording, and code cannot tell whether two of them mean the same.
-Its answer then stands for the whole Finding, so a pending entry is in its words, and the disagreement statistics leave these Findings out.
-The two directions contradict each other when the judges agree on a defect and the answers that stand for the Findings say otherwise.
+It decides about a Finding, by answering the second direction's question, and that one answer then says both which entries the Finding reports and which of its claims are separate.
+Every Finding therefore ends with at least one matched entry or one separate claim, all from one answer: taken from two answers, one fault could count twice, or a claim could vanish when its only match was rejected.
+An entry is reported when the answer that stands for some Finding matches it.
+
+About a Finding, the stronger model is asked when:
+
+- the judges match it to different entries or find a different number of separate claims in it;
+- both find a separate claim, though nothing shows that they differ: the claims are texts of their own wording, and code cannot tell whether two of them mean the same, so the disagreement statistics leave these Findings out;
+- the judges asked about a defect both say that this Finding reports it, or both that it does not, and the judges asked about the Finding say otherwise, which is a contradiction of the two directions;
+- only one of the judges asked about a defect names this Finding, and they agree on no other that reports it.
+
 Only a review that counts in a score is judged: it executed, no exclusion names it, and its Findings are valid.
-A Finding that was judged before an entry existed is asked about again only when a judge says it reports that entry and none of its own claims has become an entry, or when an entry it covered was merged away, split or reworded.
+A Finding is asked about again only when a judge says that it reports an entry it was not shown as the entry now reads, or when an entry it covered was merged away, split or reworded.
 The same holds for an entry its own claim became: once that entry no longer describes the claim, the claim would otherwise be lost with the old wording.
-Merging that entry into another settles the claim instead: the Finding then reports the entry it was merged into and is not asked again, so judges who keep calling the claim a separate one cannot open the duplicate anew.
+Merging that entry into another settles the claim instead: the Finding then reports the entry it was merged into.
+Asked again, a Finding may state its claims in other words, so as many as it has unmatched entries are taken for the claims of those entries, and it never has more than 20 entries; otherwise judges who keep calling a listed claim a separate one would open the duplicate anew without end.
+
 A judge is shown what was claimed and nothing else: no entry's status, ruling or evidence, and nothing about the review's author.
 Each question is asked in a session of its own, with every tool its CLI can turn off turned off, and an answer that breaks the format, names something the judge was not shown or quotes a secret of its login is refused and asked for again.
 The judges run on the same subscription logins as other runs (grilling 2026-12-22).
 Their answers are kept beside the Run Record as Regrades are, and the Findings in the record never change.
 
 About 100 hand-labelled Findings from the pilot check the judges, which must be at least 95% accurate where they agree; otherwise stronger judges replace them.
-A label names every entry the Finding reports and says whether it also claims something no entry covers, so a claim the judges invent counts against them, and so does one they leave out.
+A label names every entry the Finding reports and says whether it also claims something no entry covers, so a claim that both judges leave out counts against them.
+Findings in which both state a separate claim are counted apart and are no part of the accuracy, since nothing shows whether the two mean the same claim; with no other labelled Finding there is no result.
 After an entry is split, only a person can say which part a Finding reports, so a label naming it must be made again.
 
 ### Adjudication

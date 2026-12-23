@@ -338,6 +338,25 @@ def test_a_construct_that_cannot_review_safely_is_refused(review, change, messag
     assert not review["results_dir"].exists()
 
 
+@pytest.mark.parametrize("result", ["result.json", "findings.json"])
+def test_a_mount_only_the_host_sees_changes_nothing(review, result):
+    path = next(Path(review["build_output"]).rglob("definition.json"))
+    definition = json.loads(path.read_bytes())
+    runtime = definition["runtime"]
+    state = {**mount(runtime, "output"), "name": "state", "purpose": "state"}
+    hide(state)
+    runtime["mounts"].append(state)
+    next(row for row in runtime["files"] if row["direction"] == "output").update(path=result)
+    path.write_bytes(canonical(definition))
+    decode_definition(path.read_bytes())
+    if result == "result.json":
+        assert run_benchmark(**review).run_metadata["execution"]["status"] == "completed"
+    else:
+        with pytest.raises(KarnError, match="review_findings_file_is_declared:result"):
+            run_benchmark(**review)
+        assert not review["results_dir"].exists()
+
+
 def test_a_bootstrap_outside_the_workspace_is_accepted(tmp_path):
     check_workspace_mounts(make_candidate(tmp_path, bootstrap=True).runtime)
 

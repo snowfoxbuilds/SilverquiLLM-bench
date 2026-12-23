@@ -352,7 +352,7 @@ def test_an_inconsistent_defect_list_is_refused(bad):
 
 def test_judgments_round_trip_in_a_fixed_order(tmp_path):
     answers = [
-        answer("finding", 10, {"entries": [], "uncovered": []}),
+        answer("finding", 10, {"entries": ["d01"], "uncovered": []}),
         answer("finding", 2, {"entries": ["d01"], "uncovered": [{"claim": "x", "entry": "d02"}]}),
         answer("defect", "d01", {"reported": False, "findings": []}, "second"),
         answer("defect", "d01", {"reported": True, "findings": [0, 2]}),
@@ -376,9 +376,10 @@ def test_judgments_round_trip_in_a_fixed_order(tmp_path):
         answer("defect", "d01", {"reported": False, "findings": [1]}),
         answer("defect", "d01", {"reported": True, "findings": [2, 1]}),
         answer("defect", 1, {"reported": False, "findings": []}),
-        answer("finding", "d01", {"entries": [], "uncovered": []}),
+        answer("finding", "d01", {"entries": ["d01"], "uncovered": []}),
+        answer("finding", 1, {"entries": [], "uncovered": []}),
         answer("finding", 1, {"reported": False, "findings": []}),
-        answer("finding", 1, {"entries": [], "uncovered": []}, "third"),
+        answer("finding", 1, {"entries": ["d01"], "uncovered": []}, "third"),
     ],
 )
 def test_an_inconsistent_answer_is_refused(bad):

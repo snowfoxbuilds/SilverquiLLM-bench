@@ -3,17 +3,19 @@
 Everything here is pure: the same Findings, Defect List, answers and Benchmark Tier always
 give the same result, so counts and scores are derived when wanted and never stored.
 
+One answer stands for each Finding, and it says both which entries the Finding reports and
+which of its claims are separate. Taken from two answers, a fault could be counted twice or
+not at all. So where judges disagree about whether a Finding reports an entry, in one
+direction or between the two, the decider is asked about that Finding, once it was shown the
+entry, and its answer is the one that stands.
+
 An answer counts only while it is current. A defect's answer is current while the entry
 still reads as it did when the judge saw it; a ruling changes nothing a judge saw. A
-Finding's answers are dropped together, and asked again, when an entry they name was
-merged away, split or reworded, when an entry one of its claims became no longer describes
-that claim, or, while none of its claims has an entry, when an entry they were not shown as
-it reads now turns out to be reported by that Finding.
-
-Asking again must end, also with judges who keep calling a listed claim a separate one: each
-time they would open another duplicate. So once a Finding's claims have entries, no new or
-widened entry has it asked again, and merging one of its entries into another settles the
-claim: the merge is followed.
+Finding's answers are dropped together, and asked again, when an entry they name was merged
+away, split or reworded, or when an entry one of its claims became no longer carries it.
+Merging such an entry into another settles the claim: the merge is followed. They are also
+asked again when a judge says the Finding reports an entry they were not shown as it reads
+now, so that a claim another review made first is matched and not repeated.
 """
 
 from __future__ import annotations
@@ -72,7 +74,7 @@ class Resolution:
     opened: dict[int, tuple[str, ...]] = field(default_factory=dict)
     """The entries that stand for Findings' uncovered claims, by Finding."""
     disputed_defects: tuple[str, ...] = ()
-    """Entries on which the two judges differed, settled by the decider."""
+    """Entries that only one of the two judges found reported, but for the review's own claims."""
     disputed_findings: tuple[int, ...] = ()
     """Findings the two judges matched to different entries, or found a different number of
     separate claims in, settled by the decider."""
@@ -80,9 +82,9 @@ class Resolution:
     """Findings on which they showed no difference but each stated separate claims in its own
     words, which the decider then stated. No sign of a disagreement."""
     conflicts: tuple[str, ...] = ()
-    """Entries on which the two judges agreed, against the standing answers about the Findings."""
+    """Entries on which the two judges agreed, against what was settled about a Finding alone."""
     compared: int = 0
-    """Entries on which they agreed, so that a conflict was possible."""
+    """Entries on which they agreed, but for those that a claim of the review became."""
 
 
 def shown(defects: DefectList) -> dict[str, str]:
@@ -100,38 +102,52 @@ def _replaced(entry: dict) -> str:
     return digest(canonical(["replaced", entry_digest(entry)]))
 
 
-def claim_of(findings: list[dict], index: int, value: dict, position: int) -> dict:
+def _claim(finding: dict, texts: dict) -> dict:
+    return {
+        "cards": list(finding["cards"]),
+        "locations": [{"path": finding["file"], "line": finding["line"]}],
+        **texts,
+    }
+
+
+def _whole(finding: dict) -> dict:
+    return _claim(finding, {k: finding[k] for k in ("scenario", "expected", "actual", "cause")})
+
+
+def _part(finding: dict, stated: str) -> dict:
+    unstated = dict.fromkeys(("expected", "actual", "cause"), UNSTATED)
+    return _claim(finding, {"scenario": stated, **unstated})
+
+
+def claim_of(finding: dict, value: dict, position: int) -> dict:
     """The Defect List claim for one uncovered claim of a Finding.
 
     A Finding that claims nothing else speaks for itself. From one that claims more, only the
     judge's statement of this claim is taken, so the entry does not repeat the others.
     """
-    finding = findings[index]
-    claim = {
-        "cards": list(finding["cards"]),
-        "locations": [{"path": finding["file"], "line": finding["line"]}],
-    }
     if not value["entries"] and len(value["uncovered"]) == 1:
-        return {**claim, **{k: finding[k] for k in ("scenario", "expected", "actual", "cause")}}
-    stated = value["uncovered"][position]["claim"]
-    return {
-        **claim,
-        "scenario": stated,
-        "expected": UNSTATED,
-        "actual": UNSTATED,
-        "cause": UNSTATED,
-    }
+        return _whole(finding)
+    return _part(finding, value["uncovered"][position]["claim"])
 
 
-def _links(answer: dict) -> dict[str, int]:
-    """The entries the answer's uncovered claims became, with each claim's position."""
-    claims = answer["value"]["uncovered"]
-    return {claim["entry"]: position for position, claim in enumerate(claims) if claim["entry"]}
+def still_carries(defects: DefectList, entry_id: str, finding: dict, stated: str) -> bool:
+    """Whether an entry opened for a Finding's claim, or the one it was merged into, still
+    describes that claim: once reworded it may mean another fault, and the claim would be
+    lost with its text."""
+    entry = defects.entry(entry_id)
+    return (
+        entry is not None
+        and defects.standing(entry_id)["id"] in defects.listed
+        and entry["claim"] in (_whole(finding), _part(finding, stated))
+    )
 
 
-def _became(answer: dict, defects: DefectList) -> tuple[str, ...]:
+def _became(answer: dict, defects: DefectList) -> set[str]:
     """The entries that stand for the answer's uncovered claims now."""
-    return tuple(dict.fromkeys(defects.standing(entry_id)["id"] for entry_id in _links(answer)))
+    claims = answer["value"]["uncovered"]
+    return {
+        defects.standing(claim["entry"])["id"] for claim in claims if defects.entry(claim["entry"])
+    }
 
 
 def _unlinked(answer: dict) -> list[str]:
@@ -148,7 +164,6 @@ def current_answers(
         or judgments.findings_digest != findings_digest(findings)
     ):
         return {}
-    now = {entry_id: entry.digest for entry_id, entry in defects.listed.items()}
     current: dict[Question, dict] = {}
     about: dict[int, list[dict]] = defaultdict(list)
     naming: dict[int, set[str]] = defaultdict(set)
@@ -157,23 +172,35 @@ def current_answers(
         if answer["question"] == "finding":
             if finding_digest(findings[subject]) == answer["subject_digest"]:
                 about[subject].append(answer)
-        elif now.get(subject) == answer["subject_digest"]:
+        elif subject in defects.listed and (
+            defects.listed[subject].digest == answer["subject_digest"]
+        ):
             current[Question("defect", subject, answer["judge"])] = answer
             for index in answer["value"]["findings"]:
                 naming[index].add(subject)
     for index, answers in about.items():
-        named = () if any(map(_links, answers)) else naming[index]
+        # Nobody need be shown the entries that this Finding's own claims became.
+        named = naming[index].difference(*(_became(answer, defects) for answer in answers))
         if all(
-            _links_hold(findings, index, answer, defects)
-            and _entries_hold(defects, answer, judgments.lists[answer["list_version"]])
+            _entries_hold(defects, answer, judgments.lists[answer["list_version"]])
+            and named <= _answered(defects, judgments, answer)
             and all(
-                now[entry_id] == judgments.lists[answer["list_version"]].get(entry_id)
-                for entry_id in named
+                still_carries(defects, claim["entry"], findings[index], claim["claim"])
+                for claim in answer["value"]["uncovered"]
+                if claim["entry"]
             )
             for answer in answers
         ):
             current.update({Question("finding", index, a["judge"]): a for a in answers})
     return current
+
+
+def _answered(defects: DefectList, judgments: Judgments, answer: dict) -> set[str]:
+    """The entries about which the answer says whether the Finding reports them: those it
+    matched, and those the judge was shown as they read now."""
+    there = judgments.lists[answer["list_version"]]
+    shown_now = {e for e, entry in defects.listed.items() if there.get(e) == entry.digest}
+    return shown_now.union(answer["value"]["entries"])
 
 
 def _entries_hold(defects: DefectList, answer: dict, there: dict[str, str]) -> bool:
@@ -189,57 +216,89 @@ def _entries_hold(defects: DefectList, answer: dict, there: dict[str, str]) -> b
     return True
 
 
-def _links_hold(findings: list[dict], index: int, answer: dict, defects: DefectList) -> bool:
-    """Whether each entry the answer's claims became, or the one it was merged into, still
-    describes that claim: once reworded it may mean another fault, and the claim would be lost
-    with its text."""
-    for entry_id, position in _links(answer).items():
-        if defects.entry(entry_id) is None:
-            return False
-        entry = defects.listed.get(defects.standing(entry_id)["id"])
-        claim = claim_of(findings, index, answer["value"], position)
-        if entry is None or claim not in entry.claims:
-            return False
-    return True
-
-
 @dataclass
-class _FindingDirection:
-    """The answer that stands for each Finding, and how it came to stand."""
+class _Settled:
+    """The one answer that stands for each Finding, and how the judges came to it."""
 
-    final: dict[int, dict] = field(default_factory=dict)
-    disputed: list[int] = field(default_factory=list)
-    uncompared: list[int] = field(default_factory=list)
+    stands: dict[int, dict] = field(default_factory=dict)
+    alone: dict[int, dict] = field(default_factory=dict)
+    """What stood before the Finding was compared with the answers about the defects."""
     missing: list[Question] = field(default_factory=list)
+    disputed_defects: list[str] = field(default_factory=list)
+    disputed_findings: list[int] = field(default_factory=list)
+    uncompared: list[int] = field(default_factory=list)
+    conflicts: list[str] = field(default_factory=list)
+    compared: int = 0
 
-    def claimed(self, entry_id: str) -> bool:
-        return any(entry_id in answer["value"]["entries"] for answer in self.final.values())
+
+def _settle(
+    findings: list[dict], defects: DefectList, judgments: Judgments | None, version: str
+) -> _Settled:
+    current = current_answers(findings, defects, judgments, version)
+    settled = _Settled()
+    _settle_findings(settled, findings, current)
+    if not findings:
+        return settled
+    became: dict[int, set[str]] = defaultdict(set)
+    for question, answer in current.items():
+        if question.kind == "finding":
+            became[question.subject] |= _became(answer, defects)
+    for entry_id in defects.listed:
+        asked = [Question("defect", entry_id, judge) for judge in BOTH]
+        unanswered = [question for question in asked if question not in current]
+        if unanswered:
+            settled.missing += unanswered
+            continue
+        first, second = (set(current[question]["value"]["findings"]) for question in asked)
+        # The judges need not agree on every Finding that reports the entry, only on one.
+        both, either = first & second, first | second
+        own = {i for i in settled.alone if entry_id in became[i]}
+        matched = {i for i, a in settled.alone.items() if entry_id in a["value"]["entries"]}
+        # Nobody need say that an entry reports the claim it was opened for.
+        against = ((both - matched) | (matched - either)) - own & settled.alone.keys()
+        doubtful = (set() if both else either) - own & settled.alone.keys()
+        if not own and bool(first) != bool(second):
+            settled.disputed_defects.append(entry_id)
+        elif not own:
+            settled.compared += 1
+            if against:
+                settled.conflicts.append(entry_id)
+        for index in sorted(against | doubtful):
+            decider = Question("finding", index, DECIDER)
+            answer = current.get(decider)
+            if answer is None or entry_id not in _answered(defects, judgments, answer):
+                settled.missing.append(decider)
+    settled.missing = list(dict.fromkeys(settled.missing))
+    return settled
 
 
-def _finding_direction(findings: list[dict], current: dict[Question, dict]) -> _FindingDirection:
+def _settle_findings(
+    settled: _Settled, findings: list[dict], current: dict[Question, dict]
+) -> None:
     """The judges agree on a Finding when they match it to the same entries and neither states
     a separate claim. Two such claims are texts, which nothing here can show to mean the same,
     so the decider answers then too; only a difference that can be seen is a dispute."""
-    direction = _FindingDirection()
     for index in range(len(findings)):
         asked = [Question("finding", index, judge) for judge in BOTH]
         missing = [question for question in asked if question not in current]
         if missing:
-            direction.missing += missing
+            settled.missing += missing
             continue
         first, second = (current[question]["value"] for question in asked)
-        standing = asked[0]
+        decider = Question("finding", index, DECIDER)
+        settled.alone[index] = current[asked[0]]
         if not same_answer(first, second):
-            direction.disputed.append(index)
-            standing = Question("finding", index, DECIDER)
+            settled.disputed_findings.append(index)
         elif first["uncovered"]:
-            direction.uncompared.append(index)
-            standing = Question("finding", index, DECIDER)
-        if standing in current:
-            direction.final[index] = current[standing]
+            settled.uncompared.append(index)
         else:
-            direction.missing.append(standing)
-    return direction
+            settled.stands[index] = current.get(decider, current[asked[0]])
+            continue
+        if decider in current:
+            settled.stands[index] = settled.alone[index] = current[decider]
+        else:
+            del settled.alone[index]
+            settled.missing.append(decider)
 
 
 def same_answer(first: dict, second: dict) -> bool:
@@ -263,82 +322,39 @@ def resolve(
     the review is incomplete; once it locks them, the claim is one of ``unlisted``.
     """
     locked = lists_locked(tier)
-    listed = defects.listed
-    current = current_answers(findings, defects, judgments, version)
-    direction = _finding_direction(findings, current)
-    # A link holds only while its entry carries the claim, so that Finding reports the entry
-    # and a judge has nothing left to say.
-    own: dict[str, set[int]] = defaultdict(set)
-    for index, answer in direction.final.items():
-        for entry_id in _became(answer, defects):
-            own[entry_id].add(index)
-    missing, reported = list(direction.missing), {}
-    disputed, conflicts, compared = [], [], 0
-    for entry_id in listed if findings else ():
-        asked = [Question("defect", entry_id, judge) for judge in BOTH]
-        unanswered = [question for question in asked if question not in current]
-        if unanswered:
-            missing += unanswered
-            continue
-        first, second = (current[question]["value"] for question in asked)
-        agreed = first["reported"] == second["reported"]
-        either = {*first["findings"], *second["findings"]}
-        named = set(first["findings"]) & set(second["findings"]) or either
-        if entry_id in own:
-            reported[entry_id] = tuple(sorted(own[entry_id] | (named if agreed else set())))
-            continue
-        settle = not agreed
-        if not agreed:
-            disputed.append(entry_id)
-        elif not direction.missing and (
-            (claimed := direction.claimed(entry_id))
-            # A Finding whose claims have entries is not asked about later ones.
-            or all(
-                judgments.lists[direction.final[index]["list_version"]].get(entry_id)
-                == listed[entry_id].digest
-                for index in named
-            )
-        ):
-            compared += 1
-            if claimed != first["reported"]:
-                conflicts.append(entry_id)
-                settle = True
-        if settle:
-            decider = Question("defect", entry_id, DECIDER)
-            if decider not in current:
-                missing.append(decider)
-                continue
-            named = set(current[decider]["value"]["findings"])
-        if named:
-            reported[entry_id] = tuple(sorted(named))
-    unlisted = [(i, claim) for i, answer in direction.final.items() for claim in _unlinked(answer)]
-    if missing or (unlisted and not locked):
+    settled = _settle(findings, defects, judgments, version)
+    unlisted = [(i, claim) for i, a in sorted(settled.stands.items()) for claim in _unlinked(a)]
+    if settled.missing or (unlisted and not locked):
         unopened = () if locked else tuple(dict.fromkeys(index for index, _ in unlisted))
-        return Incomplete(tuple(missing), unopened)
-    opened = {
-        index: _became(answer, defects)
-        for index, answer in direction.final.items()
-        if _links(answer)
-    }
+        return Incomplete(tuple(settled.missing), unopened)
+    reported: dict[str, set[int]] = defaultdict(set)
+    opened = {}
+    for index, answer in sorted(settled.stands.items()):
+        became = _became(answer, defects)
+        if became:
+            opened[index] = tuple(sorted(became))
+        for entry_id in {*answer["value"]["entries"], *became}:
+            reported[entry_id].add(index)
+    heard = set().union(*reported.values(), (index for index, _ in unlisted))
+    assert heard == set(range(len(findings))), "a Finding reports nothing and claims nothing"
     return Resolution(
-        reported=reported,
+        reported={e: tuple(sorted(reported[e])) for e in defects.listed if e in reported},
         unlisted=tuple(unlisted),
         opened=opened,
-        disputed_defects=tuple(disputed),
-        disputed_findings=tuple(direction.disputed),
-        uncompared_findings=tuple(direction.uncompared),
-        conflicts=tuple(conflicts),
-        compared=compared,
+        disputed_defects=tuple(settled.disputed_defects),
+        disputed_findings=tuple(settled.disputed_findings),
+        uncompared_findings=tuple(settled.uncompared),
+        conflicts=tuple(settled.conflicts),
+        compared=settled.compared,
     )
 
 
 def unopened_claims(
     findings: list[dict], defects: DefectList, judgments: Judgments | None, version: str
 ) -> list[tuple[int, dict]]:
-    """Each Finding with a claim that has no entry, and the stored answer stating it."""
-    current = current_answers(findings, defects, judgments, version)
-    final = _finding_direction(findings, current).final
-    return [(index, answer) for index, answer in final.items() if _unlinked(answer)]
+    """Each Finding with a claim that has no entry, and the answer that stands for it."""
+    stands = _settle(findings, defects, judgments, version).stands
+    return [(index, answer) for index, answer in stands.items() if _unlinked(answer)]
 
 
 def prompt_for(question: Question, findings: list[dict], defects: DefectList) -> str:
