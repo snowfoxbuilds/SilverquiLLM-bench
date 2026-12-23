@@ -11,7 +11,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from silverquillm.queue_state import _write_atomically
-from silverquillm.review.runs import harvest
 
 from . import provenance
 from .baseline import BaselineStore, baseline_comparison, baseline_reference_grade
@@ -485,7 +484,9 @@ def _recover(
         previous_record is not None and previous_record.candidate != identity
     ):
         raise KarnError("retained_definition_identity_mismatch")
-    # A review is never graded, so its recovery needs neither the benchmark nor a grader.
+    # A review is never graded, so its recovery needs neither the benchmark nor a grader. It
+    # keeps no Findings either: an interrupted review is never judged, and the login's secrets
+    # may have rotated since, so what the file quotes could no longer be checked.
     review_item = inputs.get("review_item")
     if review_item is not None:
         grader = None
@@ -649,9 +650,6 @@ def _recover(
     if review_item is None:
         metadata["grading_isolation"] = grader.isolation()
         metadata["git_history"] = retain_git_history(run_dir / "workspace", run_dir)
-    elif "staged_input" in inputs:
-        # Without it the candidate was never launched, so it left nothing to read.
-        metadata["review"] = harvest(review_item, candidate.runtime, run_dir / "host")
     if "test_toolchain" in inputs:
         # Recovery never relaunches the candidate; the toolchain is the one the run started with.
         metadata["test_toolchain"] = inputs["test_toolchain"]

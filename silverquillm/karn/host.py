@@ -98,6 +98,10 @@ class HostResult:
     observation_errors: list[str] = field(default_factory=list)
     log_paths: dict[str, str] = field(default_factory=dict)
     host_configuration: dict = field(default_factory=dict)
+    # Whether given bytes hold a secret of the run's login; None until the login is harvested,
+    # when a rotated secret may be unknown. Unannotated, so it is no field: neither a record
+    # nor a repr can carry it.
+    quotes_secret = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -714,6 +718,8 @@ class DockerHost:
                     result.observation_errors.append("login_harvest_pending")
                 else:
                     profile.settled()
+                    known = plugin.redactions
+                    result.quotes_secret = lambda data: any(secret in data for secret in known)
             except KarnError:
                 result.observation_errors.append("login_harvest_failed")
         if plugin and result.result_document is not None:

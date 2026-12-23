@@ -7,13 +7,14 @@ read-only Workspace and no test toolchain, and leaves Findings instead of code t
 
 from __future__ import annotations
 
+import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from silverquillm.karn.definition import KarnError
 
 from .findings import read_findings
-from .items import read_item, read_test_results
 from .layout import Layout
 from .staging import (
     ReviewBenchmark,
@@ -50,19 +51,27 @@ class ReviewTask:
 
 def load_review_task(bench_root: Path, results_repo: Path, item: str, runtime: dict) -> ReviewTask:
     """The review of *item* by a candidate with *runtime*, refused here, before a login is
-    held or any evidence exists, when the item is not ready to be reviewed."""
+    held or any evidence exists, when either is not fit for it.
+
+    Staging is what proves an item ready, so it is staged once here and discarded.
+    """
     benchmark = load_review_benchmark(bench_root)
-    refuse_host_paths_in_workspace(runtime)
+    check_workspace_mounts(runtime)
     layout = Layout(results_repo)
     if not layout.item(item).is_file() or not layout.test_results(item).is_file():
         raise KarnError("review_item_unavailable:" + item)
-    read_item(layout.item(item))
-    read_test_results(layout.test_results(item))
-    return ReviewTask(benchmark, item, Path(results_repo), findings_path(runtime))
+    task = ReviewTask(benchmark, item, Path(results_repo), findings_path(runtime))
+    with tempfile.TemporaryDirectory(prefix="sq-review-ready-") as scratch:
+        try:
+            task.stage(Path(scratch) / "workspace")
+        except OSError:
+            raise KarnError("review_item_unavailable:" + item) from None
+    return task
 
 
-def refuse_host_paths_in_workspace(runtime: dict) -> None:
-    """Refuse a definition by which the host would mount or write anything below the Workspace.
+def check_workspace_mounts(runtime: dict) -> None:
+    """Refuse a definition that shows the reviewer no Workspace, or by which the host would
+    mount or write anything below it.
 
     A mount or file bound there would stay writable over the read-only Workspace, or put
     something of the host's among the files under review.
@@ -73,6 +82,8 @@ def refuse_host_paths_in_workspace(runtime: dict) -> None:
         if row.get("exposure", "container") == "container"
     }
     workspaces = [row["target"] for row in mounts.values() if row["purpose"] == "workspace"]
+    if not workspaces:
+        raise KarnError("review_needs_a_workspace_mount")
     placed = [
         (name, row["target"]) for name, row in mounts.items() if row["purpose"] != "workspace"
     ]
@@ -89,14 +100,20 @@ def refuse_host_paths_in_workspace(runtime: dict) -> None:
             raise KarnError("review_workspace_holds_host_path:" + name)
 
 
-def harvest(item: str, runtime: dict, evidence: Path) -> dict:
+def harvest(
+    item: str, runtime: dict, evidence: Path, *, quotes_secret: Callable[[bytes], bool] | None
+) -> dict:
     """The record's ``review`` block, read once the candidate's container has stopped.
+
+    *quotes_secret* recognizes the login's secrets; None, when they are not all known, keeps
+    nothing of the file.
 
     The mount's directory on the host is the bench's own; everything in it is the reviewer's,
     so only the one named file is read, through no link and up to a size limit.
     """
     directory = Path(evidence) / "mounts" / output_mount(runtime)["name"]
-    return read_findings(directory).to_record(item)
+    found = read_findings(directory, quotes_secret=quotes_secret or (lambda data: True))
+    return found.to_record(item)
 
 
 def settle_outcome(observed, block: dict | None) -> None:

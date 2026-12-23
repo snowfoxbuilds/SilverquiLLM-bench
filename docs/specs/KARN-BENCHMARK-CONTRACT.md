@@ -83,16 +83,16 @@ Container termination and declared result files describe execution, while Audite
 A Benchmark Run of the code review benchmark reviews one Review Item and is never graded ([Code Review Benchmark](CODE-REVIEW-BENCHMARK.md)).
 It takes the same path as every other run: login, telemetry, Usage Limits, cost and recovery are unchanged. What differs (grilling 2026-12-22):
 
-- The run or Batch entry names the item as `review_item`. A review without one, or an item on any other benchmark, is refused when the command or Batch is read; an item that is not ready is refused before a login is held.
-- The Workspace is mounted read-only whatever access the definition asks for, and `execution.host_configuration.workspace_read_only` records it. A definition by which the host would mount or write anything below the Workspace (a mount, a declared file such as the bootstrap's handoff, or `CODEX_HOME`), or one without exactly one writable output mount, is refused before a login is held.
-- The container gets no test toolchain and no `PYTHONPATH` from the host, and the run needs no grader, snapshots, baseline reference grade or Workspace Archive.
-- Once the container has stopped, the host reads `findings.json` from the output mount: a single-linked regular file of at most 1 MiB, through no link. Nothing else there is read as Findings.
+- The run or Batch entry names the item as `review_item`. A review without one, or an item on any other benchmark, is refused when the command or Batch is read; the item is staged once and discarded before a login is held, so one that is not ready is refused with no run directory.
+- The Workspace is mounted read-only whatever access the definition asks for, and `execution.host_configuration.workspace_read_only` records it. A definition without a Workspace mount the container sees, one by which the host would mount or write anything below the Workspace (a mount, a declared file such as the bootstrap's handoff, or `CODEX_HOME`), or one without exactly one writable output mount, is refused before a login is held.
+- The container gets no test toolchain and no `PYTHONPATH` from the host, and the run needs no grader, so neither its image nor the grader's Python probe, and no snapshots, baseline reference grade or Workspace Archive.
+- Once the container has stopped, the host reads `findings.json` from the output mount: a single-linked regular file of at most 1 MiB, through no link. Nothing else there is read as Findings. A file that quotes a secret of the run's login, as written or behind JSON escapes, is malformed for one fixed reason and nothing of it is recorded; so is any file when the login's harvest did not finish, because a rotated secret may then be unknown.
 - The record's `run_metadata.review` holds the item and its Findings, or why there are none; `grading_source` is null and every suite is missing for `review_run`.
 
 A review is `completed` only with valid Findings.
 One that exited cleanly with missing or malformed Findings is `failed` at stage `findings`; a review that ended any other way keeps that status, with whatever Findings it left recorded.
-Recovery records an interrupted review's Findings the same way, without grading, and its status stays `interrupted`.
-A review that was never staged, whose container was not confirmed stopped, or whose harvest was interrupted or broke off has no `review` block.
+Recovery settles an interrupted review's login as for any run, grades nothing and reads no Findings: an interrupted review counts for nothing and is never judged. Its status stays `interrupted`.
+A recovered review, and one that was never staged, whose container was not confirmed stopped, or whose harvest was interrupted or broke off has no `review` block.
 
 ### Grading isolation
 

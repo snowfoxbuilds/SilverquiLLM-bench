@@ -743,7 +743,13 @@ def _collect(
             )
         if observed.workspace_stopped and review_item is not None:
             stage = "harvest"
-            metadata["review"] = harvest(review_item, candidate.runtime, run_dir / "host")
+            metadata["review"] = harvest(
+                review_item,
+                candidate.runtime,
+                run_dir / "host",
+                # Without a login there is no secret to quote.
+                quotes_secret=observed.quotes_secret if selected_login else lambda data: False,
+            )
         elif observed.workspace_stopped:
             stage = "harvest"
             metadata["git_history"] = retain_git_history(workspace, run_dir)
