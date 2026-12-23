@@ -258,6 +258,20 @@ Telemetry normally reaches the host through the run's restricted Docker relay.
 `--collector-host` can select the local bind address reachable from Docker when automatic hostname/bridge detection does not fit the host's topology.
 Only the relay's fixed telemetry POST route is available in addition to the definition's allowed HTTPS hosts.
 
+### Review runs
+
+A run of `fra-review` reviews one Review Item instead of implementing cards, so it names the item (see [the code review benchmark](specs/CODE-REVIEW-BENCHMARK.md)):
+
+```bash
+silverquillm run --build-output ~/bench-builds/roster-1 --construct bare-codex --benchmark fra-review --review-item r01
+```
+
+In a batch the entry carries `review_item = "r01"` beside `benchmark = "fra-review"`.
+Either is refused without an item, and an item is refused on any other benchmark; the Results Repo must hold the item and its test results.
+The construct needs exactly one writable output mount, where it leaves `findings.json`, and no mount, declared file or `CODEX_HOME` inside its Workspace, which is mounted read-only.
+Nothing is graded, so no grader image is needed. The record holds the Findings in `run_metadata.review`; a run whose Findings are missing or malformed is `failed` at stage `findings`.
+`recover` works as for any run and keeps whatever Findings an interrupted review left. `regrade` and `grading-inputs` refuse the benchmark, and `results archive` skips its records.
+
 ## Batches
 
 Write `batches/hob-learning.toml`:

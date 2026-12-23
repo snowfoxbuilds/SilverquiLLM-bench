@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from silverquillm.karn.definition import KarnError
+
 from .documents import CANDIDATE_HASH, RUN_ID, matching
 
 BENCHMARK_ID = "fra-review"
@@ -23,6 +25,18 @@ JUDGES = "judges.json"
 
 def item_role(item_id: str) -> str:
     return ROLES[item_id[0]]
+
+
+def check_review_item(benchmark_id: object, item: object) -> None:
+    """Refuse a run that names a Review Item exactly when it should not: the code review
+    benchmark needs one, and no other benchmark has any."""
+    if benchmark_id != BENCHMARK_ID:
+        if item is not None:
+            raise KarnError("review_item_not_applicable")
+    elif item is None:
+        raise KarnError("review_item_required")
+    elif not isinstance(item, str) or not ITEM_ID.fullmatch(item):
+        raise KarnError("invalid_review_item")
 
 
 @dataclass(frozen=True)

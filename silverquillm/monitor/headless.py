@@ -71,6 +71,7 @@ def _run(view: RunView, batches: dict[str, tuple[str, int] | None], now: datetim
         "batch": batch,
         "batch_entry": entry,
         "benchmark": run.benchmark,
+        "review_item": run.review_item,
         "construct": run.construct,
         "candidate_hash": run.candidate_hash,
         "model": run.candidate.model,
@@ -116,6 +117,7 @@ def _batch(batch: QueuedBatch) -> dict:
             {
                 "index": run.index,
                 "benchmark": run.benchmark,
+                "review_item": run.review_item,
                 "construct": run.construct,
                 "budget_seconds": run.budget_seconds,
                 "launch_group": run.launch_group,

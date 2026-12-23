@@ -1,0 +1,108 @@
+"""What a Benchmark Run does differently when it reviews a Review Item.
+
+The run path in ``silverquillm.karn`` stays the one every run takes: logins, telemetry, Usage
+Limits and cost are the same. A review stages a finished change instead of a task, gets a
+read-only Workspace and no test toolchain, and leaves Findings instead of code to grade.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+from silverquillm.karn.definition import KarnError
+
+from .findings import read_findings
+from .items import read_item, read_test_results
+from .layout import Layout
+from .staging import (
+    ReviewBenchmark,
+    findings_path,
+    load_review_benchmark,
+    output_mount,
+    stage_review,
+)
+
+
+@dataclass(frozen=True)
+class ReviewTask:
+    """One Review Item as the run path sees a benchmark: an id, an identity and staging."""
+
+    benchmark: ReviewBenchmark
+    item: str
+    results_repo: Path
+    findings: str
+    """Where the prompt sends the Findings, inside the candidate's container."""
+
+    @property
+    def id(self) -> str:
+        return self.benchmark.id
+
+    @property
+    def identity(self) -> dict:
+        return {**self.benchmark.identity, "review_item": self.item}
+
+    def stage(self, destination: Path) -> tuple[str, dict]:
+        return stage_review(
+            self.benchmark, self.results_repo, self.item, destination, self.findings
+        )
+
+
+def load_review_task(bench_root: Path, results_repo: Path, item: str, runtime: dict) -> ReviewTask:
+    """The review of *item* by a candidate with *runtime*, refused here, before a login is
+    held or any evidence exists, when the item is not ready to be reviewed."""
+    benchmark = load_review_benchmark(bench_root)
+    refuse_host_paths_in_workspace(runtime)
+    layout = Layout(results_repo)
+    if not layout.item(item).is_file() or not layout.test_results(item).is_file():
+        raise KarnError("review_item_unavailable:" + item)
+    read_item(layout.item(item))
+    read_test_results(layout.test_results(item))
+    return ReviewTask(benchmark, item, Path(results_repo), findings_path(runtime))
+
+
+def refuse_host_paths_in_workspace(runtime: dict) -> None:
+    """Refuse a definition by which the host would mount or write anything below the Workspace.
+
+    A mount or file bound there would stay writable over the read-only Workspace, or put
+    something of the host's among the files under review.
+    """
+    mounts = {
+        row["name"]: row
+        for row in runtime["mounts"]
+        if row.get("exposure", "container") == "container"
+    }
+    workspaces = [row["target"] for row in mounts.values() if row["purpose"] == "workspace"]
+    placed = [
+        (name, row["target"]) for name, row in mounts.items() if row["purpose"] != "workspace"
+    ]
+    # Includes the bootstrap's identity and handoff, which the host binds one by one: a
+    # definition has to declare both as file surfaces.
+    for row in runtime["files"]:
+        path = PurePosixPath(mounts[row["mount"]]["target"]) / row["path"]
+        placed.append((row["name"], path))
+    if codex_home := runtime["environment"].get("CODEX_HOME"):
+        # The host binds its telemetry configuration there.
+        placed.append(("CODEX_HOME", codex_home))
+    for name, path in placed:
+        if any(PurePosixPath(path).is_relative_to(workspace) for workspace in workspaces):
+            raise KarnError("review_workspace_holds_host_path:" + name)
+
+
+def harvest(item: str, runtime: dict, evidence: Path) -> dict:
+    """The record's ``review`` block, read once the candidate's container has stopped.
+
+    The mount's directory on the host is the bench's own; everything in it is the reviewer's,
+    so only the one named file is read, through no link and up to a size limit.
+    """
+    directory = Path(evidence) / "mounts" / output_mount(runtime)["name"]
+    return read_findings(directory).to_record(item)
+
+
+def settle_outcome(observed, block: dict | None) -> None:
+    """A review whose container exited cleanly without valid Findings failed. Any other
+    outcome, such as a deadline, stays what it was."""
+    status = block["findings_status"] if block is not None else "not_harvested"
+    if observed.status == "completed" and status != "valid":
+        observed.status, observed.failure_stage = "failed", "findings"
+        observed.error = "findings_" + status

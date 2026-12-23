@@ -78,6 +78,22 @@ The bench mounts a read-only test toolchain into every candidate container and a
 Candidates stay generic: the bench never requires a construct to bake its test tooling.
 Container termination and declared result files describe execution, while Audited Eval describes implementation correctness.
 
+### Review runs
+
+A Benchmark Run of the code review benchmark reviews one Review Item and is never graded ([Code Review Benchmark](CODE-REVIEW-BENCHMARK.md)).
+It takes the same path as every other run: login, telemetry, Usage Limits, cost and recovery are unchanged. What differs (grilling 2026-12-22):
+
+- The run or Batch entry names the item as `review_item`. A review without one, or an item on any other benchmark, is refused when the command or Batch is read; an item that is not ready is refused before a login is held.
+- The Workspace is mounted read-only whatever access the definition asks for, and `execution.host_configuration.workspace_read_only` records it. A definition by which the host would mount or write anything below the Workspace (a mount, a declared file such as the bootstrap's handoff, or `CODEX_HOME`), or one without exactly one writable output mount, is refused before a login is held.
+- The container gets no test toolchain and no `PYTHONPATH` from the host, and the run needs no grader, snapshots, baseline reference grade or Workspace Archive.
+- Once the container has stopped, the host reads `findings.json` from the output mount: a single-linked regular file of at most 1 MiB, through no link. Nothing else there is read as Findings.
+- The record's `run_metadata.review` holds the item and its Findings, or why there are none; `grading_source` is null and every suite is missing for `review_run`.
+
+A review is `completed` only with valid Findings.
+One that exited cleanly with missing or malformed Findings is `failed` at stage `findings`; a review that ended any other way keeps that status, with whatever Findings it left recorded.
+Recovery records an interrupted review's Findings the same way, without grading, and its status stays `interrupted`.
+A review that was never staged, whose container was not confirmed stopped, or whose harvest was interrupted or broke off has no `review` block.
+
 ### Grading isolation
 
 Grading imports and runs code the candidate wrote, so it never executes on the benchmark host.

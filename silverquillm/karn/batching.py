@@ -19,6 +19,7 @@ from multiprocessing.connection import wait
 from pathlib import Path
 
 from silverquillm.queue_state import SchedulerLock, _write_atomically
+from silverquillm.review.layout import check_review_item
 
 from . import provenance
 from .cooldowns import held_until
@@ -210,6 +211,7 @@ def load_batch(path: Path) -> dict | None:
         "budget_seconds",
         "native_telemetry",
         "launch_group",
+        "review_item",
     }
     for spec in value["runs"]:
         if (
@@ -231,6 +233,10 @@ def load_batch(path: Path) -> dict | None:
             )
         ):
             raise KarnError("invalid_karn_run_spec:" + path.name)
+        try:
+            check_review_item(spec["benchmark"], spec.get("review_item"))
+        except KarnError as error:
+            raise KarnError(f"{error}:{path.name}") from None
     if not _valid_launch_groups(value["runs"], value.get("slots")):
         raise KarnError("invalid_launch_group:" + path.name)
     due = value.get("not_before")
@@ -1266,6 +1272,8 @@ class KarnScheduler:
                 allow_dirty=self.allow_dirty,
                 **self.options,
             )
+            if "review_item" in spec:
+                arguments["review_item"] = spec["review_item"]
             slots = slot_names(batch)
             if group is not None and group["plan"] is not None:
                 # The member's slot from the group's assignment, inside the Batch's slots.

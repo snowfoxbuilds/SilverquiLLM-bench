@@ -21,6 +21,8 @@ from pathlib import Path
 from silverquillm.benchmark_targets import target_cards
 from silverquillm.evaluator import _target_card_id, fdn_target_card_ids
 from silverquillm.queue_state import _write_atomically
+from silverquillm.review.layout import check_review_item
+from silverquillm.review.runs import harvest, load_review_task, settle_outcome
 
 from .baseline import BaselineStore, baseline_comparison, baseline_reference_grade
 from .benchmark import load_benchmark, stage_benchmark
@@ -387,6 +389,7 @@ def run_benchmark(
     on_relay_slot_selected=None,
     allow_dirty: bool = False,
     model_server_host: ModelServerHost | None = None,
+    review_item: str | None = None,
 ) -> KarnRunRecord:
     """Refuse what cannot run before any evidence exists, then collect under both locks.
 
@@ -401,15 +404,25 @@ def run_benchmark(
     ``--version`` probe, so a run that cannot be served costs nothing more; it is refused with
     ``model_server_busy`` when none is free, and ``on_gpu_slot_selected`` hears which. The slot
     is released once the run's server is confirmed stopped.
+
+    With ``review_item`` the run is a review of that Review Item: nothing is graded, so it
+    needs no grader and probes no Python, and its record carries Findings instead of scores.
     """
+    check_review_item(benchmark_id, review_item)
     candidate = load_candidate(
         build_output, construct, **({"image_inspector": host.docker.inspect_image} if host else {})
     )
-    benchmark = load_benchmark(bench_root, benchmark_id)
+    if review_item is None:
+        benchmark = load_benchmark(bench_root, benchmark_id)
+    else:
+        benchmark = load_review_task(bench_root, results_repo, review_item, candidate.runtime)
     provenance = collect_provenance(candidate.image_labels, bench_root, allow_dirty=allow_dirty)
     pool = _login_pool(state_root, candidate) if candidate.plugins else None
-    grader = grader or select_grader(candidate.image_id, grader_image, timeout=grading_timeout)
-    evaluator = evaluator or grader.evaluate_run
+    if review_item is not None:
+        grader = evaluator = None
+    else:
+        grader = grader or select_grader(candidate.image_id, grader_image, timeout=grading_timeout)
+        evaluator = evaluator or grader.evaluate_run
     host = host or DockerHost(plugin_cache=Path(state_root).resolve() / "plugins")
     telemetry = select_native_telemetry(candidate, native_telemetry)
     spec = model_server_spec(candidate.runtime)
@@ -437,7 +450,7 @@ def run_benchmark(
             if on_gpu_slot_selected is not None:
                 on_gpu_slot_selected(claim.slot.value)
         host.preflight(candidate, budget_seconds)
-        toolchain = prepare_toolchain(state_root)
+        toolchain = prepare_toolchain(state_root) if review_item is None else None
         login_hold = held.enter_context(contextlib.ExitStack())
         selected_login = login = None
         try:
@@ -485,6 +498,7 @@ def run_benchmark(
             baseline_store=BaselineStore(Path(state_root).resolve() / "baseline-grades"),
             model_server=model_server,
             state_root=state_root,
+            review_item=review_item,
         )
 
 
@@ -513,6 +527,7 @@ def _collect(
     baseline_store,
     model_server=None,
     state_root=None,
+    review_item=None,
 ) -> KarnRunRecord:
     start = datetime.now(UTC).isoformat()
     artifact_dir = run_dir / "candidate"
@@ -533,16 +548,18 @@ def _collect(
         "login": login,
         "budget_seconds": budget_seconds,
         "native_telemetry": telemetry,
-        "test_toolchain": toolchain.to_dict(),
+        **({} if toolchain is None else {"test_toolchain": toolchain.to_dict()}),
         "provenance": provenance,
         "started_at": start,
     }
+    if review_item is not None:
+        run_input["review_item"] = review_item
     if model_server is not None:
         # Unknown until the collector verifies the file during the run.
         run_input["model_server"] = model_server.to_dict()
         if not isinstance(model_server, AnthropicRelayPlan):
             run_input["model_server"]["model_sha256_verified"] = None
-    if grader.candidate_python is not None:
+    if grader is not None and grader.candidate_python is not None:
         # Recovery grades on this version; it never runs the candidate image again.
         run_input["candidate_python"] = grader.candidate_python
     _write_atomically(
@@ -557,9 +574,9 @@ def _collect(
         "candidate_definition": candidate.definition,
         "login_profile": login,
         "native_telemetry": telemetry,
-        "test_toolchain": toolchain.to_dict(),
+        **({} if toolchain is None else {"test_toolchain": toolchain.to_dict()}),
         "grading_source": None,
-        "grading_isolation": grader.isolation(),
+        **({} if grader is None else {"grading_isolation": grader.isolation()}),
         "measurements": None,
         "provenance": provenance,
     }
@@ -577,7 +594,11 @@ def _collect(
     provider, usage = usage_provider(login, telemetry.get("adapter")), {}
     stage = "staging"
     try:
-        prompt, metadata["benchmark_input"] = stage_benchmark(benchmark, workspace)
+        prompt, metadata["benchmark_input"] = (
+            stage_benchmark(benchmark, workspace)
+            if review_item is None
+            else benchmark.stage(workspace)
+        )
         run_input["staged_input"] = metadata["benchmark_input"]
         _write_atomically(
             run_dir / "run-input.json", canonical(run_input).decode() + "\n", prefix=".run-input-"
@@ -608,11 +629,16 @@ def _collect(
                     canonical(run_input).decode() + "\n",
                     prefix=".run-input-",
                 )
-            with WorkspaceSnapshots(
-                workspace,
-                run_dir,
-                import_probe=grader.engine_health,
-                interval_seconds=snapshot_seconds,
+            with (
+                # A review's Workspace is read-only, so there is nothing to snapshot.
+                contextlib.nullcontext()
+                if review_item is not None
+                else WorkspaceSnapshots(
+                    workspace,
+                    run_dir,
+                    import_probe=grader.engine_health,
+                    interval_seconds=snapshot_seconds,
+                )
             ) as snapshots:
                 stage = "execution"
 
@@ -647,6 +673,8 @@ def _collect(
                         ),
                         "collector_endpoint": collector.endpoint,
                     }
+                if review_item is not None:
+                    arguments["workspace_read_only"] = True
                 try:
                     observed = host.run(
                         candidate,
@@ -713,7 +741,10 @@ def _collect(
                 if measured is not None
                 else measure(collector, observed.status, telemetry["adapter"])
             )
-        if observed.workspace_stopped:
+        if observed.workspace_stopped and review_item is not None:
+            stage = "harvest"
+            metadata["review"] = harvest(review_item, candidate.runtime, run_dir / "host")
+        elif observed.workspace_stopped:
             stage = "harvest"
             metadata["git_history"] = retain_git_history(workspace, run_dir)
             selection = snapshots.select()
@@ -776,6 +807,9 @@ def _collect(
                 canonical(metadata["measurements"]).decode() + "\n",
                 prefix=".observations-",
             )
+    if review_item is not None:
+        scores = missing_scores("review_run")
+        settle_outcome(observed, metadata.get("review"))
     metadata["execution"] = observed.to_dict()
     if metadata["measurements"] is None:
         from .observations import summarize_events

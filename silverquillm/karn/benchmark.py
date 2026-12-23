@@ -64,7 +64,7 @@ def load_benchmark(bench_root: Path, benchmark_id: str) -> Benchmark:
     except (OSError, ValueError):
         raise KarnError("benchmark_unavailable:" + benchmark_id) from None
     if is_review_config(config):
-        raise KarnError("benchmark_needs_review_item:" + benchmark_id)
+        raise KarnError("review_benchmark_is_never_graded:" + benchmark_id)
     try:
         if config.get("id", benchmark_id) != benchmark_id or not config["cards"]:
             raise ValueError

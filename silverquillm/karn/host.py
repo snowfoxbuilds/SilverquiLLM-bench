@@ -200,7 +200,9 @@ class DockerHost:
             executable=executable,
         )
 
-    def _stage(self, candidate, workspace, evidence, prompt, file_inputs, mount_bindings):
+    def _stage(
+        self, candidate, workspace, evidence, prompt, file_inputs, mount_bindings, read_only=False
+    ):
         mounts, named = [], {}
         for row in candidate.runtime["mounts"]:
             if row["name"] in mount_bindings:
@@ -218,7 +220,8 @@ class DockerHost:
                 raise KarnError("mount_binding_required:" + row["name"])
             named[row["name"]] = source
             if row.get("exposure", "container") == "container":
-                mounts.append(_mount(source, row["target"], row["access"] == "read_only"))
+                locked = read_only and source == workspace
+                mounts.append(_mount(source, row["target"], locked or row["access"] == "read_only"))
         inputs = dict(file_inputs)
         if prompt is not None:
             inputs["prompt"] = prompt.encode()
@@ -362,6 +365,7 @@ class DockerHost:
         model_endpoint: str | None = None,
         model_timeout_seconds: int = DEFAULT_REQUEST_TIMEOUT_SECONDS,
         login_lock_held: bool = False,
+        workspace_read_only: bool = False,
     ) -> HostResult:
         validate_budget(candidate, budget_seconds)
         candidate.verify(self.docker.inspect_image)
@@ -421,6 +425,8 @@ class DockerHost:
         }
         if test_toolchain is not None:
             result.host_configuration["test_toolchain"] = test_toolchain.to_dict()
+        if workspace_read_only:
+            result.host_configuration["workspace_read_only"] = True
         stage = "preparation"
         plugin = None
         mounts = []
@@ -480,6 +486,7 @@ class DockerHost:
                         prompt,
                         file_inputs or {},
                         mount_bindings or {},
+                        workspace_read_only,
                     )
                     for row in candidate.runtime["mounts"]:
                         if row["purpose"] == "output":
