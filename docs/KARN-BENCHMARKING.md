@@ -268,9 +268,11 @@ silverquillm run --build-output ~/bench-builds/roster-1 --construct bare-codex -
 
 In a batch the entry carries `review_item = "r01"` beside `benchmark = "fra-review"`.
 Either is refused without an item, and an item is refused on any other benchmark; the Results Repo must hold the item and its test results.
-The construct needs exactly one writable output mount, where it leaves `findings.json`, and no mount, declared file or `CODEX_HOME` inside its Workspace, which is mounted read-only.
-Nothing is graded, so no grader image is needed. The record holds the Findings in `run_metadata.review`; a run whose Findings are missing or malformed is `failed` at stage `findings`.
-`recover` works as for any run and keeps whatever Findings an interrupted review left. `regrade` and `grading-inputs` refuse the benchmark, and `results archive` skips its records.
+Before it takes a login, the run stages the item once and discards it, so an item that is not ready is refused with no run directory.
+The construct needs a Workspace mount and exactly one writable output mount, where it leaves `findings.json`, and no mount, declared file or `CODEX_HOME` inside its Workspace, which is mounted read-only.
+Nothing is graded, so no grader image and no grader's Python probe is needed. The record holds the Findings in `run_metadata.review`; a run whose Findings are missing or malformed is `failed` at stage `findings`.
+A Findings file that quotes a secret of the run's login is recorded as malformed and none of it is kept.
+`recover` works as for any run but keeps no Findings. `regrade` and `grading-inputs` refuse the benchmark, and `results archive` skips its records.
 
 ## Batches
 
