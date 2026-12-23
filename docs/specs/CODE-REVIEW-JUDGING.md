@@ -92,7 +92,9 @@ The baseline tells a defect the change introduced from an older one, which the o
 
 - Before a claim is confirmed or ruled neutral, someone who did not propose the ruling tries to refute it: the rule cited, what the test shows, where the fix lies, whether the change caused it where that matters, and whether it is a defect of its own. A wrong confirmed entry charges every reviewer for not reporting something untrue, so the lists aim to hold no false entry and accept that they are never complete.
 - Confirmed: it becomes a listed defect when it counts, and a neutral entry when it is unrelated to the implementation task ([What is reviewed](CODE-REVIEW-BENCHMARK.md#what-is-reviewed)).
-- When it is unclear whether an older fault or the change is to blame, and that decides whether the claim counts, it is neutral. A claim not shown to be true stays pending, never neutral.
+- Pending: a claim not shown to be true, and one whose origin decides whether it counts while that origin is unknown. Neutral is for what is known to be unrelated.
+  For example, another card fails in the reviewed Workspace and passes in the oracle, the baseline does not finish, and the code does not tell: the claim stays pending. Once its origin is shown, it is confirmed if the change broke the card and neutral if the card was already wrong.
+  When a target card misbehaves and the fix lies in a target card or the engine, the origin does not matter and the claim is confirmed.
 - Refuted: it becomes a known false claim.
   This takes a test showing the correct behaviour or a rule showing the claim is wrong.
 - Out of scope: a claim about style, missing tests, multiplayer or hypothetical cards becomes a neutral entry, since it breaks the prompt's rules without being false; it is counted and shown.
