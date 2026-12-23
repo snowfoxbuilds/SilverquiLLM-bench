@@ -70,6 +70,16 @@ def load_review_task(bench_root: Path, results_repo: Path, item: str, runtime: d
     return task
 
 
+def _visible_mounts(runtime: dict) -> dict[str, dict]:
+    """The mounts the container sees, by name. A host-only one has no target, and no declared
+    file may name it."""
+    return {
+        row["name"]: row
+        for row in runtime["mounts"]
+        if row.get("exposure", "container") == "container"
+    }
+
+
 def check_workspace_mounts(runtime: dict) -> None:
     """Refuse a definition that shows the reviewer no Workspace, or by which the host would
     mount or write anything below it.
@@ -77,11 +87,7 @@ def check_workspace_mounts(runtime: dict) -> None:
     A mount or file bound there would stay writable over the read-only Workspace, or put
     something of the host's among the files under review.
     """
-    mounts = {
-        row["name"]: row
-        for row in runtime["mounts"]
-        if row.get("exposure", "container") == "container"
-    }
+    mounts = _visible_mounts(runtime)
     workspaces = [row["target"] for row in mounts.values() if row["purpose"] == "workspace"]
     if not workspaces:
         raise KarnError("review_needs_a_workspace_mount")
@@ -107,10 +113,10 @@ def refuse_declared_findings_file(runtime: dict) -> None:
     The host would copy a declared result into the record by itself, past the check for login
     secrets and whatever the Findings come to.
     """
-    targets = {row["name"]: PurePosixPath(row["target"]) for row in runtime["mounts"]}
+    mounts = _visible_mounts(runtime)
     findings = PurePosixPath(findings_path(runtime))
     for row in runtime["files"]:
-        if targets[row["mount"]] / row["path"] == findings:
+        if PurePosixPath(mounts[row["mount"]]["target"]) / row["path"] == findings:
             raise KarnError("review_findings_file_is_declared:" + row["name"])
 
 
