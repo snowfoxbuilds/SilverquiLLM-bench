@@ -1435,3 +1435,32 @@ def test_executed_code_is_a_lower_bound_when_telemetry_saw_an_unread_tool_call(t
     for summary in (result, recovered):
         assert summary["executed_code"]["completeness"] == "partial"
         assert summary["executed_code"]["reasons"] == ["otel_tool_call_without_transcript"]
+
+
+@pytest.mark.parametrize("named", [{}, {"name": ["Bash"]}, {"name": {"a": 1}}])
+def test_a_call_without_a_usable_name_is_unread_and_later_rows_survive(tmp_path, named):
+    damaged = {"type": "tool_use", "id": "toolu_01", "input": {"command": "ls"}, **named}
+    transcript = [
+        prompt(),
+        *assistant("msg_01", "req_01", [damaged], stop="tool_use"),
+        *assistant(
+            "msg_02",
+            "req_02",
+            [{**tool_use("toolu_02"), "input": {"command": "pytest"}}],
+            stop="end_turn",
+        ),
+    ]
+    result, recovered, _ = collect(
+        tmp_path, transcript, api_payload("req_01"), api_payload("req_02")
+    )
+    for summary in (result, recovered):
+        assert summary["executed_code"] == {
+            "value": {"commands": 1, "kinds": {"pytest": 1}, "unparsed": 1},
+            "completeness": "partial",
+            "reasons": ["shell_call_unparsed"],
+        }
+        assert summary["agent_turns"]["tool_calls"]["value"] == 2
+        assert len(summary["requests"]) == 2
+    if not named:
+        # A name of the wrong type was always flagged as a rejected label; a missing one not.
+        assert result["usage"]["completeness"] == "complete"

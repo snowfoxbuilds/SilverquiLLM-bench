@@ -23,7 +23,7 @@ from typing import Any
 
 from silverquillm.safe_files import TreeLimitExceeded, iter_regular_files, open_directory
 
-from .executed_code import CLAUDE_SHELL_TOOLS, claude_tool_kinds
+from .executed_code import CLAUDE_SHELL_TOOLS, claude_tool_fields
 from .observations import (
     CodexTelemetryCollector,
     _fingerprint,
@@ -296,7 +296,6 @@ def normalize_transcript(lines: Iterable[str]) -> tuple[list[dict[str, Any]], li
                     call = _shaped(block.get("id"), "tool_use", problems)
                     if call:
                         # Only which kinds of code the command runs, never the command.
-                        kinds = claude_tool_kinds(block.get("name"), block.get("input"))
                         tools[call] = base(
                             "tool_call",
                             "tool:" + call,
@@ -304,7 +303,7 @@ def normalize_transcript(lines: Iterable[str]) -> tuple[list[dict[str, Any]], li
                             call_id=call,
                             tool_name=_shaped(block.get("name"), "tool_name", problems)
                             or "tool_use",
-                            **({} if kinds is None else {"executed_code": kinds}),
+                            **claude_tool_fields(block.get("name"), block.get("input")),
                         )
                     else:
                         problems.append("native_tool_identity_missing")
@@ -646,7 +645,8 @@ def summarize_claude_events(
     }
     # Like the usage notes: a flag for analysis, outside ``coverage``.
     measurements["executed_code"] = derive_executed_code(
-        [e for e in rows if e["kind"] == "tool_call" and e.get("tool_name") in CLAUDE_SHELL_TOOLS],
+        rows,
+        CLAUDE_SHELL_TOOLS,
         [reason for reason in reasons if reason in _TOOL_CALL_REASONS],
         present=bool(sessions),
     )
