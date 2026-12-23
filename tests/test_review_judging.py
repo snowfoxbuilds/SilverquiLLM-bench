@@ -1566,15 +1566,17 @@ def _uncomparable(repo: Repo) -> list[tuple]:
 
 def test_separate_claims_no_one_can_compare_are_no_measure_of_the_judges(repo):
     measured = measure_accuracy(repo.root, labels(repo, *_uncomparable(repo)), "Beta")
-    assert measured["finding_to_list"] == {
-        "asked": 1,
-        "uncompared": 1,
+    nothing = {
+        "asked": 0,
+        "uncompared": 0,
         "agreed": 0,
         "accurate": 0,
         "accuracy": None,
         "meets_threshold": None,
         "wrong": [],
     }
+    assert measured["finding_to_list"] == {**nothing, "asked": 1, "uncompared": 1}
+    assert measured["root_causes_named"] == nothing
 
 
 def test_uncompared_findings_leave_the_others_accuracy_as_it_is(repo):
@@ -1582,9 +1584,12 @@ def test_uncompared_findings_leave_the_others_accuracy_as_it_is(repo):
     repo.review("two", finding("a"), finding("b"))
     repo.judge()
     rows += [("two", 0, ["d01"]), ("two", 1, ["d01"])]
-    measured = measure_accuracy(repo.root, labels(repo, *rows), "Beta")["finding_to_list"]
+    both = measure_accuracy(repo.root, labels(repo, *rows, causes=["d01"]), "Beta")
+    measured, named = both["finding_to_list"], both["root_causes_named"]
     assert (measured["asked"], measured["uncompared"]) == (3, 1)
     assert (measured["agreed"], measured["accurate"], measured["accuracy"]) == (2, 1, 0.5)
+    # Both judges matched d01 to the uncompared Finding too, and denied its root cause.
+    assert (named["asked"], named["agreed"], named["wrong"]) == (1, 1, ["two finding 0 d01"])
 
 
 @pytest.mark.parametrize("named, more", [(["d01"], True), (["d01", "d02"], False)])
