@@ -133,6 +133,16 @@ _TOOL_CALL_REASONS = _TRANSCRIPT_REASONS | {
 }
 
 
+def _unmatchable_shell_result(event: dict) -> bool:
+    """A tool result that may be a shell's and names no call, so no transcript accounts for it."""
+    attrs = event["attributes"]
+    return (
+        event["kind"] == "claude_code.tool_result"
+        and not attrs.get("tool_use_id")
+        and attrs.get("tool_name") in (None, *CLAUDE_SHELL_TOOLS)
+    )
+
+
 def _shaped(value: Any, shape: str, problems: list[str]) -> str | None:
     """``value`` when it has the label's real shape; anything else is dropped and flagged."""
     if value is None:
@@ -646,10 +656,13 @@ def summarize_claude_events(
         ),
     }
     # Like the usage notes: a flag for analysis, outside ``coverage``.
+    unread = [reason for reason in reasons if reason in _TOOL_CALL_REASONS]
+    if any(_unmatchable_shell_result(event) for event in otel):
+        unread.append("otel_shell_result_without_call_id")
     measurements["executed_code"] = derive_executed_code(
         rows,
         CLAUDE_SHELL_TOOLS,
-        [reason for reason in reasons if reason in _TOOL_CALL_REASONS],
+        unread,
         present=bool(sessions),
     )
     return measurements

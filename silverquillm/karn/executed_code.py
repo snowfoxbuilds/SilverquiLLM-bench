@@ -81,7 +81,8 @@ _WRAPPERS = {
 _READING_MODULES = {"ast", "json.tool", "py_compile", "tokenize"}
 _PREFIXES = {"!", "{", "do", "elif", "else", "if", "then", "until", "while"}
 _CLOSERS = {"}", "done", "fi"}
-_INFORMS = (["--version"], ["--help"], ["-h"], ["-V"])
+_VERSIONS = (["--version"], ["-V"])
+_INFORMS = (*_VERSIONS, ["--help"], ["-h"])
 
 # In a word, what a variable and a command substitution stand for.
 _VARIABLE, _SUBSTITUTED = "\1", "\2"
@@ -335,7 +336,7 @@ def _program_kinds(words: list[str], body: list[str], depth: int) -> list[str]:
     if _PYTHON.fullmatch(name):
         return _python_kinds(arguments)
     if name == "pytest":
-        return [] if arguments in _INFORMS else ["pytest"]
+        return [] if arguments in _VERSIONS else ["pytest"]  # its help imports conftest.py
     if "/" in program and not program.startswith(("/bin/", "/usr/bin/")):
         return ["other_file"]
     if name in _READERS:
@@ -474,7 +475,7 @@ def _python_kinds(arguments: list[str]) -> list[str]:
             if not rest or not re.fullmatch(r"[\w.]+", rest[0]):
                 return [UNPARSED]
             if rest[0] == "pytest":
-                return [] if rest[1:] in _INFORMS else ["pytest"]
+                return [] if rest[1:] in _VERSIONS else ["pytest"]
             return [] if rest[0] in _READING_MODULES else ["python_module"]
         if not re.fullmatch(r"-[BbEIOPqsSu]+", argument):
             return [UNPARSED]
