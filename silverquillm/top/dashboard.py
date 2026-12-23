@@ -623,7 +623,7 @@ class RunningPane(Vertical):
         elapsed = run.elapsed_seconds(now)
         stage = fmt.stage(run.stage, theme)
         stage.append(f"\n  {fmt.duration(elapsed)}", style=theme.style("text"))
-        where = fmt.badge(run.benchmark, theme)
+        where = fmt.badge(run.benchmark, theme, run.review_item)
         login = run.login_profile.partition("/")[2] if run.login_profile else fmt.DASH
         where.append(
             f"\n{theme.glyph('tapped')} {login}", style=theme.style(fmt.provider_role(run.provider))
@@ -703,7 +703,7 @@ class QueuedPane(VerticalScroll):
             for queued in batch.runs:
                 total += 1
                 run = Text("  ")
-                run.append_text(fmt.badge(queued.benchmark, theme))
+                run.append_text(fmt.badge(queued.benchmark, theme, queued.review_item))
                 run.pad_right(max(0, QUEUED_BENCHMARK_WIDTH - run.cell_len))
                 run.append(f"{fmt.short_duration(queued.budget_seconds):>4}  ", style=muted)
                 run.append(queued.candidate.label, style=theme.style("text"))

@@ -484,8 +484,15 @@ def _recover(
         previous_record is not None and previous_record.candidate != identity
     ):
         raise KarnError("retained_definition_identity_mismatch")
-    benchmark = load_benchmark(bench_root, inputs["benchmark"])
-    grader = grader or _recovery_grader(inputs, grader_image, grading_timeout)
+    # A review is never graded, so its recovery needs neither the benchmark nor a grader. It
+    # keeps no Findings either: an interrupted review is never judged, and the login's secrets
+    # may have rotated since, so what the file quotes could no longer be checked.
+    review_item = inputs.get("review_item")
+    if review_item is not None:
+        grader = None
+    else:
+        benchmark = load_benchmark(bench_root, inputs["benchmark"])
+        grader = grader or _recovery_grader(inputs, grader_image, grading_timeout)
     profile = login_profile(state_root, inputs["login"])
     observed = HostResult(
         run_id,
@@ -596,7 +603,7 @@ def _recover(
         stdout=run_dir / "host" / "stdout.log",
     )
     snapshots = WorkspaceSnapshots(
-        run_dir / "workspace", run_dir, import_probe=grader.engine_health
+        run_dir / "workspace", run_dir, import_probe=grader and grader.engine_health
     )
     try:
         snapshots.entries = json.loads((run_dir / "snapshots.json").read_text())
@@ -605,7 +612,9 @@ def _recover(
     previous_selection = run_dir / "grading-source.json"
     grading_failure = None
     try:
-        if (
+        if review_item is not None:
+            selection = None
+        elif (
             previous_record is not None
             or previous_selection.exists()
             or (run_dir / "workspace_final").exists()
@@ -616,7 +625,9 @@ def _recover(
             )
         else:
             selection = snapshots.select()
-        scores = missing_scores("no_usable_recovered_workspace")
+        scores = missing_scores(
+            "no_usable_recovered_workspace" if review_item is None else "review_run"
+        )
     except GraderError as error:
         selection, grading_failure = None, error
         scores = missing_scores("grading_container_failed:" + error.reason)
@@ -634,10 +645,11 @@ def _recover(
         "login_profile": inputs["login"],
         "execution": observed.to_dict(),
         "grading_source": selection,
-        "grading_isolation": grader.isolation(),
         "measurements": measurements,
-        "git_history": retain_git_history(run_dir / "workspace", run_dir),
     }
+    if review_item is None:
+        metadata["grading_isolation"] = grader.isolation()
+        metadata["git_history"] = retain_git_history(run_dir / "workspace", run_dir)
     if "test_toolchain" in inputs:
         # Recovery never relaunches the candidate; the toolchain is the one the run started with.
         metadata["test_toolchain"] = inputs["test_toolchain"]
@@ -654,7 +666,7 @@ def _recover(
             else {"model_sha256_verified": None, **inputs["model_server"]}
         )
         metadata["native_telemetry"] = telemetry
-    if benchmark.identity != inputs["benchmark_identity"]:
+    if review_item is None and benchmark.identity != inputs["benchmark_identity"]:
         scores = missing_scores("benchmark_changed_since_run_started")
     elif selection and selection["selected"]:
         try:
@@ -697,7 +709,7 @@ def _recover(
             "run_id": record_id,
             "candidate": identity.to_dict(),
             "candidate_hash": identity.hash,
-            "benchmark": benchmark.id,
+            "benchmark": inputs["benchmark"],
             "budget_seconds": inputs["budget_seconds"],
             "run_metadata": metadata,
             "artifact_pointers": pointers,

@@ -99,7 +99,7 @@ def header(shown: Shown, now: datetime, theme: Theme) -> Table:
             if label:
                 left.append(f"  {label}", style=theme.style("muted"))
         left.append("\n")
-    left.append_text(fmt.badge(benchmark, theme))
+    left.append_text(fmt.badge(benchmark, theme, live.run.review_item if live else None))
     left.append(f"{theme.glyph('sep')}{login or fmt.DASH}", style=theme.style("muted"))
     if summary is not None and summary.host_label:
         left.append(f"{theme.glyph('sep')}host {summary.host_label}", style=theme.style("muted"))

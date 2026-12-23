@@ -80,16 +80,23 @@ def load_review_benchmark(bench_root: Path) -> ReviewBenchmark:
     return ReviewBenchmark(config, load_benchmark(bench_root, reviewed), template)
 
 
-def findings_path(runtime: dict) -> str:
-    """Where a candidate writes its Findings: its definition's writable output mount."""
-    targets = [
-        mount["target"]
+def output_mount(runtime: dict) -> dict:
+    """The definition's one output mount a candidate can write."""
+    mounts = [
+        mount
         for mount in runtime["mounts"]
-        if mount["purpose"] == "output" and mount["access"] == "read_write"
+        if mount["purpose"] == "output"
+        and mount["access"] == "read_write"
+        and mount.get("exposure", "container") == "container"
     ]
-    if len(targets) != 1:
+    if len(mounts) != 1:
         raise KarnError("review_needs_one_writable_output_mount")
-    return str(PurePosixPath(targets[0]) / FINDINGS_FILE)
+    return mounts[0]
+
+
+def findings_path(runtime: dict) -> str:
+    """Where a candidate writes its Findings, inside its container."""
+    return str(PurePosixPath(output_mount(runtime)["target"]) / FINDINGS_FILE)
 
 
 @dataclass(frozen=True)

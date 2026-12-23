@@ -349,8 +349,10 @@ def provider_role(provider: str | None) -> str:
     return provider if provider in ("claude", "codex") else "provider"
 
 
-def badge(benchmark: str | None, theme: Theme) -> Text:
+def badge(benchmark: str | None, theme: Theme, review_item: str | None = None) -> Text:
     symbol = theme.badge(benchmark)
     text = Text(f"{symbol} " if symbol else "", style=theme.style("accent", bold=True))
     text.append(benchmark or DASH, style=theme.style("text"))
+    if review_item:
+        text.append(f" {review_item}", style=theme.style("muted"))
     return text

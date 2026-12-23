@@ -31,6 +31,8 @@ from silverquillm.results_repo import (
     RunRecordExistsError,
     suite_keys,
 )
+from silverquillm.review.findings import validate_review_block
+from silverquillm.review.layout import BENCHMARK_ID as REVIEW_BENCHMARK
 
 from .benchmark import is_benchmark_id
 from .definition import (
@@ -52,6 +54,15 @@ from .provenance import valid as provenance_valid
 
 SCHEMA_VERSION = 3
 SCHEMA_VERSIONS = (2, 3)
+#: What a graded run's metadata holds and a code review run's never does.
+GRADED_RUN_KEYS = (
+    "test_toolchain",
+    "grading_isolation",
+    "grading_inputs",
+    "grading_failure",
+    "baseline_comparison",
+    "git_history",
+)
 #: The suites the baseline comparison compares with the unmodified Workspace.
 COMPARED_SUITES = ("fdn", "engine")
 RECORD_LOCK_SECONDS = 120
@@ -322,6 +333,48 @@ class KarnRunRecord:
             else:
                 _validate_schema_2_comparison(self.run_metadata[current])
         validate_scores(self.scores, version)
+        self._validate_review(execution)
+
+    def _validate_review(self, execution: dict) -> None:
+        """A code review run is never graded and completes only with valid Findings; no other
+        run carries a review. Only a run that ended before its Findings could be read has none."""
+        metadata = self.run_metadata
+        if self.benchmark != REVIEW_BENCHMARK:
+            if "review" in metadata:
+                raise InvalidRunRecordError("only a code review run carries a review")
+            return
+        if (
+            metadata["grading_source"] is not None
+            or any(key in metadata for key in GRADED_RUN_KEYS)
+            or any(
+                score["evaluated"] or score.get("missing_reasons") != ["review_run"]
+                for score in self.scores.values()
+            )
+        ):
+            raise InvalidRunRecordError("a code review run is never graded")
+        status = None
+        if "review" in metadata:
+            try:
+                block = validate_review_block(metadata["review"])
+            except KarnError as error:
+                raise InvalidRunRecordError(f"invalid review: {error}") from None
+            status = block["findings_status"]
+            staged = metadata["benchmark_input"]
+            if not isinstance(staged, dict) or staged.get("review_item") != block["item"]:
+                raise InvalidRunRecordError("the review is of another item than was staged")
+            if not execution["workspace_stopped"]:
+                raise InvalidRunRecordError("Findings were read before the reviewer stopped")
+        elif (
+            execution["workspace_stopped"]
+            and metadata.get("benchmark_input") is not None
+            and execution["status"] != "interrupted"
+            and "collection_error" not in metadata
+        ):
+            raise InvalidRunRecordError("a finished review records what Findings it left")
+        if execution["status"] == "completed" and status != "valid":
+            raise InvalidRunRecordError("a review completes only with valid Findings")
+        if execution.get("failure_stage") == "findings" and status == "valid":
+            raise InvalidRunRecordError("a review with valid Findings did not fail on them")
 
 
 def validate_subagents(measurements) -> None:

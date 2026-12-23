@@ -110,6 +110,7 @@ See [Karn benchmarking](docs/KARN-BENCHMARKING.md) for batches, recovery, retain
 | `silverquillm run --build-output … --construct … --benchmark …` | Execute a prebuilt Karn construct, grade its work in the grader container, and retain implementation and efficiency observations. |
 | `silverquillm scheduler [--once] [--replay-without-state ID]` | Execute due Karn batches in the batch directory, in queue order, through the same run lifecycle. |
 | `silverquillm recover RUN_ID [--stop]` | Settle an interrupted or killed run from its retained evidence and write its record, without rerunning work. |
+| `silverquillm run … --benchmark fra-review --review-item ITEM` | Have a construct review one Review Item from a read-only Workspace; the record keeps its Findings and nothing is graded. |
 | `silverquillm regrade --benchmark … --out DIR [--run ID] [--candidate HASH]` | Re-grade retained runs on the current Audited Tests and grading inputs, writing new scores to DIR; records are never changed. |
 | `silverquillm queue ls [--json]` | One-shot, read-only view of the batch queue, including interrupted, partially observed, and unsupported batches. |
 | `silverquillm queue pause\|drain\|resume` | Stop launching new runs (drain also stops the scheduler once nothing is in flight), or launch again; runs in flight are never interrupted. |

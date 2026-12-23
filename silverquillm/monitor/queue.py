@@ -36,6 +36,7 @@ class QueuedRun:
     budget_seconds: int
     candidate: CandidateDisplay
     launch_group: str | None = None
+    review_item: str | None = None
 
 
 @dataclass(frozen=True)
@@ -200,6 +201,7 @@ def queued_batches(batches_dir: Path | None) -> list[QueuedBatch]:
                 spec.get("budget_seconds", 86400),
                 _candidate(spec["build_output"], spec["construct"]),
                 spec.get("launch_group"),
+                spec.get("review_item"),
             )
             for index, spec in enumerate(specs)
             if index >= started

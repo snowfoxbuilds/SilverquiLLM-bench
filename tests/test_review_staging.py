@@ -480,11 +480,11 @@ def test_the_stage_command_prints_the_digest_a_campaign_needs(staged, tmp_path):
 
 
 def test_a_review_benchmark_is_loaded_only_with_an_item():
-    with pytest.raises(KarnError, match="benchmark_needs_review_item:fra-review"):
+    with pytest.raises(KarnError, match="review_benchmark_is_never_graded:fra-review"):
         load_benchmark(REPO, "fra-review")
     assert load_review_benchmark(REPO).reviewed.id == "fra-hard-v2"
     refused = CliRunner().invoke(main, ["grading-inputs", "fra-review", "--bench-root", str(REPO)])
-    assert refused.exit_code == 1 and "benchmark_needs_review_item" in refused.output
+    assert refused.exit_code == 1 and "review_benchmark_is_never_graded" in refused.output
 
 
 def test_a_review_benchmark_has_no_net_card_score_and_is_no_broken_checkout():

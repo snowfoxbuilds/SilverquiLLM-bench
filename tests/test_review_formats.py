@@ -53,6 +53,7 @@ from silverquillm.review.judgments import (
 )
 from silverquillm.review.layout import Layout
 
+from .review_fixtures import as_review
 from .test_monitor import CANDIDATE_HASH as SOURCE
 from .test_monitor import IDENTITY, OTHER_HASH, OTHER_IDENTITY, valid_record
 
@@ -439,16 +440,7 @@ def archived_source(repo: Path, run_id: str, *, base="base", status="completed",
 
 
 def recorded_review(repo: Path, run_id="review-1", *, item="r01", identity=IDENTITY) -> None:
-    review = valid_record(run_id, identity=identity)
-    review.manifest["benchmark"] = "fra-review"
-    review.run_metadata["review"] = {
-        "item": item,
-        "findings_status": "valid",
-        "findings_problem": None,
-        "findings": [FINDING],
-        "findings_digest": findings_digest([FINDING]),
-    }
-    write_record(repo, review)
+    write_record(repo, as_review(valid_record(run_id, identity=identity), item, [FINDING]))
 
 
 JUDGES = Judges(

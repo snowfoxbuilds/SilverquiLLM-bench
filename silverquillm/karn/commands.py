@@ -87,6 +87,11 @@ def common_options(function):
 )
 @click.option("--construct", required=True)
 @click.option("--benchmark", "benchmark_id", required=True)
+@click.option(
+    "--review-item",
+    metavar="ITEM",
+    help="The Review Item to review; required on fra-review, refused on any other benchmark.",
+)
 @click.option("--budget-seconds", type=click.IntRange(min=1), default=86400, show_default=True)
 @click.option("--snapshot-seconds", type=click.FloatRange(min=0.1), default=60, show_default=True)
 @click.option(
@@ -99,7 +104,11 @@ def common_options(function):
 @ALLOW_DIRTY_OPTION
 @common_options
 def run(**options):
-    """Execute a fixed definition and image, grade available work, and retain a record."""
+    """Execute a fixed definition and image, grade available work, and retain a record.
+
+    On fra-review the candidate reviews one Review Item: nothing is graded, and the record
+    keeps its Findings.
+    """
     from .execution import run_benchmark
     from .model_server import ModelServerBusyError
     from .records import RecordWritePendingError

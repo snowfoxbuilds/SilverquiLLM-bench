@@ -62,6 +62,8 @@ class LiveRun:
     """The run is served by a bench-started model server."""
     gpu_slot: str | None = None
     """The GPU Slot its server claimed; None also for a host's one unpinned slot."""
+    review_item: str | None = None
+    """The Review Item a code review run reviews."""
 
     @property
     def started_at(self) -> datetime | None:
@@ -450,6 +452,7 @@ def _live_run(
         record=verdict.record,
         model_server=bool(served),
         gpu_slot=gpu_slot if isinstance(gpu_slot, str) else None,
+        review_item=item if isinstance(item := run_input.get("review_item"), str) else None,
     )
 
 
