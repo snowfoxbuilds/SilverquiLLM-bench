@@ -7,8 +7,8 @@ one per command that runs code, and never any of the command's text.
 
 This is a plain reading of shell syntax, not a sandbox: a command is counted once as written,
 whether it ran no times or many, and a program that hides an interpreter inside its own
-arguments (``awk``'s ``system``, ``git bisect run``) is not seen. What cannot be read is
-labelled ``UNPARSED``, so a count is never silently short.
+arguments (``awk``'s ``system``, ``git bisect run``) is not seen. It never guesses: what is not
+plainly readable is labelled ``UNPARSED``, beside the kinds that are known.
 """
 
 from __future__ import annotations
@@ -70,21 +70,33 @@ _WRAPPERS = {
 # ``<tool> run [options] <command>``.
 _RUNNERS = {
     "uv": {
-        "--with", "--with-requirements", "--python", "-p", "--project", "--directory", "--extra",
-        "--group", "--package", "--env-file", "--index-url",
+        "--with", "-w", "--with-editable", "--with-requirements", "--python", "-p", "--project",
+        "--directory", "--extra", "--group", "--package", "--env-file", "--index-url", "--index",
     },
     "poetry": {"-C", "--directory", "-P", "--project"},
     "pipenv": set(),
     "coverage": {"--source", "--omit", "--include", "--rcfile", "--data-file"},
 }  # fmt: skip
+# Their options that take no value. Any other might take the next word, which would then pass
+# for the program, so a command with one is unparsed.
+_FLAGS = {
+    "-0", "-E", "-H", "-a", "-c", "-f", "-i", "-l", "-n", "-p", "-q", "-r", "-t", "-v", "-w", "-x",
+    "--active", "--all-extras", "--all-groups", "--all-packages", "--branch", "--dev", "--exact",
+    "--foreground", "--frozen", "--ignore-environment", "--isolated", "--locked", "--no-cache",
+    "--no-dev", "--no-project", "--no-run-if-empty", "--no-sync", "--null", "--offline",
+    "--preserve-env", "--preserve-status", "--quiet", "--verbose",
+}  # fmt: skip
+# What ``<tool> run`` takes in the program's place, as python does.
+_RUN_MODES = {"-", "-m", "--module", "-s", "--script", "--gui-script"}
 _SKIPPED_WORDS = {
     "if", "then", "elif", "else", "while", "until", "do", "!", "{", "}", "fi", "done", "esac",
 }  # fmt: skip
 _WORD_LISTS = {"for", "case", "select", "function"}
 _SYSTEM_DIRECTORIES = ("/bin/", "/usr/", "/sbin/")
-_ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)", re.DOTALL)
+_ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)", re.DOTALL)
 _ANSI_QUOTED = re.compile(r"\$'((?:\\.|[^'\\])*)'", re.DOTALL)
-_HEREDOC = re.compile(r"<<(-?)[ \t]*(['\"]?)([^\s'\";|&<>()]+)\2")
+_HEREDOC = re.compile(r"<<(-?)[ \t]*(['\"]?)([^\s'\";|&<>()]+)\2(?=[\s;|&<>()]|\Z)")
+_ARITHMETIC = re.compile(r"\$?\(\((?:[^;`'\"\\\n$]|\$(?!\())*?\)\)")
 _REDIRECTION = re.compile(r"<<<|<>|>>|>\||[<>]&?")
 _VARIABLE = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})\Z")
 
@@ -105,7 +117,8 @@ class _Reader:
     def __init__(self, text: str, depth: int):
         self.text, self.depth, self.position = text, depth, 0
         self.commands: list[_Command] = []
-        self.pending: list[tuple[_Command, str, bool]] = []
+        self.pending: list[tuple[_Command, str, bool, bool]] = []
+        self.unread = False
 
     def read(self, closing: str | None = None) -> None:
         """Read commands up to ``closing``, or to the end of the text."""
@@ -149,7 +162,7 @@ class _Reader:
                 self.position = end + 1
             elif char == '"':
                 self.position += 1
-                word = (word or "") + self._double_quoted()
+                word = (word or "") + self._expanded('"')
             elif char == "$" and following == "'":
                 quoted = _ANSI_QUOTED.match(text, self.position)
                 if quoted is None:
@@ -169,7 +182,7 @@ class _Reader:
                 end = text.find("\n", self.position)
                 self.position = len(text) if end < 0 else end
             elif char == "(" and following == "(" and word is None and not command.words:
-                self.position = self._find("))", self.position) + 2
+                self._arithmetic()
             elif char == "&" and following == ">":
                 end_word()
                 self.position += 1
@@ -195,15 +208,17 @@ class _Reader:
             raise _Unreadable
         return end
 
-    def _double_quoted(self) -> str:
+    def _expanded(self, closing: str | None = None) -> str:
+        """Read text in which only expansions are special, up to ``closing`` or to the end:
+        double quotes, and the body of an unquoted heredoc. An expansion's value is unknown."""
         parts = []
         while self.position < len(self.text):
             char = self.text[self.position]
             following = self.text[self.position + 1 : self.position + 2]
-            if char == '"':
+            if char == closing:
                 self.position += 1
                 return "".join(parts)
-            if char == "\\":
+            if char == "\\" and following and following in ("$", "`", "\\", "\n", closing):
                 parts.append("" if following == "\n" else following)
                 self.position += 2
             elif char == "`" or (char == "$" and following in ("(", "{")):
@@ -211,24 +226,52 @@ class _Reader:
             else:
                 parts.append(char)
                 self.position += 1
-        raise _Unreadable
+        if closing is not None:
+            raise _Unreadable
+        return "".join(parts)
 
     def _nested(self, closing: str) -> None:
         self.depth += 1
         self.read(closing)
         self.depth -= 1
 
+    def _arithmetic(self) -> None:
+        found = _ARITHMETIC.match(self.text, self.position)
+        if found is None:
+            raise _Unreadable
+        self.position = found.end()
+
+    def _parameter(self) -> str:
+        """Skip one ``${...}``, reading the commands in its default or pattern."""
+        text, start = self.text, self.position
+        self.position += 2
+        self.depth += 1
+        if self.depth > MAX_DEPTH:
+            raise _Unreadable
+        while self.position < len(text):
+            char = text[self.position]
+            if char == "}":
+                self.position += 1
+                self.depth -= 1
+                return text[start : self.position]
+            if char in "'\"":
+                raise _Unreadable
+            if char == "`" or text.startswith(("$(", "${"), self.position):
+                self._expansion()
+            else:
+                self.position += 2 if char == "\\" else 1
+        raise _Unreadable
+
     def _expansion(self) -> str:
         """Skip one expansion, reading the commands in it; its value stays unknown."""
         text, start = self.text, self.position
         if text.startswith("$((", start):
-            self.position = self._find("))", start) + 2
+            self._arithmetic()
         elif text.startswith("$(", start):
             self.position += 2
             self._nested(")")
         elif text.startswith("${", start):
-            self.position = self._find("}", start) + 1
-            return text[start : self.position]
+            return self._parameter()
         else:
             self.position += 1
             self._nested("`")
@@ -245,15 +288,17 @@ class _Reader:
             found = _HEREDOC.match(text, start)
             if found is None:
                 raise _Unreadable
-            self.pending.append((command, found[3].replace("\\", ""), bool(found[1])))
+            quoted = bool(found[2]) or "\\" in found[3]
+            self.pending.append((command, found[3].replace("\\", ""), bool(found[1]), quoted))
             self.position = found.end()
             return False
         self.position = _REDIRECTION.match(text, start).end()
         return True
 
     def _heredocs(self) -> None:
-        """Take the bodies due after this line, so none is read as commands."""
-        for command, delimiter, indented in self.pending:
+        """Take the bodies due after this line, so none is read as commands. The shell still
+        runs the command substitutions of a body whose delimiter is not quoted."""
+        for command, delimiter, indented, quoted in self.pending:
             body = []
             while True:
                 if self.position >= len(self.text):
@@ -266,6 +311,14 @@ class _Reader:
                     break
                 body.append(line)
             command.heredoc = "\n".join(body)
+            if not quoted:
+                expander = _Reader(command.heredoc, self.depth)
+                try:
+                    command.heredoc = expander._expanded()
+                except _Unreadable:
+                    self.unread = True
+                self.unread |= expander.unread
+                self.commands += expander.commands
         self.pending = []
 
 
@@ -277,15 +330,17 @@ def shell_kinds(text: str, depth: int = 0) -> list[str]:
     try:
         reader.read()
     except _Unreadable:
+        reader.unread = True
+    if reader.unread:
         kinds.append(UNPARSED)
-    variables: dict[str, str] = {}
+    variables: dict[str, str | None] = {}
     for command in reader.commands:
         kinds += _command_kinds(command.words, command.heredoc, variables, depth)
     return kinds
 
 
 def _command_kinds(
-    words: list[str], heredoc: str | None, variables: dict[str, str], depth: int
+    words: list[str], heredoc: str | None, variables: dict[str, str | None], depth: int
 ) -> list[str]:
     words = list(words)
     assigned = {}
@@ -294,12 +349,14 @@ def _command_kinds(
             return []
         assignment = _ASSIGNMENT.fullmatch(words[0])
         if assignment:
-            assigned[assignment[1]] = assignment[2]
+            assigned[assignment[1]] = None if assignment[2] else assignment[3]
         elif words[0] not in _SKIPPED_WORDS:
             break
         words.pop(0)
     if not words:
-        variables.update(assigned)
+        for name, value in assigned.items():
+            # Assigned twice, which value holds depends on what ran.
+            variables[name] = None if name in variables else value
         return []
     variable = _VARIABLE.match(words[0])
     if variable:
@@ -308,13 +365,27 @@ def _command_kinds(
     return _program_kinds(words, heredoc, depth)
 
 
-def _after_options(arguments: list[str], valued: set[str]) -> list[str]:
-    """The arguments from the first that is neither an option nor an option's value."""
+def _after_options(arguments: list[str], valued: set[str]) -> list[str] | None:
+    """The arguments from the first that is neither an option nor an option's value, or None
+    after an option that might take the next word."""
     index = 0
     while index < len(arguments) and arguments[index].startswith("-"):
-        if arguments[index] == "--":
+        argument = arguments[index]
+        if argument == "--":
             return arguments[index + 1 :]
-        index += 2 if arguments[index] in valued else 1
+        if argument in valued:
+            index += 1
+        elif argument in _RUN_MODES or argument.startswith("--module="):
+            break
+        elif _informs(argument):
+            return []
+        elif not (
+            argument in _FLAGS
+            or argument[:2] in valued
+            or re.fullmatch(r"--[a-z-]+=.*|-[0-9]+", argument, re.DOTALL)
+        ):
+            return None
+        index += 1
     return arguments[index:]
 
 
@@ -329,7 +400,7 @@ def _program_kinds(words: list[str], heredoc: str | None, depth: int) -> list[st
     def inner(rest: list[str]) -> list[str]:
         return _program_kinds(rest, heredoc, depth + 1)
 
-    if "$" in name:
+    if "$" in name or name.startswith("-") or any(c.isspace() for c in name):
         return [UNPARSED]
     if _PYTHON.match(name):
         return _python_kinds(arguments)
@@ -346,6 +417,8 @@ def _program_kinds(words: list[str], heredoc: str | None, depth: int) -> list[st
         if name == "command" and arguments[:1] in (["-v"], ["-V"]):
             return []
         rest = _after_options(arguments, _WRAPPERS[name])
+        if rest is None:
+            return [UNPARSED]
         if name == "timeout":
             rest = rest[1:]
         while name in ("env", "sudo") and rest and _ASSIGNMENT.fullmatch(rest[0]):
@@ -353,15 +426,16 @@ def _program_kinds(words: list[str], heredoc: str | None, depth: int) -> list[st
         return inner(rest)
     if name in _RUNNERS:
         rest = _after_options(arguments, _RUNNERS[name])
-        if rest[:1] != ["run"]:
-            return []
-        if name == "coverage":
-            rest = rest[1:]
-            while rest and rest[0].startswith("--"):
-                rest = rest[2 if rest[0] in _RUNNERS[name] else 1 :]
-            return _python_kinds(rest)  # what remains is python's own: -m or a script
-        rest = _after_options(rest[1:], _RUNNERS[name])
-        return ["python_file"] if rest and rest[0].endswith(".py") else inner(rest)
+        if rest is None:
+            return [UNPARSED]
+        rest = _after_options(rest[1:], _RUNNERS[name]) if rest[:1] == ["run"] else []
+        if rest is None:
+            return [UNPARSED]
+        if rest and (rest[0] in _RUN_MODES or rest[0].startswith("--module=")):
+            return _mode_kinds(rest[0], rest[1:])
+        if rest and (name == "coverage" or (name == "uv" and rest[0].endswith(".py"))):
+            return ["python_file"]
+        return inner(rest)
     if name == "find":
         kinds = []
         for index, argument in enumerate(arguments):
@@ -375,6 +449,26 @@ def _program_kinds(words: list[str], heredoc: str | None, depth: int) -> list[st
     if "/" in program and not program.startswith(_SYSTEM_DIRECTORIES):
         return ["other_file"]
     return []
+
+
+def _mode_kinds(mode: str, arguments: list[str]) -> list[str]:
+    if mode == "-":
+        return ["python_inline"]
+    if mode.startswith("--module="):
+        return _module_kinds([mode.partition("=")[2], *arguments])
+    return _module_kinds(arguments) if mode in ("-m", "--module") else ["python_file"]
+
+
+def _module_kinds(arguments: list[str]) -> list[str]:
+    """The kinds of ``python -m <arguments>``."""
+    if not arguments or "$" in arguments[0]:
+        return [UNPARSED]
+    module, rest = arguments[0], arguments[1:]
+    if module in ("pytest", "py.test"):
+        return _pytest_kinds(rest)
+    if module == "coverage":
+        return _program_kinds(arguments, None, 0)
+    return [] if module in _READING_MODULES else ["python_module"]
 
 
 def _informs(argument: str) -> bool:
@@ -404,13 +498,7 @@ def _python_kinds(arguments: list[str]) -> list[str]:
             if flag == "c":
                 return ["python_inline"]
             if flag == "m":
-                module = attached or (arguments[index] if index < len(arguments) else "")
-                rest = arguments[index if attached else index + 1 :]
-                if module in ("pytest", "py.test"):
-                    return _pytest_kinds(rest)
-                if module == "coverage":
-                    return _python_kinds(rest[1:]) if rest[:1] == ["run"] else []
-                return [] if module in _READING_MODULES else ["python_module"]
+                return _module_kinds([attached] * bool(attached) + arguments[index:])
             if flag in "WX":
                 index += not attached
                 break
@@ -456,100 +544,207 @@ def _interpreter_kinds(arguments: list[str]) -> list[str]:
 # Codex's code mode, the only shell access it offers GPT-6 models (observed on codex-cli
 # 0.179.0): a custom tool ``exec`` whose input is JavaScript calling
 # ``tools.exec_command({cmd: "..."})``. The rollout records the script, not the commands.
-_JS_STRING = re.compile(
-    r"""(?:String\.raw)?(?:'((?:\\.|[^'\\\n])*)'|"((?:\\.|[^"\\\n])*)"|`((?:\\.|[^`\\])*)`)""",
-    re.DOTALL,
-)
-_JS_CALL = re.compile(r"""\bexec_command["'\]]*\s*\(""")
-# ``cmd: <value>``, or the shorthand ``{cmd}``, whose value is the constant of that name.
-_JS_CMD = re.compile(r"""["']?\bcmd["']?\s*:\s*|(?<=[{,])\s*(?=cmd\s*[,}])""")
 _JS_NAME = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
-_JS_ARGUMENT_END = re.compile(r"\s*[,}]")
-_JS_STATEMENT_END = re.compile(r"[ \t]*(?:[;\n]|\Z)")
-_JS_STDIN = re.compile(r"\bwrite_stdin\b")
-_JS_CHARS = re.compile(r"""["']?\bchars["']?\s*:\s*""")
+_JS_QUOTED = re.compile(r"""'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*\"""", re.DOTALL)
+_JS_TEMPLATE = re.compile(r"`(?:\\.|[^`\\])*`", re.DOTALL)
+# Bounded, so that a line of unclosed brackets is not scanned to its end from every slash.
+_JS_REGEX = re.compile(r"/(?:\\.|\[(?:\\.|[^\]\\\n]){0,500}\]|[^/\\\[\n]){1,1000}/[a-z]*")
 _JS_ESCAPE = re.compile(
     r"\\(?:u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(.))", re.DOTALL
 )
-_JS_ESCAPED = {
-    "n": "\n",
-    "t": "\t",
-    "r": "\r",
-    "\n": "",
-    "0": "\0",
-    "b": "\b",
-    "f": "\f",
-    "v": "\v",
-}
+_JS_ESCAPED = {"n": "\n", "t": "\t", "r": "\r", "\n": "", "b": "\b", "f": "\f", "v": "\v"}
+# Every way to the nested tools: the ``tools`` object, or something that could reach it unseen.
+_JS_TOOLS = re.compile(r"(?<![\w$.])(?:tools|globalThis|eval|Function)(?![\w$])")
+_JS_TOOL_CALL = re.compile(r"tools\s*\.\s*([A-Za-z_$][\w$]*)\s*(\()?")
+_JS_BRACKET = re.compile(r"[()\[\]{},]")
+_JS_LITERAL_END = re.compile(r"[ \t]*(?:[;,]|\Z|\n\s*(?:[A-Za-z_$}]|\Z))")
 
 
-def _js_text(found: re.Match) -> str:
-    """A JavaScript string literal's value; a template's ``${...}`` becomes an unset variable."""
-    text = next(group for group in found.groups() if group is not None)
-    if found[3] is not None:
-        text = re.sub(r"(?<!\\)\$\{[^}]*\}", "${JS}", text)
-    if found[0].startswith("String.raw"):
-        return text
+def _js_value(body: str) -> str | None:
+    """The value of a string literal's body, None with an escape this does not know."""
+    unknown = False
 
     def value(escape: re.Match) -> str:
+        nonlocal unknown
         code = escape[1] or escape[2] or escape[3]
         if code is None:
+            unknown |= escape[4] in "0123456789ux"
             return _JS_ESCAPED.get(escape[4], escape[4])
-        return chr(int(code, 16)) if int(code, 16) < 0x110000 else ""
+        unknown |= int(code, 16) > 0x10FFFF
+        return "" if unknown else chr(int(code, 16))
 
-    return _JS_ESCAPE.sub(value, text)
+    text = _JS_ESCAPE.sub(value, body)
+    return None if unknown else text
 
 
-def _js_argument(script: str, position: int) -> str | None:
-    """The string given as the argument at ``position``: a literal, or a name that the
-    script defines once, as a literal. None when it is computed any other way."""
-    found, end = _JS_STRING.match(script, position), _JS_STATEMENT_END
-    if found is None:
-        name = _JS_NAME.match(script, position)
-        if name is None or not _JS_ARGUMENT_END.match(script, name.end()):
+class _Script:
+    """A script's code with its comments and the contents of its strings blanked.
+
+    A light scan, not a parser: it only has to tell code from text, and gives up where that
+    is in doubt. ``strings`` maps where each literal starts to its end and value.
+    """
+
+    def __init__(self, text: str):
+        self.text = text
+        self.strings: dict[int, tuple[int, str | None]] = {}
+        self.constants: dict[str, str | None] = {}
+        self.unread = False
+        code, position = [], 0
+        while position < len(text) and not self.unread:
+            char, end = text[position], position + 1
+            shown = char
+            if text.startswith(("//", "/*"), position):
+                closing = "\n" if text[end] == "/" else "*/"
+                end = text.find(closing, position + 2)
+                end = len(text) if end < 0 else end + len(closing.strip())
+                shown = ""
+            elif char in "'\"`":
+                found = (_JS_TEMPLATE if char == "`" else _JS_QUOTED).match(text, position)
+                if found is None:
+                    self.unread = True
+                    break
+                end = found.end()
+                shown = char + " " * (end - position - 2) + char
+                self.strings[position] = end, self._value(found[0])
+            elif char == "/" and (found := _JS_REGEX.match(text, position)):
+                # Between two slashes: a regular expression, or code between two divisions.
+                if re.search(r"['\"`]", found[0]):
+                    self.unread = True
+                elif "\\" in found[0]:
+                    end, shown = found.end(), "0"
+            elif char == "\\":
+                self.unread = True  # an escaped name
+            code.append(shown.ljust(end - position))
+            position = end
+        self.code = "".join(code)
+
+    def _value(self, literal: str) -> str | None:
+        """A literal's value; None for a computed template, whose expressions are not read."""
+        body = literal[1:-1]
+        computed = re.search(r"(?<!\\)(?:\\\\)*\$\{", body) if literal[0] == "`" else None
+        if computed is None:
+            return _js_value(body)
+        expressions = body[computed.start() :]
+        # Another template inside an expression would have ended this one early.
+        cut_short = expressions.rfind("${") > expressions.rfind("}") or (
+            expressions.count("{") > expressions.count("}")
+        )
+        if cut_short or _JS_TOOLS.search(expressions):
+            self.unread = True
+        return None
+
+    def _space(self, position: int) -> int:
+        while position < len(self.code) and self.code[position].isspace():
+            position += 1
+        return position
+
+    def fields(self, position: int) -> dict[str, tuple[int, int]] | None:
+        """Where each value lies in the plain object that is a call's one argument, whose
+        parenthesis opened before ``position``; None for an argument of any other form."""
+        code, found = self.code, {}
+        position = self._space(position)
+        if not code.startswith("{", position):
             return None
-        definition = r"\b(?:const|let|var)\s+" + re.escape(name[0]) + r"\s*=\s*"
-        definitions = list(re.finditer(definition, script))
-        if len(definitions) != 1:
+        position = self._space(position + 1)
+        while not code.startswith("}", position):
+            start, named = position, _JS_NAME.match(code, position)
+            if named:
+                end, name = named.end(), named[0]
+            else:
+                end, name = self.strings.get(position, (position, None))
+            position = self._space(end)
+            if code.startswith(":", position):
+                start = self._space(position + 1)
+                end = self._value_end(start)
+            elif not named or not code.startswith((",", "}"), position):
+                return None
+            if name is None or name in found or end is None:
+                return None
+            found[name] = start, start + len(code[start:end].rstrip())
+            position = self._space(end)
+            if code.startswith(",", position):
+                position = self._space(position + 1)
+        position = self._space(position + 1)
+        if code.startswith(",", position):
+            position = self._space(position + 1)
+        return found if code.startswith(")", position) else None
+
+    def _value_end(self, start: int) -> int | None:
+        depth = 0
+        for bracket in _JS_BRACKET.finditer(self.code, start):
+            if bracket[0] in "([{":
+                depth += 1
+            elif depth == 0:
+                return bracket.start() if bracket[0] in ",}" else None
+            elif bracket[0] != ",":
+                depth -= 1
+        return None
+
+    def string(self, start: int, end: int, arguments: set[int]) -> str | None:
+        """The string between ``start`` and ``end``: a literal, or a constant bound once to
+        one. ``arguments`` are the places where shell calls take their values."""
+        code = self.code
+        if code.startswith("String.raw`", start):
+            opening = start + len("String.raw")
+            stop, value = self.strings.get(opening, (0, None))
+            raw = value is not None or "${" not in self.text[opening:stop]
+            return self.text[opening + 1 : stop - 1] if stop == end and raw else None
+        if start in self.strings:
+            stop, value = self.strings[start]
+            return value if stop == end else None
+        if not _JS_NAME.fullmatch(code, start, end):
             return None
-        found = _JS_STRING.match(script, definitions[0].end())
-    else:
-        end = _JS_ARGUMENT_END
-    return _js_text(found) if found and end.match(script, found.end()) else None
+        if code[start:end] not in self.constants:
+            self.constants[code[start:end]] = self._constant(code[start:end], arguments)
+        return self.constants[code[start:end]]
+
+    def _constant(self, name: str, arguments: set[int]) -> str | None:
+        code, name = self.code, re.escape(name)
+        bindings = list(re.finditer(rf"(?<![\w$])const\s+({name})\s*=\s*", code))
+        # Its other uses, but for keys and properties of that name: any might bind it again.
+        uses = re.finditer(rf"(?<![\w$])(?<!(?<!\.\.)\.){name}(?![\w$]|\s*:)", code)
+        uses = {use.start() for use in uses} - arguments
+        if len(bindings) != 1 or uses != {bindings[0].start(1)}:
+            return None
+        stop, value = self.strings.get(bindings[0].end(), (0, None))
+        return value if _JS_LITERAL_END.match(code, stop) else None
 
 
-def script_kinds(script: str) -> list[str]:
-    """The kinds of the shell commands a code-mode script passes to ``exec_command``."""
-    if len(script) > MAX_COMMAND_CHARACTERS:
-        return [UNPARSED]
-    kinds: list[str] = []
-    calls = list(_JS_CALL.finditer(script))
-    if len(calls) > MAX_SCRIPT_CALLS:
-        return [UNPARSED]
-    # Named but never called directly, as through an alias.
-    unresolved = not calls and "exec_command" in script
-    for index, call in enumerate(calls):
-        end = calls[index + 1].start() if index + 1 < len(calls) else len(script)
-        key = _JS_CMD.search(script, call.end(), end)
-        text = _js_argument(script, key.end()) if key else None
-        if text is None:
-            unresolved = True
+def script_kinds(text: str) -> tuple[list[str], bool]:
+    """The kinds of the shell commands a code-mode script runs, and whether it makes any
+    shell call, read or not.
+
+    A command counts only from an argument tied to its call. Any other form, such as a
+    computed command or an alias of the tool, leaves that call unparsed."""
+    if len(text) > MAX_COMMAND_CHARACTERS:
+        return [UNPARSED], True
+    script = _Script(text)
+    kinds, calls, unread = [], [], script.unread
+    for mention in _JS_TOOLS.finditer(script.code):
+        call = _JS_TOOL_CALL.match(script.code, mention.start())
+        if call and call[1] not in CODEX_SHELL_TOOLS and call[1] != CODEX_STDIN_TOOL:
+            continue
+        if call is None or call[2] is None or len(calls) >= MAX_SCRIPT_CALLS:
+            unread = True
         else:
-            kinds += shell_kinds(text)
-    if unresolved:
-        # The command is computed, for example mapped over a list. Any string in the script
-        # that reads as code being run still counts, and the call stays unread.
-        kinds = [UNPARSED]
-        for found in _JS_STRING.finditer(script):
-            text = _js_text(found)
-            if any(character.isspace() for character in text) or text == "pytest":
-                kinds += [kind for kind in shell_kinds(text) if kind != UNPARSED]
-    for call in _JS_STDIN.finditer(script):
-        key = _JS_CHARS.search(script, call.end())
-        found = _JS_STRING.match(script, key.end()) if key else None
-        if key and (found is None or _typed(_js_text(found))):
-            kinds.append(UNPARSED)
-    return kinds
+            calls.append((call[1], script.fields(call.end())))
+    arguments = {start for _, fields in calls for start, _ in (fields or {}).values()}
+    for tool, fields in calls:
+        if fields is None:
+            unread = True
+            continue
+        values = {
+            name: script.string(*fields[name], arguments)
+            for name in ("cmd", "command", "shell", "chars")
+            if name in fields
+        }
+        if None in values.values():
+            unread = True
+        elif tool == CODEX_STDIN_TOOL:
+            unread |= _typed(values.get("chars"))
+        else:
+            kinds += _shell_call_kinds(values)
+    return kinds + [UNPARSED] * unread, bool(calls) or unread
 
 
 def _typed(text: Any) -> bool:
@@ -558,11 +753,24 @@ def _typed(text: Any) -> bool:
 
 
 def _argument_kinds(value: Any) -> list[str]:
-    if isinstance(value, str):
-        return shell_kinds(value)
-    if isinstance(value, list) and value and all(isinstance(word, str) for word in value):
-        return _program_kinds(value, None, 0)
+    try:
+        if isinstance(value, str):
+            return shell_kinds(value)
+        if isinstance(value, list) and value and all(isinstance(word, str) for word in value):
+            return _program_kinds(value, None, 0)
+    except RecursionError:
+        pass  # programs nested in programs without end; harvesting must go on
     return [UNPARSED]
+
+
+def _shell_call_kinds(arguments: dict[str, Any]) -> list[str]:
+    """The kinds of a Codex shell call, whose ``shell`` may name another program to run it."""
+    shell = arguments.get("shell")
+    if shell is not None and (
+        not isinstance(shell, str) or shell.rsplit("/", 1)[-1] not in _SHELLS
+    ):
+        return [UNPARSED]
+    return _argument_kinds(arguments.get("cmd", arguments.get("command")))
 
 
 CLAUDE_SHELL_TOOLS = {"Bash", "Monitor"}
@@ -572,39 +780,50 @@ CODEX_STDIN_TOOL = "write_stdin"
 CODEX_TOOLS = CODEX_SHELL_TOOLS | {CODEX_SCRIPT_TOOL, CODEX_STDIN_TOOL}
 
 
-def claude_tool_kinds(name: Any, arguments: Any) -> list[str] | None:
-    """The kinds of one Claude Code tool call, or None for a tool that runs no commands."""
+def claude_tool_fields(name: Any, arguments: Any) -> dict[str, Any]:
+    """What one Claude Code tool call's event says of the code it ran: nothing for a tool
+    that runs no commands. A call without a usable name could be any tool, so it is unread."""
+    if not isinstance(name, str):
+        return {"executed_code": [UNPARSED]}
     if name not in CLAUDE_SHELL_TOOLS:
-        return None
-    return _argument_kinds(arguments.get("command") if isinstance(arguments, dict) else None)
+        return {}
+    command = arguments.get("command") if isinstance(arguments, dict) else None
+    return {"executed_code": _argument_kinds(command)}
 
 
-def codex_tool_kinds(payload: dict[str, Any]) -> list[str] | None:
-    """The kinds of one Codex tool call, or None for a tool that runs no commands."""
-    if payload.get("type") == "local_shell_call":
+def codex_tool_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    """What one Codex tool call's event says of the code it ran, as for Claude Code; a script
+    also says whether it makes any shell call (``nested_shell``)."""
+    kind, name = payload.get("type"), payload.get("name")
+    if kind == "local_shell_call":
         action = payload.get("action")
-        return _argument_kinds(action.get("command") if isinstance(action, dict) else None)
-    name = payload.get("name")
-    if payload.get("type") == "custom_tool_call" and name == CODEX_SCRIPT_TOOL:
+        command = action.get("command") if isinstance(action, dict) else None
+        return {"executed_code": _argument_kinds(command)}
+    if kind not in ("function_call", "custom_tool_call"):
+        return {}
+    if not isinstance(name, str):
+        return {"executed_code": [UNPARSED]}
+    if kind == "custom_tool_call" and name == CODEX_SCRIPT_TOOL:
         script = payload.get("input")
-        return script_kinds(script) if isinstance(script, str) else [UNPARSED]
+        kinds, calls = script_kinds(script) if isinstance(script, str) else ([UNPARSED], True)
+        return {"executed_code": kinds, "nested_shell": calls}
     if name not in CODEX_SHELL_TOOLS and name != CODEX_STDIN_TOOL:
-        return None
+        return {}
     try:
         arguments = json.loads(payload.get("arguments"))
     except (TypeError, ValueError, RecursionError):
-        return [UNPARSED]
+        arguments = None
     if not isinstance(arguments, dict):
-        return [UNPARSED]
+        return {"executed_code": [UNPARSED]}
     if name == CODEX_STDIN_TOOL:
-        return [UNPARSED] if _typed(arguments.get("chars")) else []
-    return _argument_kinds(arguments.get("cmd", arguments.get("command")))
+        return {"executed_code": [UNPARSED] if _typed(arguments.get("chars")) else []}
+    return {"executed_code": _shell_call_kinds(arguments)}
 
 
 def executed_code_value(rows: Iterable[dict[str, Any]]) -> tuple[dict[str, Any], list[str]]:
     """The measurement's value from normalized tool calls, and why it may be a lower bound.
 
-    ``rows`` are the tool calls of shell tools. One without ``executed_code`` was normalized
+    ``rows`` are the tool calls that ran, or might have run, commands. One without ``executed_code`` was normalized
     before the field existed, so what it ran is unknown.
     """
     kinds: Counter[str] = Counter()

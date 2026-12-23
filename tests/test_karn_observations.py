@@ -923,15 +923,84 @@ def test_an_unreadable_shell_call_makes_the_executed_code_a_lower_bound():
     assert measured["reasons"] == ["shell_call_unparsed"]
 
 
-def test_a_scripts_nested_calls_are_no_gap_but_another_unjournaled_call_is():
-    lines = [*journal(), script_call("call-1", "await tools.exec_command({cmd: 'ls'})")]
-    nested = otlp(name="codex.tool_result", call_id="exec-3f8a608d", tool_name="exec_command")
-    lost = otlp(name="codex.tool_result", call_id="call-9", tool_name="exec_command")
-    assert executed_code(lines, nested)[0]["completeness"] == "complete"
-    measured, _ = executed_code(lines, nested, lost)
-    assert measured["reasons"] == ["otel_tool_call_without_transcript"]
-    # Without a script in the journal, the nested call's own command is unread.
-    assert executed_code(journal(), nested)[0]["completeness"] == "partial"
+def nested_call(call, tool="exec_command", kind="codex.tool_result"):
+    return otlp(name=kind, call_id=call, tool_name=tool)
+
+
+SHELL_SCRIPT = "await tools.exec_command({cmd: 'ls'})"
+NESTED = {
+    "accounted for": (SHELL_SCRIPT, [nested_call("exec-1")], []),
+    "one call reported twice": (
+        SHELL_SCRIPT,
+        [nested_call("exec-1", kind="codex.tool_decision"), nested_call("exec-1")],
+        [],
+    ),
+    # A call written once in a loop runs many times, so an excess is no gap.
+    "a call in a loop": (
+        "for (const n of [1, 2]) " + SHELL_SCRIPT,
+        [nested_call("exec-1"), nested_call("exec-2")],
+        [],
+    ),
+    "another tool of a script without a shell call": (
+        "await tools.apply_patch(p)",
+        [nested_call("exec-1", "apply_patch")],
+        [],
+    ),
+    "a script that makes no shell call": (
+        "text(1)",
+        [nested_call("exec-1")],
+        ["otel_tool_call_without_transcript"],
+    ),
+    "no script at all": (
+        None,
+        [nested_call("exec-1")],
+        ["otel_tool_call_without_transcript"],
+    ),
+    "a call outside any script": (
+        SHELL_SCRIPT,
+        [nested_call("exec-1"), nested_call("call-9")],
+        ["otel_tool_call_without_transcript"],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", NESTED)
+def test_a_nested_shell_call_needs_a_script_that_makes_one(case):
+    script, otel, reasons = NESTED[case]
+    measured, events = executed_code(
+        [*journal(), *([script_call("call-1", script)] if script else [])], *otel
+    )
+    assert measured["reasons"] == reasons
+    assert measured["completeness"] == ("partial" if reasons else "complete")
+    replayed = [json.loads(json.dumps(event)) for event in events]
+    assert summarize_events(replayed, exit_kind="completed")["executed_code"] == measured
+
+
+@pytest.mark.parametrize("named", [{}, {"name": None}, {"name": ["exec_command"]}, {"name": {}}])
+def test_a_call_without_a_usable_name_leaves_only_the_executed_code_partial(named):
+    after = [
+        shell_call("call-2", "pytest"),
+        record(
+            "token_usage_record",
+            {"response_id": "response-2", "thread_id": "thread-1", "usage": usage(7)},
+            8,
+        ),
+    ]
+    damaged = codex_call("call-1", arguments="{}", **named)
+    events, problems = normalize_rollout([*journal(), damaged, *after])
+    clean, _ = normalize_rollout([*journal(), codex_call("call-1", name="view_image"), *after])
+    assert problems == []
+    for rows in (events, [json.loads(json.dumps(event)) for event in events]):
+        result = summarize_events(rows, exit_kind="completed")
+        expected = summarize_events(clean, exit_kind="completed")
+        assert result.pop("executed_code") == {
+            "value": {"commands": 1, "kinds": {"pytest": 1}, "unparsed": 1},
+            "completeness": "partial",
+            "reasons": ["shell_call_unparsed"],
+        }
+        expected.pop("executed_code")
+        assert result == expected
+        assert result["usage"]["value"]["input_tokens"] == 107
 
 
 def test_executed_code_is_missing_without_journals_and_partial_with_an_unread_one():

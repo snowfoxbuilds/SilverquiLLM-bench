@@ -65,7 +65,8 @@ The bench does not create a production issue claim or acquire authority to publi
 
 ### Implementation-only runs
 
-A Benchmark Run in the new integration asks the candidate to implement the benchmark's problem set in its Workspace (grilling 2026-09-26).
+The code review benchmark is the one exception: its runs ask for a review of a finished implementation and never for code ([Code Review Benchmark](CODE-REVIEW-BENCHMARK.md)).
+Every other Benchmark Run in the new integration asks the candidate to implement the benchmark's problem set in its Workspace (grilling 2026-09-26).
 The candidate need not produce a PR title, PR description, Decisions Section, commit message, or structured Implementer proposal.
 Missing PR metadata is not a contract failure.
 The bench imposes no production test, documentation, or lint workflow gate before accepting the implementation for evaluation.
@@ -208,8 +209,9 @@ Claude Code can put usage-limit text into the model's context near or past a usa
 The measurements also record, as `executed_code`, which code the run's shell tool calls executed, so an analysis can tell whether a reviewer kept to reading ([Code Review Benchmark](CODE-REVIEW-BENCHMARK.md)).
 Each command is classified from the harvested transcripts as it was written, and only counts per kind are kept, never its text.
 Reading tools (`cat`, `grep`, `sed`, `git diff`) never count; inline Python and the inline programs of other interpreters may only process text, so they have kinds of their own and the analysis decides which kinds matter.
-The counts are a lower bound when a transcript went unread or a command could not be read, and an interpreter hidden inside another program's arguments is not seen.
-Codex offers some models only a JavaScript tool that calls the shell, and its journal keeps the script alone, so the commands are read out of the script.
+The reader never guesses: a call that is not plainly readable is counted as unparsed, beside the kinds that are known.
+The counts are a lower bound when a transcript went unread or a call was unparsed, and an interpreter hidden inside another program's arguments is not seen.
+Codex offers some models only a JavaScript tool that calls the shell, and its journal keeps the script alone, so the commands are read out of the script: only a literal, or a constant bound once to one, given directly to a shell call counts, and a call that computes its command is unparsed.
 It is recorded for every run and is never an exclusion or a completeness reason for cost.
 
 The integration qualifies response, tool-call, and usage capture against the pinned native CLI.
