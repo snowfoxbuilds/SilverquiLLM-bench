@@ -1,0 +1,211 @@
+"""Judge answers about one review, and which judges give them.
+
+Only answers are kept. What they come to (found, missed, false and pending claims, the
+judges' disagreements) is derived from them and the current Defect List, so a ruling needs
+no new judging and a stored count can never contradict its answers.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from .defects import ENTRY_ID
+from .documents import (
+    CANDIDATE_HASH,
+    FORMAT_VERSION,
+    RUN_ID,
+    boolean,
+    fields,
+    integer,
+    matching,
+    one_of,
+    read_document,
+    refuse,
+    rows,
+    sha256,
+    sorted_unique,
+    text,
+    write_document,
+)
+from .findings import MAX_FINDINGS
+from .layout import ITEM_ID
+
+ROLES = ("first", "second", "decider")
+QUESTIONS = ("defect", "finding")
+
+
+def _finding_index(value: object, where: str) -> int:
+    return integer(value, where, maximum=MAX_FINDINGS - 1)
+
+
+def _entry_id(value: object, where: str) -> str:
+    return matching(value, where, ENTRY_ID)
+
+
+def validate_defect_value(value: object, where: str = "value") -> dict:
+    """Whether the Findings report one defect, and which of them do."""
+    answer = fields(value, where, {"reported", "findings"})
+    named = rows(answer["findings"], where + ".findings", _finding_index)
+    sorted_unique(named, where + ".findings")
+    if boolean(answer["reported"], where + ".reported") != bool(named):
+        refuse(where, "must name the findings exactly when the defect is reported")
+    return answer
+
+
+def _uncovered(value: object, where: str) -> dict:
+    claim = fields(value, where, {"claim", "entry"})
+    text(claim["claim"], where + ".claim")
+    if claim["entry"] is not None:
+        _entry_id(claim["entry"], where + ".entry")
+    return claim
+
+
+def validate_finding_value(value: object, where: str = "value") -> dict:
+    """The entries one Finding covers, and its claims that none covers."""
+    answer = fields(value, where, {"entries", "uncovered"})
+    sorted_unique(rows(answer["entries"], where + ".entries", _entry_id), where + ".entries")
+    rows(answer["uncovered"], where + ".uncovered", _uncovered)
+    return answer
+
+
+def _answer(value: object, where: str) -> dict:
+    answer = fields(
+        value, where, {"question", "subject", "subject_digest", "judge", "list_version", "value"}
+    )
+    one_of(answer["judge"], where + ".judge", ROLES)
+    sha256(answer["subject_digest"], where + ".subject_digest")
+    sha256(answer["list_version"], where + ".list_version")
+    if one_of(answer["question"], where + ".question", QUESTIONS) == "defect":
+        _entry_id(answer["subject"], where + ".subject")
+        validate_defect_value(answer["value"], where + ".value")
+    else:
+        _finding_index(answer["subject"], where + ".subject")
+        validate_finding_value(answer["value"], where + ".value")
+    return answer
+
+
+def answer_key(answer: dict) -> tuple[str, str | int, str]:
+    return answer["question"], answer["subject"], answer["judge"]
+
+
+@dataclass(frozen=True)
+class Judgments:
+    run_id: str
+    candidate_hash: str
+    item: str
+    findings_digest: str
+    judging_version: str
+    answers: list[dict]
+
+    def named_entries(self) -> set[str]:
+        """Every Defect List entry the answers mention."""
+        named = {a["subject"] for a in self.answers if a["question"] == "defect"}
+        for answer in self.answers:
+            if answer["question"] == "finding":
+                named.update(answer["value"]["entries"])
+                named.update(c["entry"] for c in answer["value"]["uncovered"] if c["entry"])
+        return named
+
+    def named_findings(self) -> set[int]:
+        named = {a["subject"] for a in self.answers if a["question"] == "finding"}
+        for answer in self.answers:
+            if answer["question"] == "defect":
+                named.update(answer["value"]["findings"])
+        return named
+
+    def to_document(self) -> dict:
+        return {
+            "format_version": FORMAT_VERSION,
+            "run_id": self.run_id,
+            "candidate_hash": self.candidate_hash,
+            "item": self.item,
+            "findings_digest": self.findings_digest,
+            "judging_version": self.judging_version,
+            "answers": self.answers,
+        }
+
+
+def judgments_from_document(document: dict) -> Judgments:
+    answers = rows(document["answers"], "answers", _answer)
+    if len({answer_key(answer) for answer in answers}) != len(answers):
+        refuse("answers", "a judge answers one question twice")
+    return Judgments(
+        run_id=matching(document["run_id"], "run_id", RUN_ID),
+        candidate_hash=matching(document["candidate_hash"], "candidate_hash", CANDIDATE_HASH),
+        item=matching(document["item"], "item", ITEM_ID),
+        findings_digest=sha256(document["findings_digest"], "findings_digest"),
+        judging_version=sha256(document["judging_version"], "judging_version"),
+        answers=answers,
+    )
+
+
+def read_judgments(path: Path) -> Judgments:
+    return judgments_from_document(
+        read_document(
+            path,
+            {"run_id", "candidate_hash", "item", "findings_digest", "judging_version", "answers"},
+        )
+    )
+
+
+def write_judgments(path: Path, judgments: Judgments) -> None:
+    """Write the answers in a fixed order, so judging again changes only what it answered."""
+    document = judgments.to_document()
+    judgments_from_document(document)
+    order = sorted(
+        judgments.answers,
+        key=lambda a: (a["question"], str(a["subject"]).zfill(8), ROLES.index(a["judge"])),
+    )
+    write_document(path, {**document, "answers": order})
+
+
+@dataclass(frozen=True)
+class Judge:
+    construct: str
+    candidate_hash: str
+    model: str
+
+    def to_dict(self) -> dict:
+        return {
+            "construct": self.construct,
+            "candidate_hash": self.candidate_hash,
+            "model": self.model,
+        }
+
+
+@dataclass(frozen=True)
+class Judges:
+    """The two judges, and the stronger model that settles their differences."""
+
+    first: Judge
+    second: Judge
+    decider: Judge
+
+    def to_document(self) -> dict:
+        judges = {role: getattr(self, role).to_dict() for role in ROLES}
+        return {"format_version": FORMAT_VERSION, "judges": judges}
+
+
+def _judge(value: object, where: str) -> Judge:
+    judge = fields(value, where, {"construct", "candidate_hash", "model"})
+    return Judge(
+        construct=text(judge["construct"], where + ".construct", limit=200),
+        candidate_hash=matching(judge["candidate_hash"], where + ".candidate_hash", CANDIDATE_HASH),
+        model=text(judge["model"], where + ".model", limit=200),
+    )
+
+
+def judges_from_document(document: dict) -> Judges:
+    judges = fields(document["judges"], "judges", ROLES)
+    return Judges(**{role: _judge(judges[role], "judges." + role) for role in ROLES})
+
+
+def read_judges(path: Path) -> Judges:
+    return judges_from_document(read_document(path, {"judges"}))
+
+
+def write_judges(path: Path, judges: Judges) -> None:
+    document = judges.to_document()
+    judges_from_document(document)
+    write_document(path, document)

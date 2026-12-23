@@ -21,6 +21,7 @@ baselines/<tree-id>.bundle                  a benchmark input's staged workspace
 workspaces/<candidate-hash>/<run-id>/       a record's graded workspace, as a diff from its baseline
 exclusions/<candidate-hash>/<run-id>.json   why an analysis leaves a record out
 regrades/<digest hex>/<candidate-hash>/<run-id>.json  a published re-grade on those grading inputs
+reviews/fra-review/                         the code review benchmark's Review Items, Defect Lists and judgments
 cohorts/  campaigns/                        written by operators and the runbook's scripts
 karn/                                       the Karn recipes that build the candidates
 ```
