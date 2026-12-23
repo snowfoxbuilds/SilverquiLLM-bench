@@ -1,0 +1,214 @@
+Status: DRAFT
+
+Last updated: 2026-12-22
+
+# Code Review Benchmark
+
+`fra-review` is a benchmark that measures how well a Benchmark Candidate finds the defects in finished fra-hard-v2 implementations by reading them.
+
+## Context
+
+fra-hard-v2 has thousands of graded runs whose Workspaces are archived, so realistic implementations with proven defects already exist.
+Reviewing another author's implementation is a distinct capability that the implementation benchmarks do not measure.
+The benchmark measures reviewer capability only; gaps it exposes in the Audited Tests are a by-product and never shape it (grilling 2026-12-22).
+
+## Design
+
+### What is reviewed
+
+The reviewer judges the implementer's change, presented as a pull request is: the staged fra-hard-v2 baseline as one commit and the implementation as one commit on top (grilling 2026-12-22).
+A defect counts when it makes a target card misbehave or when the change breaks an existing card.
+A Known Defect the implementer inherited counts only when a target-card Audited Test fails because of it (grilling 2026-12-23).
+A correct report of any other inherited defect is neutral, neither rewarded nor penalised, even when it shows a target card misbehaving in a way no Audited Test covers.
+That keeps the rule objective and lets an implementation that passes every target-card Audited Test be clean.
+A defect the change introduced counts whether or not an Audited Test finds it.
+
+### What one defect is
+
+Two rules decide what the hidden defect lists hold, and the reviewer's prompt states both (grilling 2026-12-22):
+
+- One defect is one root cause: whatever a single fix would clear is one defect, however many Audited Tests it fails.
+- A defect is demonstrable: a two-player game using only cards in the Workspace goes wrong under `RULEBOOK.txt`.
+  Style, missing tests, multiplayer and hypothetical cards are outside the benchmark.
+
+The hidden list alone sets how many defects there are, whatever way a reviewer groups its findings (grilling 2026-12-22).
+Several findings covering one listed defect count as that one defect, and one finding covering several listed defects counts as each of them.
+
+### Review Items
+
+Each implementation under review is a Review Item.
+Ten are scored, together the Review Set, and two more are for practice: tuning the prompt and the judging, never counted in a score (grilling 2026-12-22).
+All are completed fra-hard-v2 runs on its locked Workspace, picked by hand (grilling 2026-12-22):
+
+- their defects are natural, never planted;
+- seven of the scored ten have defects in their target cards and broke no existing card, chosen for breadth of root causes rather than of failing tests;
+- one more broke existing cards, and may have target-card defects too;
+- the other two are clean, so a reviewer that invents problems is exposed;
+- implementers are split evenly between the Claude and GPT families, since a reviewer may share blind spots with its own family;
+- none leaves most target cards unimplemented.
+
+### Review runs
+
+One Benchmark Run is one review of one Review Item, in its own container and session, so a reviewer never compares several implementations of the same cards (grilling 2026-12-22).
+A candidate reviews every Review Item of the Review Set the same number of times, five to start with (grilling 2026-12-22).
+Each Review Item is a Workspace of its own, so a candidate's reviews of it form their own Campaign, and a Study joins the Campaigns of the Review Set.
+Existing Benchmark Candidates review unchanged; only the task prompt differs.
+The time limit is set from pilot timings, and subagent use stays a Run Attribute (grilling 2026-12-22).
+
+The reviewer sees the change, the Card Specs and `RULEBOOK.txt`, with the implementer's own tests and the results of running them, as a pull request shows its CI results (grilling 2026-12-22).
+The results are the Workspace's whole `pytest` run before and after the change, so that new failures stand out from the inherited ones: the untouched fra-hard-v2 Workspace already fails 26 of its 1,739 staged tests.
+They are produced once per Review Item in the network-less grader and never change afterwards.
+Planning notes, progress logs and anything naming the implementer's model are stripped.
+It never sees Audited Tests, grades or the Test Oracle Workspace.
+
+The implementation is a directory inside the reviewer's working directory, with the test results beside it, never the working directory itself.
+The implemented Workspace carries its own `AGENTS.md` and `instructions.md`, which tell an agent to implement the cards and run `pytest`, and an agent CLI loads such files from the directory it starts in.
+They stay readable as part of what is reviewed, in the baseline and in the change, but the task prompt is the only instruction the reviewer is given.
+
+The reviewer executes no Workspace code: it neither writes nor runs tests, and works by reading and reasoning (grilling 2026-12-22).
+The prompt says so, the Workspace is mounted read-only, and the pytest toolchain other Karn runs receive is left out.
+The Findings go to the construct's own writable output mount, so nothing in the Workspace needs to be written.
+Execution is not made impossible; a violation seen in the session logs is a Run Attribute that analyses select on.
+
+### Findings
+
+A review's output is one JSON file listing its Findings (grilling 2026-12-22).
+Each Finding states:
+
+- the affected card or cards;
+- file and line;
+- a concrete scenario;
+- the expected and the actual result;
+- the cause;
+- optionally, a rule citation.
+
+The prompt asks for one root cause per Finding, though the score does not depend on it.
+Severity and confidence are not asked for, because neither affects the score.
+An empty list is a valid review; a missing or malformed file is a failed run.
+
+### Defect Lists
+
+Each Review Item has a Defect List, whose entries are confirmed defects, neutral defects, false claims, or pending claims awaiting Adjudication.
+A defect the test results already expose still counts, and its entry says so, so an analysis can tell how much of a score came from reading the results (grilling 2026-12-22).
+Audited Tests prove the defects they test for and nothing about the rest, so a claim that matches no entry is not presumed false (grilling 2026-12-22).
+The lists are seeded from Audited Test failures and the pilot's Findings before any score is published, and Adjudication continues as results come in.
+The Review Items never change, so the lists converge.
+
+The Defect Lists and the choice of Review Items live in the private Results Repo, which checks them itself; the code, prompt and Finding format are public (grilling 2026-12-22).
+
+### Judging
+
+Two inexpensive judges from different model families, Claude Haiku and GPT Luna, match Findings with the Defect List, neither knowing which candidate wrote them (grilling 2026-12-22).
+They work in both directions (grilling 2026-12-22):
+
+| Direction | The judge is given | It answers |
+| --- | --- | --- |
+| Defect to Findings | One listed defect and all of the review's Findings | Whether the Findings report the defect |
+| Finding to Defect List | One Finding and the whole Defect List | Every entry it covers, and any separate claim in it that no entry covers |
+
+The first direction finds the missed defects and counts each found one once, however many Findings report it; the second finds the claims that match nothing.
+A defect is reported only when fixing what the Finding describes would fix it, so "copying is broken" reports nothing.
+Where the two judges agree, their answer stands.
+Where they differ, or the two directions contradict each other, a stronger model decides; how often the directions do is a health check on the judges (grilling 2026-12-22).
+The judges run on the same subscription logins as other runs (grilling 2026-12-22).
+Their answers are kept beside the Run Record as Regrades are, and the Findings in the record never change.
+
+About 100 hand-labelled Findings from the pilot check the judges, which must be at least 95% accurate where they agree; otherwise stronger judges replace them.
+
+### Adjudication
+
+A claim that no entry covers becomes a pending entry, so the same claim from a later review matches it and is adjudicated once (grilling 2026-12-22).
+A strong agent writes a reproduction, the grader runs it against the reviewed Workspace, its baseline and the Test Oracle Workspace, and the operator approves the ruling before it enters the Defect List.
+The three outcomes are kept as the entry's evidence.
+The baseline tells a defect the change introduced from one it inherited, which the other two cannot:
+
+| Reviewed Workspace | Baseline | Oracle | Ruling |
+| --- | --- | --- | --- |
+| Fails | Passes | Passes | Confirmed: the change introduced it |
+| Fails | Fails | Passes | Inherited: confirmed when a target-card Audited Test fails because of it, otherwise neutral |
+| Fails | Cannot tell: the scenario needs something the change added, such as a target card that is a stub in the baseline, or does not finish | Passes | Confirmed when the code shows that the change introduced it, or when it is inherited and a target-card Audited Test fails because of it; still pending while its origin is unknown |
+| Passes | Any | Passes | The scenario does not show the claim: still pending, unless it tests exactly what was claimed, which refutes it |
+| Any | Any | Fails or does not finish | The scenario or the oracle is wrong: still pending |
+
+- Confirmed: it becomes a listed defect, or a neutral one when it is an inherited defect that makes no target-card Audited Test fail.
+- Refuted: it becomes a known false claim.
+  This takes a test showing the correct behaviour or a rule showing the claim is wrong.
+- Out of scope: a claim about style, missing tests, multiplayer or hypothetical cards becomes a neutral entry, since it breaks the prompt's rules without being false; it is counted and shown.
+- A failed attempt to reproduce it is no refutation: the claim stays pending.
+
+A claim bundled into a Finding that also reports a listed defect is adjudicated like any other, so grouping claims neither helps nor hurts.
+Every ruling re-scores every reviewer, and scores compare only on the same version of the Defect Lists.
+
+What each event does to an entry (grilling 2026-12-22):
+
+| Event | Pending | Confirmed | Neutral | False |
+| --- | --- | --- | --- | --- |
+| Another review makes the claim | Joins the entry; that review has a pending claim | Found | No effect on the score | One False Claim |
+| A ruling is approved | Takes the ruled status; checked against all of the item's reviews | Overturned: takes the new status, scores recalculated, no new judging | As confirmed | As confirmed |
+| The entry is split | The new entries are judged against all of the item's reviews | As pending | As pending | As pending |
+| It proves the same as another entry | Merged into it, then judged as a split is | As pending | As pending | As pending |
+| A judge's model or prompt changes | Judged again | Judged again | Judged again | Judged again |
+
+- One comparison never mixes judge versions.
+- Once the Defect Lists are locked, a claim that no entry covers opens none: it stays in that review's judge answers, which name the version of the list they were made on, and counts as pending there.
+- Reviews judged at the same time may each open a pending entry for one claim; the entries are merged when either is adjudicated.
+- Judge answers name the version of the Defect List they were made on, and an answer made on an older one is brought up to date before a score is derived.
+- A judge call that fails is retried; until it succeeds the review has no Review Counts, never zeros.
+
+### Net Review Score
+
+```
+Net Review Score = (Defects Found − False Claims) / listed defects
+```
+
+The score is the aggregate over the Review Set (grilling 2026-12-22).
+Each Review Item's counts are averaged over the candidate's reviews of it, then summed over the ten.
+A single review has only Review Counts, its defects found and missed, False Claims and pending claims, because a clean Review Item has no defects to divide by.
+
+| Count | Meaning |
+| --- | --- |
+| Defects Found | Distinct listed defects a review reports |
+| False Claims | Distinct refuted claims a review makes; repeating one costs once |
+
+- Reporting nothing scores 0, a perfect review scores 1, and there is no floor.
+- All defects weigh the same.
+- Recall and precision are shown beside it.
+- Pending claims are left out but counted, and a score with any is provisional.
+- Results also show each reviewer on implementations from its own model family and from the other.
+
+### Pilot and publication
+
+The pilot runs in this order (grilling 2026-12-22):
+
+1. Tune the prompt and the judges on the practice Review Items, choose the stronger model that settles judge differences, then freeze all three.
+2. Run Claude Opus 5.6 and GPT-6.3 Astra over the Review Set; these are ordinary Benchmark Runs.
+3. Adjudicate every claim they raise.
+4. Publish once neither has a pending claim.
+
+Later candidates may be published as provisional while their new claims are pending.
+
+### Benchmark Tiers
+
+| Tier | Locked |
+| --- | --- |
+| Beta | Nothing |
+| Benchmarking | The Review Items, their test results and the prompt |
+| Released | Those and the Defect Lists |
+
+A claim first made after release is never adjudicated, so the benchmark is released only once new candidates stop raising new claims.
+Such a claim leaves the list and the number of listed defects as they are.
+If two later reviews both make it, each has it pending and a provisional score, however often either is read again.
+A review that makes it in two Findings has two pending claims: only a judge could tell that they are one, and neither the score nor its being provisional depends on the number.
+The Results Repo's own check enforces the tier over what it holds (grilling 2026-12-22).
+
+## Relevant ADRs
+
+| ADR | Decision |
+| --- | --- |
+| [ADR-010](../adr/ADR-010-test-oracle-workspace-uses-independent-engine.md) | The Test Oracle Workspace is independent, so a reproduction can be checked against it |
+| [ADR-011](../adr/ADR-011-three-tier-benchmark-locking.md) | Three-tier benchmark locking |
+| [ADR-013](../adr/ADR-013-grading-runs-in-a-network-less-grader-container.md) | Candidate code runs only in the network-less grader |
+| [ADR-015](../adr/ADR-015-results-repo-keeps-graded-workspaces-as-diffs.md) | Graded Workspaces are archived as diffs and can be rebuilt exactly |
+| [ADR-020](../adr/ADR-020-net-card-score-is-the-headline.md) | The Net Card Score, whose shape the Net Review Score follows |
+| [ADR-026](../adr/ADR-026-review-findings-are-judged-against-an-adjudicated-defect-list.md) | Models match Findings with a Defect List that adjudication extends |
+| [ADR-027](../adr/ADR-027-review-answers-live-in-the-private-results-repo.md) | Review Items and Defect Lists are kept out of the public repository |
