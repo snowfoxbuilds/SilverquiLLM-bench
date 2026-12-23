@@ -57,6 +57,7 @@ def load_review_task(bench_root: Path, results_repo: Path, item: str, runtime: d
     """
     benchmark = load_review_benchmark(bench_root)
     check_workspace_mounts(runtime)
+    refuse_declared_findings_file(runtime)
     layout = Layout(results_repo)
     if not layout.item(item).is_file() or not layout.test_results(item).is_file():
         raise KarnError("review_item_unavailable:" + item)
@@ -98,6 +99,19 @@ def check_workspace_mounts(runtime: dict) -> None:
     for name, path in placed:
         if any(PurePosixPath(path).is_relative_to(workspace) for workspace in workspaces):
             raise KarnError("review_workspace_holds_host_path:" + name)
+
+
+def refuse_declared_findings_file(runtime: dict) -> None:
+    """Refuse a definition that declares the Findings file as a file of its own.
+
+    The host would copy a declared result into the record by itself, past the check for login
+    secrets and whatever the Findings come to.
+    """
+    targets = {row["name"]: PurePosixPath(row["target"]) for row in runtime["mounts"]}
+    findings = PurePosixPath(findings_path(runtime))
+    for row in runtime["files"]:
+        if targets[row["mount"]] / row["path"] == findings:
+            raise KarnError("review_findings_file_is_declared:" + row["name"])
 
 
 def harvest(
