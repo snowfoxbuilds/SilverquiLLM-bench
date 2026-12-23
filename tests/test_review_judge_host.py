@@ -53,7 +53,7 @@ def test_one_bad_line_never_spoils_the_others(tmp_path):
     )
     replies, problems = read_answers(directory, {f"q{n}" for n in range(1, 7)}, quotes)
     assert replies == {"q1": "yes", "q2": "yes"}
-    assert problems[-1] == "7 unusable lines and 2 repeated ids refused"
+    assert problems[-1] == "7 unusable lines and 3 repeated ids refused"
 
 
 SECRET = b"sk-invented-secret"
@@ -88,6 +88,25 @@ def test_a_line_that_quotes_a_login_secret_gives_no_answer_and_is_not_repeated(t
     assert replies == {"q1": "yes"}
     assert "6 lines withheld: they quote a login secret" in problems
     assert "1 questions failed: 'timeout'" in problems and secret not in str(problems)
+
+
+@pytest.mark.parametrize("backwards", [False, True])
+@pytest.mark.parametrize(
+    "other",
+    [
+        ok("q1", "it prints " + SECRET.decode()),
+        {"id": "q1", "ok": False, "error": SECRET.decode()},
+        {"id": "q1", "ok": True, "text": "yes", "note": SECRET.decode()},
+        {"id": "q1", "ok": False, "error": "timeout"},
+        {"id": "q1", "ok": True},
+    ],
+)
+def test_a_second_line_for_a_question_refuses_both_whatever_it_holds(tmp_path, other, backwards):
+    lines = [other, ok("q1")] if backwards else [ok("q1"), other]
+    directory = answers(tmp_path / "out", *lines, ok("q2"))
+    replies, problems = read_answers(directory, {"q1", "q2"}, quotes)
+    assert replies == {"q2": "yes"}
+    assert problems[-1].endswith("1 repeated ids refused") and SECRET.decode() not in str(problems)
 
 
 def test_an_answers_file_that_is_no_plain_file_gives_no_answers(tmp_path, monkeypatch):

@@ -319,6 +319,12 @@ def bootstrap_file(runtime, moved):
             lambda runtime: runtime["environment"].update(CODEX_HOME="/workspace/.codex"),
             "review_workspace_holds_host_path:CODEX_HOME",
         ),
+        (
+            lambda runtime: next(
+                row for row in runtime["files"] if row["direction"] == "output"
+            ).update(path="findings.json"),
+            "review_findings_file_is_declared:",
+        ),
     ],
 )
 def test_a_construct_that_cannot_review_safely_is_refused(review, change, message):

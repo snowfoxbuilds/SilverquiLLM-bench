@@ -62,7 +62,8 @@ def read_answers(
 
     A line cut short, an id not asked and a repeated id give no answer; they never spoil
     the others. Nor does a line that quotes a secret of the judge's login, which is neither
-    kept nor repeated in a diagnostic.
+    kept nor repeated in a diagnostic. An id is counted whatever else its line holds, so an
+    answer beside a refused line for the same question is refused too.
     """
     try:
         descriptor = open_directory(Path(directory))
@@ -82,6 +83,9 @@ def read_answers(
             row = strict_json(line)
         except (KarnError, RecursionError):
             row = None
+        question = row.get("id") if isinstance(row, dict) else None
+        if isinstance(question, str) and question in asked:
+            seen[question] += 1
         if quotes_secret(line) or any(map(quotes_secret, _said(row))):
             withheld += 1
             continue
@@ -95,7 +99,6 @@ def read_answers(
         ):
             unusable += 1
             continue
-        seen[row["id"]] += 1
         if given:
             replies[row["id"]] = row["text"]
         else:

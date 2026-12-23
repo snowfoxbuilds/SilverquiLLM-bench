@@ -89,8 +89,7 @@ def _labelled_entries(label: dict, defects: DefectList) -> set[str]:
         entry = defects.entry(entry_id)
         if entry is None:
             raise KarnError("label_names_no_entry:" + about)
-        while entry["status"] == "merged":
-            entry = defects.entry(entry["into"][0])
+        entry = defects.standing(entry_id)
         if entry["status"] == "split":
             raise KarnError("label_names_split_entry:" + about)
         found.add(entry["id"])
@@ -98,10 +97,11 @@ def _labelled_entries(label: dict, defects: DefectList) -> set[str]:
 
 
 def _right(answer: dict, there: dict[str, str], entries: set[str], unlisted: bool) -> bool:
-    """Whether a judge's answer is the label's, on the list it was shown: an entry that came
-    later was then a claim no entry covered."""
-    return set(answer["entries"]) == entries & there.keys() and bool(answer["uncovered"]) == (
-        unlisted or bool(entries - there.keys())
+    """Whether a judge's answer is the label's, on the list it was shown: each entry that came
+    later was then a claim to state as separate, and an unlisted claim is at least one more."""
+    later, stated = len(entries - there.keys()), len(answer["uncovered"])
+    return set(answer["entries"]) == entries & there.keys() and (
+        stated > later if unlisted else stated == later
     )
 
 

@@ -6,8 +6,14 @@ give the same result, so counts and scores are derived when wanted and never sto
 An answer counts only while it is current. A defect's answer is current while the entry
 still reads as it did when the judge saw it; a ruling changes nothing a judge saw. A
 Finding's answers are dropped together, and asked again, when an entry they name was
-merged, split or reworded, when an entry one of its claims became no longer describes that
-claim, or when an entry they were never shown turns out to be reported by that Finding.
+merged away, split or reworded, when an entry one of its claims became no longer describes
+that claim, or, while none of its claims has an entry, when an entry they were not shown as
+it reads now turns out to be reported by that Finding.
+
+Asking again must end, also with judges who keep calling a listed claim a separate one: each
+time they would open another duplicate. So once a Finding's claims have entries, no new or
+widened entry has it asked again, and merging one of its entries into another settles the
+claim: the merge is followed.
 """
 
 from __future__ import annotations
@@ -64,7 +70,7 @@ class Resolution:
     """Claims that match nothing on a locked list, as (Finding, claim). They are pending for
     good: no entry can be opened for them. Two Findings may state the same one."""
     opened: dict[int, tuple[str, ...]] = field(default_factory=dict)
-    """The entries that Findings' uncovered claims became, by Finding."""
+    """The entries that stand for Findings' uncovered claims, by Finding."""
     disputed_defects: tuple[str, ...] = ()
     """Entries on which the two judges differed, settled by the decider."""
     disputed_findings: tuple[int, ...] = ()
@@ -85,9 +91,13 @@ def shown(defects: DefectList) -> dict[str, str]:
     return {
         entry["id"]: defects.listed[entry["id"]].digest
         if entry["id"] in defects.listed
-        else digest(canonical(["replaced", entry_digest(entry)]))
+        else _replaced(entry)
         for entry in defects.entries
     }
+
+
+def _replaced(entry: dict) -> str:
+    return digest(canonical(["replaced", entry_digest(entry)]))
 
 
 def claim_of(findings: list[dict], index: int, value: dict, position: int) -> dict:
@@ -119,6 +129,11 @@ def _links(answer: dict) -> dict[str, int]:
     return {claim["entry"]: position for position, claim in enumerate(claims) if claim["entry"]}
 
 
+def _became(answer: dict, defects: DefectList) -> tuple[str, ...]:
+    """The entries that stand for the answer's uncovered claims now."""
+    return tuple(dict.fromkeys(defects.standing(entry_id)["id"] for entry_id in _links(answer)))
+
+
 def _unlinked(answer: dict) -> list[str]:
     return [c["claim"] for c in answer["value"]["uncovered"] if c["entry"] is None]
 
@@ -147,24 +162,45 @@ def current_answers(
             for index in answer["value"]["findings"]:
                 naming[index].add(subject)
     for index, answers in about.items():
-        links = {entry_id for answer in answers for entry_id in _links(answer)}
-        if all(_links_hold(findings, index, answer, defects) for answer in answers) and not any(
-            now.get(entry_id) != judgments.lists[answer["list_version"]].get(entry_id)
+        named = () if any(map(_links, answers)) else naming[index]
+        if all(
+            _links_hold(findings, index, answer, defects)
+            and _entries_hold(defects, answer, judgments.lists[answer["list_version"]])
+            and all(
+                now[entry_id] == judgments.lists[answer["list_version"]].get(entry_id)
+                for entry_id in named
+            )
             for answer in answers
-            for entry_id in {*answer["value"]["entries"], *naming[index]} - links
         ):
             current.update({Question("finding", index, a["judge"]): a for a in answers})
     return current
 
 
+def _entries_hold(defects: DefectList, answer: dict, there: dict[str, str]) -> bool:
+    """Whether each entry the answer covers still says all that the judge was shown of it;
+    what was merged into it since only adds to that."""
+    for entry_id in answer["value"]["entries"]:
+        entry = defects.listed.get(entry_id)
+        if entry is None:
+            return False
+        since = {e["id"] for e in entry.entries[1:] if there.get(e["id"]) != _replaced(e)}
+        if there.get(entry_id) != entry.digest_without(since):
+            return False
+    return True
+
+
 def _links_hold(findings: list[dict], index: int, answer: dict, defects: DefectList) -> bool:
-    """Whether each entry the answer's claims became still describes that claim: once reworded
-    it may mean another fault, and the claim would be lost with its text."""
-    return all(
-        entry_id in defects.listed
-        and claim_of(findings, index, answer["value"], position) in defects.listed[entry_id].claims
-        for entry_id, position in _links(answer).items()
-    )
+    """Whether each entry the answer's claims became, or the one it was merged into, still
+    describes that claim: once reworded it may mean another fault, and the claim would be lost
+    with its text."""
+    for entry_id, position in _links(answer).items():
+        if defects.entry(entry_id) is None:
+            return False
+        entry = defects.listed.get(defects.standing(entry_id)["id"])
+        claim = claim_of(findings, index, answer["value"], position)
+        if entry is None or claim not in entry.claims:
+            return False
+    return True
 
 
 @dataclass
@@ -234,7 +270,7 @@ def resolve(
     # and a judge has nothing left to say.
     own: dict[str, set[int]] = defaultdict(set)
     for index, answer in direction.final.items():
-        for entry_id in _links(answer):
+        for entry_id in _became(answer, defects):
             own[entry_id].add(index)
     missing, reported = list(direction.missing), {}
     disputed, conflicts, compared = [], [], 0
@@ -254,8 +290,15 @@ def resolve(
         settle = not agreed
         if not agreed:
             disputed.append(entry_id)
-        elif not direction.missing:
-            claimed = direction.claimed(entry_id)
+        elif not direction.missing and (
+            (claimed := direction.claimed(entry_id))
+            # A Finding whose claims have entries is not asked about later ones.
+            or all(
+                judgments.lists[direction.final[index]["list_version"]].get(entry_id)
+                == listed[entry_id].digest
+                for index in named
+            )
+        ):
             compared += 1
             if claimed != first["reported"]:
                 conflicts.append(entry_id)
@@ -273,7 +316,9 @@ def resolve(
         unopened = () if locked else tuple(dict.fromkeys(index for index, _ in unlisted))
         return Incomplete(tuple(missing), unopened)
     opened = {
-        index: tuple(_links(answer)) for index, answer in direction.final.items() if _links(answer)
+        index: _became(answer, defects)
+        for index, answer in direction.final.items()
+        if _links(answer)
     }
     return Resolution(
         reported=reported,

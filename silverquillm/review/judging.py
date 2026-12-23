@@ -149,7 +149,12 @@ def _with_judgments(layout: Layout, review: Review) -> Review:
     path = layout.judgment(review.candidate_hash, review.run_id)
     if path.exists() or path.is_symlink():
         try:
-            review.judgments = read_review_judgments(path, *review.key, review.item)
+            judged = read_review_judgments(path, *review.key, review.item)
+            if judged.findings_digest == findings_digest(review.findings) and any(
+                index >= len(review.findings) for index in judged.named_findings()
+            ):
+                raise KarnError("names a finding the review does not have")
+            review.judgments = judged
         except (KarnError, OSError) as error:
             review.problem = "unusable judgments: " + _reason(error)
     return review

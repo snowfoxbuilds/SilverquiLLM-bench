@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import date
 from functools import cached_property
@@ -144,8 +145,22 @@ def entry_digest(entry: dict) -> str:
 class Listed:
     """An active entry as a judge sees it: its claim, and those of the entries merged into it."""
 
-    claims: list[dict]
-    digest: str
+    entries: list[dict]
+    """The entry itself, then those merged into it."""
+
+    @property
+    def claims(self) -> list[dict]:
+        return [entry["claim"] for entry in self.entries]
+
+    @cached_property
+    def digest(self) -> str:
+        return self.digest_without(())
+
+    def digest_without(self, merged: Collection[str]) -> str:
+        """How it would read had the entries *merged* never been merged into it."""
+        own, *others = self.entries
+        digests = [entry_digest(e) for e in (own, *(o for o in others if o["id"] not in merged))]
+        return digest(canonical(digests)) if len(digests) > 1 else digests[0]
 
 
 @dataclass(frozen=True)
@@ -176,20 +191,17 @@ class DefectList:
         reads differently from before, so it is asked about again."""
         merged: dict[str, list[dict]] = defaultdict(list)
         for entry in self.entries:
-            target = entry
-            while target["status"] == "merged":
-                target = self._by_id[target["into"][0]]
+            target = self.standing(entry["id"])
             if target is not entry and target["status"] not in TOMBSTONES:
                 merged[target["id"]].append(entry)
-        listed = {}
-        for entry in self.active():
-            others = merged[entry["id"]]
-            digests = [entry_digest(described) for described in (entry, *others)]
-            listed[entry["id"]] = Listed(
-                [entry["claim"], *(other["claim"] for other in others)],
-                digest(canonical(digests)) if others else digests[0],
-            )
-        return listed
+        return {e["id"]: Listed([e, *merged[e["id"]]]) for e in self.active()}
+
+    def standing(self, entry_id: str) -> dict:
+        """The entry *entry_id* was merged into, or itself; it may have been split since."""
+        entry = self._by_id[entry_id]
+        while entry["status"] == "merged":
+            entry = self._by_id[entry["into"][0]]
+        return entry
 
     def replacements(self, entry_id: str) -> list[str]:
         """The active entries *entry_id* now stands for: itself, or what replaced it."""
