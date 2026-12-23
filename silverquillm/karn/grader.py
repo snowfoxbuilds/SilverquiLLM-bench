@@ -149,6 +149,10 @@ class SuiteOutcome:
 # A test's outcome, and the summary count it belongs to.
 SUITE_OUTCOMES = {"pass": "passed", "fail": "failed", "skip": "skipped", "error": "errors"}
 MAX_TEST_NODE = 1000
+# Why a session is no whole suite: it was cut off, ended or stopped early, or left tests out.
+INCOMPLETE_SUITES = frozenset(
+    {"timeout", "pytest_exited", "stopped_early", "tests_deselected", "tests_not_run"}
+)
 
 
 @dataclass(frozen=True)
@@ -802,7 +806,8 @@ def evaluation_from_json(raw: bytes) -> FullEvalResult:
 def suite_from_json(raw: bytes) -> SuiteOutcome:
     """Rebuild a suite's outcomes from grader output, accepting only the exact shape.
 
-    A session that did not finish, or that ran nothing, is an error and never a result.
+    A session that did not run every test it collected, or that ran none, is an error and
+    never a result.
     """
     try:
         value = strict_json(raw)
@@ -811,7 +816,7 @@ def suite_from_json(raw: bytes) -> SuiteOutcome:
     if not isinstance(value, dict) or set(value) != {"incomplete", "tests", "messages"}:
         raise GraderError("evaluation_invalid_shape")
     if value["incomplete"] is not None:
-        if value["incomplete"] not in ("timeout", "pytest_exited"):
+        if not isinstance(value["incomplete"], str) or value["incomplete"] not in INCOMPLETE_SUITES:
             raise GraderError("evaluation_invalid_shape")
         raise GraderError("tests_incomplete:" + value["incomplete"])
     tests, messages = value["tests"], value["messages"]

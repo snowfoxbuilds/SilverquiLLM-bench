@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from silverquillm import evaluator
 from silverquillm.evaluator import FAILURE_MESSAGE_BUDGET, FAILURE_MESSAGE_LIMIT
 from silverquillm.karn.grader import (
     ENVIRONMENT,
@@ -108,6 +109,92 @@ def test_a_suite_cut_short_is_an_error_and_never_a_partial_result(tmp_path, code
     with pytest.raises(GraderError) as refused:
         local_grader().run_workspace_tests(workspace, timeout=timeout)
     assert refused.value.reason == "tests_incomplete:" + reason
+
+
+THIN = """
+def test_1(): pass
+def test_2(): assert False
+def test_3(): pass
+"""
+
+
+@pytest.mark.parametrize(
+    ("addopts", "reason"),
+    [
+        ("-x", "stopped_early"),
+        ("--maxfail=1", "stopped_early"),
+        ("-k test_3", "tests_deselected"),
+        ("-k no_such_test", "tests_deselected"),
+        ("-m slow", "tests_deselected"),
+        ("--deselect tests/test_a.py::test_1", "tests_deselected"),
+        ("--co", "tests_not_run"),
+        ("--fixtures", "tests_not_run"),
+        ("--setup-only", "tests_not_run"),
+        ("-q", None),
+    ],
+)
+@pytest.mark.parametrize("unimportable", [False, True])
+def test_a_workspace_configuration_cannot_thin_its_suite_unseen(
+    tmp_path, addopts, reason, unimportable
+):
+    workspace = tmp_path / "workspace"
+    (workspace / "tests").mkdir(parents=True)
+    (workspace / "pytest.ini").write_text(f"[pytest]\naddopts = {addopts}\n")
+    (workspace / "tests/test_a.py").write_text(THIN)
+    if unimportable:
+        (workspace / "tests/test_b.py").write_text("import absent_module\n")
+    if reason is None:
+        result = local_grader().run_workspace_tests(workspace)
+        assert result.summary["passed"] == 2 and result.summary["failed"] == 1
+        assert result.summary["errors"] == unimportable
+        return
+    with pytest.raises(GraderError) as refused:
+        local_grader().run_workspace_tests(workspace)
+    assert refused.value.reason == "tests_incomplete:" + reason
+
+
+def test_a_conftest_that_stops_the_session_is_refused(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "pytest.ini").write_text("[pytest]\n")
+    (workspace / "test_a.py").write_text(THIN)
+    (workspace / "conftest.py").write_text(
+        "def pytest_runtest_logfinish(nodeid, location): SESSION.shouldstop = 'enough'\n"
+        "def pytest_sessionstart(session):\n    global SESSION\n    SESSION = session\n"
+    )
+    with pytest.raises(GraderError, match="tests_incomplete:stopped_early"):
+        local_grader().run_workspace_tests(workspace)
+
+
+def test_scored_suites_neither_load_nor_report_the_whole_session_check(tmp_path, monkeypatch):
+    written = []
+    original = evaluator._generate_report_plugin
+    monkeypatch.setattr(
+        evaluator, "_generate_report_plugin", lambda *a: written.append(original(*a)) or written[-1]
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "pytest.ini").write_text("[pytest]\naddopts = -x\n")
+    (workspace / "test_a.py").write_text(THIN)
+    run = evaluator._run_pytest(
+        workspace, [], capture_test_nodes=True, isolated_workspace=workspace, suite_dir="."
+    )
+    assert "_deselected" not in written[0] and run.report.not_whole is None
+    assert not run.ended_early
+    assert [node["outcome"] for node in run.report.nodes] == ["pass", "fail"]
+
+
+def test_a_test_file_ignores_configuration_planted_above_it(tmp_path, monkeypatch):
+    _, oracle, _, test_file = make_benchmark(tmp_path)
+    interface = oracle / "test_interface.py"
+    planted = tmp_path / "scratch"
+    planted.mkdir()
+    (planted / "pytest.ini").write_text("[pytest]\naddopts = --no-such-option\n")
+    (planted / "conftest.py").write_text("raise RuntimeError('planted')\n")
+    monkeypatch.setattr(evaluator.tempfile, "tempdir", str(planted))
+    result = evaluator.run_test_file(test_file, oracle, interface, timeout=60)
+    assert result["incomplete"] is None
+    assert {outcome for _, outcome in result["tests"]} == {"pass"}
 
 
 def make_benchmark(root, *, table=True):
