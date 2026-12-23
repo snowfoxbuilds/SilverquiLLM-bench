@@ -865,3 +865,95 @@ def test_subagent_efforts_are_bounded():
     )
     assert unlisted == 0
     assert rows[0]["requested_efforts"] == [f"e{i:02d}" for i in range(SUBAGENT_EFFORTS_MAX)]
+
+
+def codex_call(call, *, millis=6, **payload):
+    return record("response_item", {"type": "function_call", "call_id": call, **payload}, millis)
+
+
+def shell_call(call, command):
+    return codex_call(call, name="exec_command", arguments=json.dumps({"cmd": command}))
+
+
+def script_call(call, script):
+    return codex_call(call, type="custom_tool_call", name="exec", input=script)
+
+
+def executed_code(lines, *otel, reasons=()):
+    events, problems = normalize_rollout(lines)
+    for payload in otel:
+        events += normalize_otlp(payload)
+    result = summarize_events(
+        events, exit_kind="completed", collection_reasons=[*problems, *reasons]
+    )
+    return result["executed_code"], events
+
+
+def test_executed_code_counts_what_shell_calls_ran_and_keeps_no_command():
+    measured, events = executed_code(
+        [
+            *journal(),
+            shell_call("call-1", "cat private_card.py"),
+            shell_call("call-2", "python3 -m pytest private_card.py; python3 private_card.py"),
+            script_call("call-3", "await tools.exec_command({cmd: 'pytest private_card.py'})"),
+            codex_call("call-4", name="view_image", arguments="{}"),
+        ]
+    )
+    assert measured == {
+        "value": {"commands": 3, "kinds": {"pytest": 2, "python_file": 1}, "unparsed": 0},
+        "completeness": "complete",
+        "reasons": [],
+    }
+    assert "private_card" not in json.dumps(events)
+
+
+def test_a_run_whose_shell_calls_only_read_is_a_complete_zero():
+    measured, _ = executed_code([*journal(), shell_call("call-1", "git diff | head")])
+    assert measured == {
+        "value": {"commands": 0, "kinds": {}, "unparsed": 0},
+        "completeness": "complete",
+        "reasons": [],
+    }
+
+
+def test_an_unreadable_shell_call_makes_the_executed_code_a_lower_bound():
+    measured, _ = executed_code([*journal(), shell_call("call-1", "pytest; $RUNNER x")])
+    assert measured["value"] == {"commands": 1, "kinds": {"pytest": 1}, "unparsed": 1}
+    assert measured["completeness"] == "partial"
+    assert measured["reasons"] == ["shell_call_unparsed"]
+
+
+def test_a_scripts_nested_calls_are_no_gap_but_another_unjournaled_call_is():
+    lines = [*journal(), script_call("call-1", "await tools.exec_command({cmd: 'ls'})")]
+    nested = otlp(name="codex.tool_result", call_id="exec-3f8a608d", tool_name="exec_command")
+    lost = otlp(name="codex.tool_result", call_id="call-9", tool_name="exec_command")
+    assert executed_code(lines, nested)[0]["completeness"] == "complete"
+    measured, _ = executed_code(lines, nested, lost)
+    assert measured["reasons"] == ["otel_tool_call_without_transcript"]
+    # Without a script in the journal, the nested call's own command is unread.
+    assert executed_code(journal(), nested)[0]["completeness"] == "partial"
+
+
+def test_executed_code_is_missing_without_journals_and_partial_with_an_unread_one():
+    events = normalize_otlp(otlp(name="codex.tool_result", call_id="call-1"))
+    missing = summarize_events(events, exit_kind="completed")["executed_code"]
+    assert missing["value"] is None and missing["completeness"] == "missing"
+    measured, _ = executed_code(journal(), reasons=["native_journal_unreadable"])
+    assert measured["reasons"] == ["native_journal_unreadable"]
+
+
+def test_events_from_before_the_classification_are_unknown_not_zero():
+    events, _ = normalize_rollout([*journal(), shell_call("call-1", "ls")])
+    for event in events:
+        event.pop("executed_code", None)
+    measured = summarize_events(events, exit_kind="completed")["executed_code"]
+    assert measured["completeness"] == "partial"
+    assert measured["reasons"] == ["tool_call_not_classified"]
+
+
+def test_executed_code_changes_no_other_measurement():
+    plain, _ = normalize_rollout([*journal(), shell_call("call-1", "ls")])
+    running, _ = normalize_rollout([*journal(), shell_call("call-1", "pytest; $X y")])
+    first, second = (summarize_events(rows, exit_kind="completed") for rows in (plain, running))
+    assert first.pop("executed_code") != second.pop("executed_code")
+    assert first == second

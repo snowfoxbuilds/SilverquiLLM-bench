@@ -203,6 +203,13 @@ The run records `run_cost` with its `source`, and `cost_verification` counts the
 
 Claude Code can put usage-limit text into the model's context near or past a usage limit ("Usage limit approaching. Checkpoint now…", a grace window's wrap-up, or a release), which may cut a run short. The measurements record it as `usage_wrap_up`: how many such messages the run's transcripts carried and of which kind (Claude Code's `usageLimitNote`), never their text. The counts are complete only when every transcript the run's telemetry implies was read; otherwise they are a lower bound. A note whose own label or id is malformed is still counted and is diagnosed on the note, never as a reason against the run's accounting. It is a run attribute for analysis, never an exclusion or a completeness reason for cost, because excluding the runs would be too expensive and their effect is not yet known (#265).
 
+The measurements also record, as `executed_code`, which code the run's shell tool calls executed, so an analysis can tell whether a reviewer kept to reading ([Code Review Benchmark](CODE-REVIEW-BENCHMARK.md)).
+Each command is classified from the harvested transcripts as it was written, and only counts per kind are kept, never its text.
+Reading tools (`cat`, `grep`, `sed`, `git diff`) never count; inline Python and the inline programs of other interpreters may only process text, so they have kinds of their own and the analysis decides which kinds matter.
+The counts are a lower bound when a transcript went unread or a command could not be read, and an interpreter hidden inside another program's arguments is not seen.
+Codex offers some models only a JavaScript tool that calls the shell, and its journal keeps the script alone, so the commands are read out of the script.
+It is recorded for every run and is never an exclusion or a completeness reason for cost.
+
 The integration qualifies response, tool-call, and usage capture against the pinned native CLI.
 The current stock result file's usage:null and whole-request turn.completed events do not establish the required measurements.
 Codex's existing opt-in telemetry is an implementation path to qualify without changing the task into a custom agent workflow.

@@ -23,6 +23,7 @@ from typing import Any
 
 from silverquillm.safe_files import TreeLimitExceeded, iter_regular_files, open_directory
 
+from .executed_code import CLAUDE_SHELL_TOOLS, claude_tool_kinds
 from .observations import (
     CodexTelemetryCollector,
     _fingerprint,
@@ -30,6 +31,7 @@ from .observations import (
     _measurement,
     _measurements,
     _stamp,
+    derive_executed_code,
     derive_subagents,
 )
 
@@ -118,6 +120,14 @@ _TRANSCRIPT_REASONS = {
     "native_session_identity_missing",
     "native_usage_unavailable_for_request",
     "otel_tool_call_without_transcript",
+}
+# What leaves a tool call unread, beyond an unread transcript.
+_TOOL_CALL_REASONS = _TRANSCRIPT_REASONS | {
+    "interrupted_observation_line",
+    "measurement_finalization_failed",
+    "native_state_belongs_to_other_run",
+    "native_state_unavailable",
+    "native_tool_identity_missing",
 }
 
 
@@ -285,6 +295,8 @@ def normalize_transcript(lines: Iterable[str]) -> tuple[list[dict[str, Any]], li
                 if isinstance(block, dict) and block.get("type") == "tool_use":
                     call = _shaped(block.get("id"), "tool_use", problems)
                     if call:
+                        # Only which kinds of code the command runs, never the command.
+                        kinds = claude_tool_kinds(block.get("name"), block.get("input"))
                         tools[call] = base(
                             "tool_call",
                             "tool:" + call,
@@ -292,6 +304,7 @@ def normalize_transcript(lines: Iterable[str]) -> tuple[list[dict[str, Any]], li
                             call_id=call,
                             tool_name=_shaped(block.get("name"), "tool_name", problems)
                             or "tool_use",
+                            **({} if kinds is None else {"executed_code": kinds}),
                         )
                     else:
                         problems.append("native_tool_identity_missing")
@@ -631,6 +644,12 @@ def summarize_claude_events(
             {d for e in note_events for d in e.get("diagnostics") or () if d in _NOTE_DIAGNOSTICS}
         ),
     }
+    # Like the usage notes: a flag for analysis, outside ``coverage``.
+    measurements["executed_code"] = derive_executed_code(
+        [e for e in rows if e["kind"] == "tool_call" and e.get("tool_name") in CLAUDE_SHELL_TOOLS],
+        [reason for reason in reasons if reason in _TOOL_CALL_REASONS],
+        present=bool(sessions),
+    )
     return measurements
 
 

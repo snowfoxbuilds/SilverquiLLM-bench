@@ -1384,3 +1384,54 @@ def test_harvested_usage_limit_notes_reach_the_summary_and_replay_in_recovery(tm
     ]
     recovered = summarize_events(replayed, exit_kind="interrupted", adapter="claude")
     assert recovered["usage_wrap_up"]["value"] == {"messages": 1, "kinds": {"near_limit": 1}}
+
+
+def bash_transcript(command):
+    block = {**tool_use("toolu_01"), "input": {"command": command}}
+    return [
+        prompt(),
+        *assistant("msg_01", "req_01", [block], stop="tool_use"),
+        *assistant("msg_02", "req_02", [{"type": "text", "text": "done"}], stop="end_turn"),
+    ]
+
+
+def test_executed_code_reaches_the_summary_and_replays_in_recovery_without_the_command(tmp_path):
+    otel = (api_payload("req_01"), api_payload("req_02"))
+    result, recovered, retained = collect(
+        tmp_path, bash_transcript("cd private && python3 -m pytest private.py"), *otel
+    )
+    for summary in (result, recovered):
+        assert summary["executed_code"] == {
+            "value": {"commands": 1, "kinds": {"pytest": 1}, "unparsed": 0},
+            "completeness": "complete",
+            "reasons": [],
+        }
+    assert "private" not in retained
+
+
+def test_a_subagents_command_counts_as_the_runs():
+    subagent = [
+        line("user", sidechain=True, second=3, message={"content": "private prompt"}),
+        *assistant(
+            "msg_09",
+            "req_09",
+            [{**tool_use("toolu_09"), "input": {"command": "python3 x.py"}}],
+            sidechain=True,
+        ),
+    ]
+    events = events_of(bash_transcript("ls"), subagent)
+    measured = summarize_events(events, exit_kind="completed", adapter="claude")["executed_code"]
+    assert measured["value"] == {"commands": 1, "kinds": {"python_file": 1}, "unparsed": 0}
+
+
+def test_executed_code_is_a_lower_bound_when_telemetry_saw_an_unread_tool_call(tmp_path):
+    otel = (api_payload("req_01"), api_payload("req_02"))
+    result, recovered, _ = collect(
+        tmp_path,
+        bash_transcript("ls"),
+        *otel,
+        otlp(name="claude_code.tool_result", tool_use_id="toolu_99"),
+    )
+    for summary in (result, recovered):
+        assert summary["executed_code"]["completeness"] == "partial"
+        assert summary["executed_code"]["reasons"] == ["otel_tool_call_without_transcript"]
