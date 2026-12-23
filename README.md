@@ -121,6 +121,7 @@ See [Karn benchmarking](docs/KARN-BENCHMARKING.md) for batches, recovery, retain
 | `silverquillm results-init PATH` | Lay out an empty private results repository and, if none exists, a minimal host configuration. |
 | `silverquillm grading-inputs BENCHMARK` | Print a benchmark's current grading-inputs digest as JSON. |
 | `silverquillm net-card-score PATH...` | Print the Net Card Score of Run Records and re-grades, one JSON line each. |
+| `silverquillm net-review-score` | Print each candidate's Net Review Score on the code review benchmark, one JSON line each. |
 | `silverquillm review judge` | Ask the judge models to match recorded reviews' Findings with the Defect Lists, asking only what is missing. |
 | `silverquillm review judge-accuracy` | Compare the judges with hand-labelled Findings, as JSON. |
 | `silverquillm review check` | Check the code review benchmark's files in the results repository: Review Items, test results, Defect Lists and judgments. |

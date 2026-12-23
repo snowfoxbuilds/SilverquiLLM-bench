@@ -19,10 +19,16 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
+from silverquillm.karn.benchmark import is_benchmark_id
 from silverquillm.karn.definition import KarnError, read_regular, strict_json
 from silverquillm.karn.exclusions import load_exclusions
 from silverquillm.karn.records import KarnRunRecord, read_record
-from silverquillm.results_repo import InvalidRunRecordError, iter_run_dirs
+from silverquillm.results_repo import (
+    CANDIDATE_DIRNAME,
+    MANIFEST_FILENAME,
+    RESULTS_DIRNAME,
+    InvalidRunRecordError,
+)
 
 from .defects import DefectList, read_item_defects, write_defects
 from .documents import ReviewFormatError
@@ -97,7 +103,7 @@ class LeftOut:
 
     run_id: str
     candidate_hash: str
-    budget_seconds: object
+    budget_seconds: int
     reason: str
 
 
@@ -123,14 +129,39 @@ def benchmark_tier(bench_root: Path) -> str:
     return tier
 
 
+def _run_directories(results_repo: Path) -> Iterator[Path]:
+    """Every ``results/<candidate-hash>/<run-id>/``, one without its manifest included.
+
+    ``iter_run_dirs`` passes over such a directory, which here would lose a review unnoticed.
+    """
+    results = Path(results_repo) / RESULTS_DIRNAME
+    for candidate in sorted(results.iterdir()) if results.is_dir() else ():
+        if candidate.is_dir() and not candidate.name.startswith("."):
+            for run in sorted(candidate.iterdir()):
+                if run.is_dir() and run.name != CANDIDATE_DIRNAME and not run.name.startswith("."):
+                    yield run
+
+
 def _review_manifest(directory: Path) -> dict | None:
-    """The manifest of a record of this benchmark, told without validating every other one."""
+    """The manifest of a record of this benchmark, told without validating every other one.
+
+    One that is missing or does not tell its benchmark is refused: it may be a review, and
+    passing over it would lose its claims and change a score unnoticed."""
+    path = directory / MANIFEST_FILENAME
     try:
-        manifest = json.loads((directory / "manifest.json").read_text())
-    except (OSError, ValueError):
-        return None
-    ours = isinstance(manifest, dict) and manifest.get("benchmark") == BENCHMARK_ID
-    return manifest if ours else None
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("no regular file")
+        manifest = json.loads(path.read_text())
+        if not isinstance(manifest, dict) or not is_benchmark_id(manifest.get("benchmark")):
+            raise ValueError("names no benchmark")
+        if manifest["benchmark"] != BENCHMARK_ID:
+            return None
+        budget = manifest.get("budget_seconds")
+        if type(budget) is not int or budget < 1:
+            raise ValueError("budget_seconds is no positive integer")
+    except (OSError, ValueError, RecursionError) as error:
+        raise KarnError(f"manifest_unreadable:{path}: {error}") from None
+    return manifest
 
 
 def _staged_item(manifest: dict) -> str | None:
@@ -166,7 +197,7 @@ def scan_reviews(
     """
     layout, excluded = Layout(results_repo), load_exclusions(results_repo)
     found, left_out = [], []
-    for directory in iter_run_dirs(Path(results_repo)):
+    for directory in _run_directories(results_repo):
         if (runs and not directory.name.startswith(tuple(runs))) or (
             candidates and not directory.parent.name.startswith(tuple(candidates))
         ):
@@ -205,7 +236,7 @@ def scan_reviews(
         if review is not None:
             found.append(review)
         else:
-            budget = manifest.get("budget_seconds")
+            budget = manifest["budget_seconds"]
             left_out.append(LeftOut(directory.name, directory.parent.name, budget, reason))
     return sorted(found, key=lambda review: (review.item, review.run_id)), left_out
 
