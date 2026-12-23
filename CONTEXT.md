@@ -271,7 +271,7 @@ _Avoid_: "login schedule", "slot schedule", "reservations"
 
 The hidden record of what is wrong with one Review Item: its confirmed defects, neutral entries that neither earn nor cost, false claims, and claims still pending Adjudication (grilling 2026-12-22).
 A claim first made after release never joins it and stays pending with its review.
-It alone sets how many defects there are, one per root cause.
+It alone sets how many defects there are, one per root cause in that Review Item; entries of several Review Items may share a Root Cause.
 
 _Avoid_: "answer key", "rubric", Known Defects (those belong to a benchmark's baseline, not to an implementation)
 
@@ -565,7 +565,7 @@ _Avoid_: "overall score", the target-card test pass rate as the headline
 
 **Net Review Score** *(analysis)*
 
-The headline score of a candidate's reviews over the whole Review Set, never of one review: distinct defects found minus distinct false claims, over the number of listed defects (grilling 2026-12-22).
+The headline score of a candidate's reviews over the whole Review Set, never of one review: distinct defects found and root causes named, minus distinct false claims, over the number of listed defects and of the distinct root causes behind them (grilling 2026-12-22, 2026-12-23).
 Reporting nothing scores 0 and a perfect review scores 1, with no floor.
 
 _Avoid_: "review accuracy", "F1", using it for one review (that has Review Counts)
@@ -704,7 +704,7 @@ _Avoid_: "resume notice", "resume header"
 
 **Review Counts** *(analysis)*
 
-What one review came to: listed defects found and missed, false claims, and claims still pending (grilling 2026-12-22).
+What one review came to: listed defects found and missed, root causes named, false claims, and claims still pending (grilling 2026-12-22).
 
 _Avoid_: "review score" (only the whole Review Set has one)
 
@@ -720,6 +720,13 @@ The ten scored Review Items every candidate reviews, which one Net Review Score 
 The practice Review Items are not in it.
 
 _Avoid_: "Card Pool", "Cohort"
+
+**Root Cause** *(analysis)*
+
+The one fault whose fix would clear a listed defect; defects of several Review Items share it when the same fault lies behind each (grilling 2026-12-23).
+A review that names it, and not only the misbehaviour it leads to, earns more than one that does not.
+
+_Avoid_: "symptom" for it, "bug" for a defect or its cause without saying which
 
 **Run Attribute** *(run data)*
 
