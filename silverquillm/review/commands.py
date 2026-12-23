@@ -194,6 +194,7 @@ def judge_command(
     from .judging import benchmark_tier, judge_reviews
     from .judgments import read_judges
     from .layout import Layout
+    from .prompts import MAX_UNCOVERED
 
     def say(message):
         click.echo(message, err=True)
@@ -237,6 +238,10 @@ def judge_command(
         click.echo(
             f"incomplete {run_id}: {len(lacking.missing)} answers missing, "
             f"{len(lacking.unopened)} findings with claims not yet entered"
+            + "".join(
+                f"; finding {index} would have more than {MAX_UNCOVERED} entries, none was opened"
+                for index in lacking.full
+            )
         )
     click.echo(
         f"{report.answered} answers, {len(report.complete)} reviews fully judged, "
