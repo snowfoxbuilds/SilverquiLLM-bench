@@ -2134,6 +2134,90 @@ def test_a_group_waiting_for_places_reserves_only_slots_its_members_could_use(tm
     assert _rows(directory) == []
 
 
+def test_an_entry_behind_a_groups_reservation_is_not_tried_until_it_ends(tmp_path):
+    # The keeper and an outside run take two of three places, so the pair waits for room and
+    # keeps both slots.
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _enroll(state, 2)
+    (state / "max-live-runs").write_text("3")
+    (state / "containers").write_text("1")
+    _declare(directory, {"left": OPUS, "right": OPUS})
+    _keeper(directory, state, batch="a")
+    _batch(directory, ["left", "right"], batch="b", groups=["pair", "pair"])
+    with _running(directory, state):
+        _wait_file(state / "keeper.started")
+        _batch(directory, ["later"], batch="c")
+        _wait_file(state / "later.attempts")
+        # Many polls, each of which finds both slots free.
+        time.sleep(1.5)
+        assert _attempts(state, "later") == 1
+        (state / "containers").write_text("0")
+        _wait_file(state / "left.started")
+        _wait_file(state / "right.started")
+        (state / "left.release").touch()
+        # The place it leaves is the later entry's.
+        _wait_file(state / "later.started")
+        assert _attempts(state, "later") == 2
+        for name in ("right", "later", "keeper"):
+            (state / (name + ".release")).touch()
+        _wait_file(state / "count")
+    assert (state / "count").read_text() == "4"
+
+
+def _behind_a_reserving_group(directory, state):
+    """A keeper and a pair that waits for room, keeping slot-1 and slot-2 of four."""
+    pool = _enroll(state, 5)
+    (state / "max-live-runs").write_text("3")
+    (state / "containers").write_text("1")
+    _declare(directory, {"left": OPUS, "right": OPUS})
+    _keeper(directory, state, batch="a")
+    _batch(directory, ["left", "right"], batch="b", slots=[1, 2], groups=["pair", "pair"])
+    return pool
+
+
+def _finish_behind_a_reserving_group(state):
+    (state / "containers").write_text("0")
+    for name in ("later", "left", "right", "keeper"):
+        (state / (name + ".release")).touch()
+    _wait_file(state / "count")
+    assert (state / "count").read_text() == "4"
+
+
+def test_an_entry_takes_the_slot_a_groups_reservation_leaves_it(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    _behind_a_reserving_group(directory, state)
+    with _running(directory, state):
+        _wait_file(state / "keeper.started")
+        _batch(directory, ["later"], batch="c", slots=[1, 3])
+        _wait_file(state / "later.started")
+        assert (state / "later.started").read_text() == f"{CLAUDE}/slot-3"
+        # Refused slot-1 once, then tried only for the slot it could have.
+        assert _attempts(state, "later") == 2
+        assert not (state / "left.started").exists()
+        _finish_behind_a_reserving_group(state)
+
+
+def test_a_retry_planned_before_an_edit_does_not_take_a_slot_the_edit_removed(tmp_path):
+    directory, state = tmp_path / "batches", tmp_path / "state"
+    pool = _behind_a_reserving_group(directory, state)
+    with _running(directory, state), contextlib.ExitStack() as held:
+        _wait_file(state / "keeper.started")
+        pool.acquire(held, wait=False, model=OPUS, slots=("slot-3",))
+        _batch(directory, ["later"], batch="c", slots=[1, 3])
+        _wait_file(state / "later.attempts")
+        # With the host full, the retry that slot-3 makes possible waits for dispatch.
+        (state / "containers").write_text("2")
+        _wait_for_poll(state, "2")
+        held.close()
+        time.sleep(0.5)
+        assert _attempts(state, "later") == 1
+        _publish(directory / "c.toml", (directory / "c.toml").read_text().replace("3]", "4]"))
+        (state / "containers").write_text("1")
+        _wait_file(state / "later.started")
+        assert (state / "later.started").read_text() == f"{CLAUDE}/slot-4"
+        _finish_behind_a_reserving_group(state)
+
+
 def test_a_mixed_model_group_keeps_its_claim_and_starts_when_places_return(tmp_path):
     directory, state = tmp_path / "batches", tmp_path / "state"
     _waiting_for_places(state, directory)
