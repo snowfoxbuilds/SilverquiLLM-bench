@@ -1579,6 +1579,30 @@ def test_separate_claims_no_one_can_compare_are_no_measure_of_the_judges(repo):
     assert measured["root_causes_named"] == nothing
 
 
+@pytest.mark.parametrize(
+    "first, second, eligible",
+    [
+        (saying(["d01"], "fault-c"), saying(["d01"], "fault-x", "fault-y"), 0),
+        (saying(["d01"], "fault-c"), saying(["d01", "d02"], "fault-x"), 0),
+        (saying(["d01"], "fault-c"), saying(["d01"]), 1),
+    ],
+    ids=["another number of claims", "other entries", "one judge alone states a claim"],
+)
+def test_a_disputed_finding_of_which_both_state_claims_is_in_no_accuracy(
+    repo, first, second, eligible
+):
+    repo.write(entry("d01", "a"), entry("d02", "b"))
+    repo.review("one", finding("a", "c"))
+    repo.judge(TokenJudges(first_finding=first, second_finding=second))
+    outcome = repo.outcome("one")
+    assert (outcome.disputed_findings, outcome.compared_causes) == ((0,), eligible)
+    measured = measure_accuracy(repo.root, labels(repo, ("one", 0, ["d01", "d03"])), "Beta")
+    found, named = measured["finding_to_list"], measured["root_causes_named"]
+    assert (found["asked"], found["uncompared"], found["agreed"]) == (1, 1 - eligible, 0)
+    assert (named["asked"], named["accurate"]) == (eligible, eligible)
+    assert named["meets_threshold"] is (True if eligible else None)
+
+
 def test_uncompared_findings_leave_the_others_accuracy_as_it_is(repo):
     rows = _uncomparable(repo)
     repo.review("two", finding("a"), finding("b"))
