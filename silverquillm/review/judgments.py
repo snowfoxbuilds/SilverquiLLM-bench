@@ -63,9 +63,13 @@ def _uncovered(value: object, where: str) -> dict:
 
 
 def validate_finding_value(value: object, where: str = "value") -> dict:
-    """The entries one Finding covers, and its claims that none covers."""
-    answer = fields(value, where, {"entries", "uncovered"})
-    sorted_unique(rows(answer["entries"], where + ".entries", _entry_id), where + ".entries")
+    """The entries one Finding reports, those of them whose root cause it names, and its claims
+    that none covers."""
+    answer = fields(value, where, {"entries", "causes", "uncovered"})
+    for name in ("entries", "causes"):
+        sorted_unique(rows(answer[name], f"{where}.{name}", _entry_id), f"{where}.{name}")
+    if not set(answer["causes"]) <= set(answer["entries"]):
+        refuse(where + ".causes", "must be among the entries the finding reports")
     rows(answer["uncovered"], where + ".uncovered", _uncovered)
     if not answer["entries"] and not answer["uncovered"]:
         refuse(where, "a finding that matches nothing makes a separate claim")

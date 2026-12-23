@@ -49,6 +49,7 @@ from .test_monitor import valid_record
 
 RULING = {"by": "operator", "date": "2026-12-22", "note": "Settled."}
 FAULT = re.compile(r"fault-\w+")
+ROOT = re.compile(r"root-of-(\w+)")
 
 
 def own(entry_id: str, status: str) -> dict:
@@ -58,7 +59,8 @@ def own(entry_id: str, status: str) -> dict:
     return {"neutral_reason": "inherited"} if status == "neutral" else {}
 
 
-def finding(*faults: str) -> dict:
+def finding(*faults: str, roots: tuple = ()) -> dict:
+    """A Finding of *faults* that names the root cause of those in *roots*."""
     said = " and ".join(f"fault-{fault}" for fault in faults)
     return {
         "cards": ["Paper Golem"],
@@ -67,7 +69,7 @@ def finding(*faults: str) -> dict:
         "scenario": said,
         "expected": "It works.",
         "actual": "It does not.",
-        "cause": said,
+        "cause": " ".join([said, *(f"root-of-{fault}" for fault in roots)]),
     }
 
 
@@ -117,10 +119,15 @@ class TokenJudges:
             named = [f["index"] for f in block(prompt, "findings") if faults(f) & wanted]
             return "defect", {"reported": bool(named), "findings": named}
         said = faults(block(prompt, "finding"))
-        listed = {row["id"]: faults(row["descriptions"]) for row in block(prompt, "list")}
+        roots = {f"fault-{name}" for name in ROOT.findall(json.dumps(block(prompt, "finding")))}
+        rows = block(prompt, "list")
+        listed = {row["id"]: faults(row["descriptions"]) for row in rows}
         covered = [entry_id for entry_id, has in listed.items() if has & said]
+        # The first description is the entry's own; those merged into it do not give its cause.
+        its_own = {row["id"]: faults(row["descriptions"][0]) for row in rows}
+        causes = [entry_id for entry_id in covered if its_own[entry_id] & roots]
         rest = sorted(said - set().union(*listed.values(), set()))
-        return "finding", {"entries": covered, "uncovered": rest}
+        return "finding", {"entries": covered, "causes": causes, "uncovered": rest}
 
     def ask(self, role, questions):
         self.rounds.append((role, len(questions)))
@@ -130,6 +137,8 @@ class TokenJudges:
             self.asked.append((role, kind))
             override = self.overrides.get(f"{role}_{kind}")
             text = override(prompt, reply) if override else reply
+            if kind == "finding" and isinstance(text, dict) and "causes" not in text:
+                text = {**text, "causes": []}
             if text is not None:
                 replies[key] = text if isinstance(text, str) else json.dumps(text)
             if kind == "finding" and isinstance(text, dict):
@@ -248,17 +257,27 @@ def test_a_reply_that_is_no_defect_answer_is_refused(reply):
 @pytest.mark.parametrize(
     "reply",
     [
-        '{"entries": ["d09"], "uncovered": []}',
-        '{"entries": ["all"], "uncovered": []}',
-        '{"entries": [], "uncovered": []}',
-        '{"entries": ["d01"], "uncovered": [""]}',
-        '{"entries": ["d01"], "uncovered": "none"}',
-        json.dumps({"entries": [], "uncovered": ["x"] * 21}),
+        '{"entries": ["d09"], "causes": [], "uncovered": []}',
+        '{"entries": ["all"], "causes": [], "uncovered": []}',
+        '{"entries": [], "causes": [], "uncovered": []}',
+        '{"entries": ["d01"], "causes": [], "uncovered": [""]}',
+        '{"entries": ["d01"], "causes": [], "uncovered": "none"}',
+        json.dumps({"entries": [], "causes": [], "uncovered": ["x"] * 21}),
+        '{"entries": ["d01"], "uncovered": []}',
+        '{"entries": ["d01"], "causes": true, "uncovered": []}',
+        '{"entries": ["d01"], "causes": ["d02"], "uncovered": []}',
+        '{"entries": [], "causes": ["d01"], "uncovered": ["another"]}',
     ],
 )
 def test_a_reply_that_is_no_finding_answer_is_refused(reply):
     with pytest.raises(ReviewFormatError):
-        parse_finding_answer(reply, {"d01"})
+        parse_finding_answer(reply, {"d01", "d02"})
+
+
+def test_a_finding_answer_keeps_the_causes_it_names_in_order():
+    reply = '{"entries": ["d02", "d01"], "causes": ["d02", "d01", "d02"], "uncovered": []}'
+    value = {"entries": ["d01", "d02"], "causes": ["d01", "d02"], "uncovered": []}
+    assert parse_finding_answer(reply, {"d01", "d02"}) == value
 
 
 # What agreeing and differing judges come to
@@ -269,7 +288,7 @@ def test_agreed_answers_stand_and_the_decider_is_not_asked(repo):
     repo.review("one", finding("a"), finding("a"))
     report, judges = repo.judge()
     assert report.complete == ["one"] and not report.problems
-    assert repo.outcome("one") == Resolution({"d01": (0, 1)}, compared=2)
+    assert repo.outcome("one") == Resolution({"d01": (0, 1)}, compared=2, compared_causes=2)
     assert {role for role, _ in judges.asked} == {"first", "second"}
 
 
@@ -383,7 +402,8 @@ class RandomJudges(TokenJudges):
         else:
             kind, covered = "finding", some([row["id"] for row in block(prompt, "list")])
             claims = [f"claim {rng.random()}" for _ in range(rng.choice([0, 0, 1, 2]))]
-            reply = {"entries": covered, "uncovered": claims or ([] if covered else ["it"])}
+            claims = claims or ([] if covered else ["it"])
+            reply = {"entries": covered, "causes": some(covered), "uncovered": claims}
         return kind, "no answer" if rng.random() < self.silent else reply
 
 
@@ -391,10 +411,11 @@ def _operator(repo: Repo, rng: random.Random) -> None:
     entries = {e["id"]: e for e in repo.list().entries}
     one, *others = rng.sample(repo.list().active(), len(repo.list().active()))
     if others and rng.random() < 0.6:
-        merge(entries, one["id"], others[0]["id"])
+        merge(entries, one["id"], others[0]["id"], names_root_cause=rng.random() < 0.5)
     else:
         merge(entries, one["id"], one["id"])
         parts = [f"d{len(entries) + n:02d}" for n in (1, 2)]
+        del entries[one["id"]]["names_root_cause"]
         entries[one["id"]].update(status="split", into=parts)
         entries.update({part: entry(part, part, "pending") for part in parts})
     repo.write(*entries.values())
@@ -409,6 +430,7 @@ def stored_answers(repo: Repo, run_id: str = "one") -> list[tuple[str, dict, dic
             review.findings[answer["subject"]],
             {
                 "entries": answer["value"]["entries"],
+                "causes": answer["value"]["causes"],
                 "uncovered": [claim["claim"] for claim in answer["value"]["uncovered"]],
             },
         )
@@ -417,26 +439,37 @@ def stored_answers(repo: Repo, run_id: str = "one") -> list[tuple[str, dict, dic
     ]
 
 
-def _answers_that_stand(repo: Repo, tier: str) -> None:
-    """Each Finding reports and claims exactly what one stored answer about it says."""
-    review = select_reviews(repo.root)[0]
-    outcome, defects = repo.outcome("one", tier), repo.list()
+def _names_root_cause(defects: DefectList, entry_id: str) -> bool:
+    entry = defects.entry(entry_id)
+    while entry["status"] == "merged":
+        if not entry["names_root_cause"]:
+            return False
+        entry = defects.entry(entry["into"][0])
+    return True
+
+
+def _answers_that_stand(repo: Repo, tier: str, run_id: str = "one") -> None:
+    """Each Finding reports, names and claims exactly what one stored answer about it says: the
+    decider's where it has given one, or else the first judge's, with which the second agreed."""
+    review = next(r for r in select_reviews(repo.root) if r.run_id == run_id)
+    outcome, defects = repo.outcome(run_id, tier), repo.list(review.item)
     for index in range(len(review.findings)):
-        matched = {e for e, named in outcome.reported.items() if index in named}
+        answers = {
+            a["judge"]: a["value"]
+            for a in review.judgments.answers
+            if (a["question"], a["subject"]) == ("finding", index)
+        }
+        value = answers.get("decider") or answers["first"]
+        became = [c["entry"] for c in value["uncovered"] if c["entry"]]
+        stands = lambda ids: {defects.standing(entry_id)["id"] for entry_id in ids}
+        reported = {e for e, named in outcome.reported.items() if index in named}
+        assert reported == {*value["entries"]} | stands(became)
+        assert {e for e, named in outcome.causes_named.items() if index in named} == {
+            *value["causes"]
+        } | stands(e for e in became if _names_root_cause(defects, e))
         claims = [claim for i, claim in outcome.unlisted if i == index]
-        assert matched or claims
-        assert (matched, claims) in [
-            (
-                {*value["entries"]}
-                | {defects.standing(c["entry"])["id"] for c in value["uncovered"] if c["entry"]},
-                [c["claim"] for c in value["uncovered"] if c["entry"] is None],
-            )
-            for value in (
-                a["value"]
-                for a in review.judgments.answers
-                if (a["question"], a["subject"]) == ("finding", index)
-            )
-        ]
+        assert claims == [c["claim"] for c in value["uncovered"] if c["entry"] is None]
+        assert reported or claims
 
 
 @pytest.mark.parametrize("tier", ["Beta", "Released"])
@@ -488,8 +521,12 @@ def test_judges_who_count_uncovered_claims_differently_are_settled_by_the_decide
     assert report.opened == {"r01": ["d02"]}
 
 
-def saying(entries, *claims):
-    return lambda prompt, reply: {"entries": list(entries), "uncovered": list(claims)}
+def saying(entries, *claims, causes=()):
+    return lambda prompt, reply: {
+        "entries": list(entries),
+        "causes": list(causes),
+        "uncovered": list(claims),
+    }
 
 
 def test_judges_who_match_a_finding_to_different_entries_are_settled_by_the_decider(repo):
@@ -645,10 +682,12 @@ def test_stopping_between_the_list_and_the_answers_opens_no_second_entry(
     assert set(outcome.opened.get(0, ())) == ({"d02", "d03"} if linked else set())
 
 
-def merge(entries: dict, entry_id: str, into: str) -> None:
+def merge(entries: dict, entry_id: str, into: str, names_root_cause: bool = True) -> None:
     for key in ("in_test_results", "root_cause", "neutral_reason"):
         entries[entry_id].pop(key, None)
-    entries[entry_id].update(status="merged", into=[into], ruling=dict(RULING))
+    entries[entry_id].update(
+        status="merged", into=[into], names_root_cause=names_root_cause, ruling=dict(RULING)
+    )
 
 
 def test_a_new_claim_is_not_linked_to_an_entry_the_operator_merged_away(repo):
@@ -872,6 +911,110 @@ def test_an_answer_about_a_finding_the_review_lacks_holds_up_that_review_alone(r
     assert [p for p in report.problems if p.startswith("one: unusable judgments: ")]
 
 
+# Naming root causes
+
+
+def test_a_review_names_the_root_causes_its_findings_name(repo):
+    repo.write(entry("d01", "a"), entry("d02", "b"), entry("d03", "c", "pending"))
+    repo.review("one", finding("a", "b", roots=("b",)), finding("c", roots=("c",)), finding("a"))
+    _, judges = repo.judge()
+    outcome = repo.outcome("one")
+    assert outcome.reported == {"d01": (0, 2), "d02": (0,), "d03": (1,)}
+    assert outcome.causes_named == {"d02": (0,), "d03": (1,)}
+    assert outcome.disputed_causes == () and outcome.compared_causes == 3
+    assert "decider" not in {role for role, _ in judges.asked}
+
+
+def test_judges_who_differ_only_on_a_root_cause_are_settled_by_the_deciders_whole_answer(repo):
+    repo.write(entry("d01", "a"), entry("d02", "b"))
+    repo.review("one", finding("a", "b", roots=("a",)))
+    silent = lambda prompt, reply: None
+    first = saying(["d01", "d02"], causes=["d01", "d02"])
+    report, judges = repo.judge(TokenJudges(first_finding=first, decider_finding=silent))
+    assert [(q.kind, q.judge) for q in report.incomplete["one"].missing] == [("finding", "decider")]
+    decided = saying(["d01"], "fault-other", causes=["d01"])
+    report, judges = repo.judge(TokenJudges(decider_finding=decided))
+    assert Counter(judges.asked)["decider", "finding"] == 1 and report.opened == {"r01": ["d03"]}
+    outcome = repo.outcome("one")
+    assert outcome.reported == {"d01": (0,), "d03": (0,)}
+    assert outcome.causes_named == {"d01": (0,), "d03": (0,)}
+    # They agreed about the entries, and those figures say so.
+    assert outcome.disputed_causes == (0,) and outcome.compared_causes == 1
+    assert outcome.disputed_findings == outcome.uncompared_findings == outcome.conflicts == ()
+    assert outcome.compared == 2
+    assert not repo.judge()[1].asked
+
+
+def test_a_dispute_about_entries_is_none_about_root_causes(repo):
+    repo.write(entry("d01", "a"), entry("d02", "b"))
+    repo.review("one", finding("a", "b", roots=("a",)))
+    repo.judge(TokenJudges(first_finding=saying(["d02"], causes=["d02"])))
+    outcome = repo.outcome("one")
+    assert (outcome.disputed_findings, outcome.disputed_causes) == ((0,), ())
+    assert outcome.compared_causes == 0 and outcome.causes_named == {"d01": (0,)}
+
+
+@pytest.mark.parametrize("tier", ["Beta", "Released"])
+def test_a_finding_names_the_root_cause_of_the_entry_its_claim_became(repo, tier):
+    repo.review("one", finding("a", "new"))
+    repo.judge(tier=tier)
+    outcome = repo.outcome("one", tier)
+    # A claim that has no entry names nothing that could count.
+    assert outcome.causes_named == ({"d02": (0,)} if tier == "Beta" else {})
+
+
+@pytest.mark.parametrize("last", [False, True])
+@pytest.mark.parametrize("on_the_way", [False, True])
+def test_a_merge_says_whether_the_claim_names_the_root_cause(repo, on_the_way, last):
+    repo.write(entry("d01", "a"), entry("d02", "b"))
+    repo.review("one", finding("new"))
+    repo.judge()
+    assert repo.outcome("one").causes_named == {"d03": (0,)}
+    before = stored_answers(repo)
+    repo.edit(lambda e: merge(e, "d03", "d02", names_root_cause=on_the_way))
+    _, judges = repo.judge()
+    assert repo.outcome("one").causes_named == ({"d02": (0,)} if on_the_way else {})
+    assert "finding" not in {kind for _, kind in judges.asked}
+    repo.edit(lambda e: merge(e, "d02", "d01", names_root_cause=last))
+    _, judges = repo.judge()
+    assert "finding" not in {kind for _, kind in judges.asked}
+    outcome = repo.outcome("one")
+    assert outcome.reported == {"d01": (0,)}
+    assert outcome.causes_named == ({"d01": (0,)} if on_the_way and last else {})
+    assert stored_answers(repo) == before
+
+
+def test_correcting_what_a_merge_says_asks_nothing(repo):
+    repo.review("one", finding("new"))
+    repo.judge()
+    repo.edit(lambda e: merge(e, "d02", "d01", names_root_cause=False))
+    repo.judge()
+    assert repo.outcome("one").causes_named == {}
+    repo.edit(lambda e: e["d02"].update(names_root_cause=True))
+    assert repo.outcome("one").causes_named == {"d01": (0,)}
+    assert not repo.judge()[1].asked
+
+
+def test_a_root_cause_named_beside_a_merged_symptom_still_counts(repo):
+    repo.review("one", finding("a", "new", roots=("a",)))
+    repo.judge()
+    repo.edit(lambda e: merge(e, "d02", "d01", names_root_cause=False))
+    repo.judge()
+    assert repo.outcome("one").causes_named == {"d01": (0,)}
+
+
+def test_a_symptom_merged_into_a_matched_entry_leaves_its_named_root_cause(repo):
+    repo.review("one", finding("a", roots=("a",)), finding("a"))
+    repo.review("two", finding("new"))
+    repo.judge()
+    repo.edit(lambda e: merge(e, "d02", "d01", names_root_cause=False))
+    _, judges = repo.judge()
+    assert repo.outcome("one").causes_named == {"d01": (0,)}
+    assert repo.outcome("two").reported == {"d01": (0,)}
+    assert repo.outcome("two").causes_named == {}
+    assert "finding" not in {kind for _, kind in judges.asked}
+
+
 # The Adjudication event table
 
 
@@ -940,12 +1083,7 @@ def test_a_merge_asks_every_review_about_the_entry_that_now_stands_for_both(repo
     repo.judge()
     assert repo.outcome("two").reported == {"d02": (0,)}
 
-    def merge(entries):
-        for key in ("in_test_results", "root_cause", "neutral_reason"):
-            entries["d02"].pop(key, None)
-        entries["d02"].update(status="merged", into=["d01"], ruling=dict(RULING))
-
-    repo.edit(merge)
+    repo.edit(lambda e: merge(e, "d02", "d01"))
     assert isinstance(repo.outcome("one"), Incomplete)
     report, judges = repo.judge()
     # Its former wording is still shown, so the review that used it is still matched.
@@ -956,7 +1094,7 @@ def test_a_merge_asks_every_review_about_the_entry_that_now_stands_for_both(repo
 def test_a_merge_made_before_the_answers_were_linked_is_followed(repo, monkeypatch):
     repo.review("one", finding("new"))
     _stop_after_writing_the_list(repo, monkeypatch)
-    repo.edit(lambda e: e["d02"].update(status="merged", into=["d01"], ruling=dict(RULING)))
+    repo.edit(lambda e: merge(e, "d02", "d01"))
     report, _ = repo.judge()
     assert report.complete == ["one"] and not report.opened
     assert repo.outcome("one").reported == {"d01": (0,)}
@@ -1364,9 +1502,16 @@ def test_the_check_accepts_what_judging_writes(judged, tmp_path):
 # Measuring the judges by hand labels
 
 
-def labels(repo: Repo, *rows: tuple) -> list[dict]:
+def labels(repo: Repo, *rows: tuple, causes=()) -> list[dict]:
+    """Labels of *rows*, each naming the root cause of those of its entries in *causes*."""
     document = [
-        {"run_id": run_id, "finding": index, "entries": entries, "unlisted": bool(more)}
+        {
+            "run_id": run_id,
+            "finding": index,
+            "entries": entries,
+            "causes": [entry_id for entry_id in entries if entry_id in causes],
+            "unlisted": bool(more),
+        }
         for run_id, index, entries, *more in rows
     ]
     write_document(repo.layout.labels, {"format_version": 1, "labels": document})
@@ -1421,15 +1566,41 @@ def _uncomparable(repo: Repo) -> list[tuple]:
 
 def test_separate_claims_no_one_can_compare_are_no_measure_of_the_judges(repo):
     measured = measure_accuracy(repo.root, labels(repo, *_uncomparable(repo)), "Beta")
-    assert measured["finding_to_list"] == {
-        "asked": 1,
-        "uncompared": 1,
+    nothing = {
+        "asked": 0,
+        "uncompared": 0,
         "agreed": 0,
         "accurate": 0,
         "accuracy": None,
         "meets_threshold": None,
         "wrong": [],
     }
+    assert measured["finding_to_list"] == {**nothing, "asked": 1, "uncompared": 1}
+    assert measured["root_causes_named"] == nothing
+
+
+@pytest.mark.parametrize(
+    "first, second, eligible",
+    [
+        (saying(["d01"], "fault-c"), saying(["d01"], "fault-x", "fault-y"), 0),
+        (saying(["d01"], "fault-c"), saying(["d01", "d02"], "fault-x"), 0),
+        (saying(["d01"], "fault-c"), saying(["d01"]), 1),
+    ],
+    ids=["another number of claims", "other entries", "one judge alone states a claim"],
+)
+def test_a_disputed_finding_of_which_both_state_claims_is_in_no_accuracy(
+    repo, first, second, eligible
+):
+    repo.write(entry("d01", "a"), entry("d02", "b"))
+    repo.review("one", finding("a", "c"))
+    repo.judge(TokenJudges(first_finding=first, second_finding=second))
+    outcome = repo.outcome("one")
+    assert (outcome.disputed_findings, outcome.compared_causes) == ((0,), eligible)
+    measured = measure_accuracy(repo.root, labels(repo, ("one", 0, ["d01", "d03"])), "Beta")
+    found, named = measured["finding_to_list"], measured["root_causes_named"]
+    assert (found["asked"], found["uncompared"], found["agreed"]) == (1, 1 - eligible, 0)
+    assert (named["asked"], named["accurate"]) == (eligible, eligible)
+    assert named["meets_threshold"] is (True if eligible else None)
 
 
 def test_uncompared_findings_leave_the_others_accuracy_as_it_is(repo):
@@ -1437,9 +1608,12 @@ def test_uncompared_findings_leave_the_others_accuracy_as_it_is(repo):
     repo.review("two", finding("a"), finding("b"))
     repo.judge()
     rows += [("two", 0, ["d01"]), ("two", 1, ["d01"])]
-    measured = measure_accuracy(repo.root, labels(repo, *rows), "Beta")["finding_to_list"]
+    both = measure_accuracy(repo.root, labels(repo, *rows, causes=["d01"]), "Beta")
+    measured, named = both["finding_to_list"], both["root_causes_named"]
     assert (measured["asked"], measured["uncompared"]) == (3, 1)
     assert (measured["agreed"], measured["accurate"], measured["accuracy"]) == (2, 1, 0.5)
+    # Both judges matched d01 to the uncompared Finding too, and denied its root cause.
+    assert (named["asked"], named["agreed"], named["wrong"]) == (1, 1, ["two finding 0 d01"])
 
 
 @pytest.mark.parametrize("named, more", [(["d01"], True), (["d01", "d02"], False)])
@@ -1476,8 +1650,58 @@ def test_a_label_follows_a_merge_and_is_refused_after_a_split(repo):
         measure_accuracy(repo.root, row, "Beta")
 
 
+def test_naming_root_causes_is_measured_apart(repo):
+    repo.write(entry("d01", "a"), entry("d02", "b"), entry("d03", "c"))
+    repo.review("one", finding("a", "b", roots=("a",)), finding("c", roots=("c",)), finding("b"))
+    # On the second Finding the judges differ, on the third they are wrong together.
+    wrong = lambda prompt, reply: (
+        {**reply, "causes": ["d02"]} if reply["entries"] == ["d02"] else reply
+    )
+    first = lambda prompt, reply: (
+        {**reply, "causes": []} if reply["entries"] == ["d03"] else wrong(prompt, reply)
+    )
+    repo.judge(TokenJudges(first_finding=first, second_finding=wrong))
+    rows = ("one", 0, ["d01", "d02"]), ("one", 1, ["d03"]), ("one", 2, ["d02"])
+    measured = measure_accuracy(repo.root, labels(repo, *rows, causes=["d01", "d03"]), "Beta")
+    named = measured["root_causes_named"]
+    assert (named["asked"], named["agreed"], named["accurate"]) == (4, 3, 2)
+    assert named["wrong"] == ["one finding 2 d02"] and named["meets_threshold"] is False
+    assert measured["finding_to_list"]["accuracy"] == 1
+
+
+def test_naming_is_undefined_without_an_entry_both_judges_matched_and_the_label_confirms(repo):
+    repo.write(entry("d01", "a"), entry("d02", "b"))
+    repo.review("one", finding("a", "b", roots=("a", "b")))
+    repo.judge(TokenJudges(first_finding=saying(["d01"], causes=["d01"])))
+    row = labels(repo, ("one", 0, ["d02"]), causes=["d02"])
+    named = measure_accuracy(repo.root, row, "Beta")["root_causes_named"]
+    assert (named["asked"], named["accuracy"], named["meets_threshold"]) == (0, None, None)
+
+
+@pytest.mark.parametrize("same", [False, True])
+def test_a_labelled_root_cause_follows_a_merge_as_far_as_the_merge_says(repo, same):
+    repo.write(entry("d01", "a"), entry("d02", "b"))
+    repo.review("one", finding("b", roots=("b",)))
+    repo.judge()
+    row = labels(repo, ("one", 0, ["d02"]), causes=["d02"])
+    repo.edit(lambda e: merge(e, "d02", "d01", names_root_cause=same))
+    repo.judge(TokenJudges())
+    # Asked about d01, the judges say that the Finding does not name its root cause.
+    named = measure_accuracy(repo.root, row, "Beta")["root_causes_named"]
+    assert (named["asked"], named["accurate"]) == (1, int(not same))
+
+
+def test_a_label_names_the_root_causes_of_its_own_entries_alone(repo):
+    row = {"run_id": "one", "finding": 0, "entries": ["d01"], "unlisted": False}
+    for causes, problem in ((["d02"], "among the entries"), (None, "missing causes")):
+        changed = row if causes is None else {**row, "causes": causes}
+        write_document(repo.layout.labels, {"format_version": 1, "labels": [changed]})
+        with pytest.raises(ReviewFormatError, match=problem):
+            read_labels(repo.layout.labels)
+
+
 def test_a_label_says_whether_the_finding_claims_more(repo):
-    bare = [{"run_id": "one", "finding": 0, "entries": []}]
+    bare = [{"run_id": "one", "finding": 0, "entries": [], "causes": []}]
     write_document(repo.layout.labels, {"format_version": 1, "labels": bare})
     with pytest.raises(ReviewFormatError, match="missing unlisted"):
         read_labels(repo.layout.labels)
