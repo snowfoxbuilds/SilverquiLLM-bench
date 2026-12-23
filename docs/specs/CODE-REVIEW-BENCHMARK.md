@@ -115,6 +115,7 @@ Everything private is under `reviews/fra-review/` in the Results Repo:
 - The Findings themselves are in the Run Record.
 
 `silverquillm review check` validates these files, alone and against the archives and Run Records they name.
+It takes the locked fra-hard-v2 Workspace from the bench checkout, and refuses to run when Review Items exist but that Workspace cannot be read.
 It does not compare them with their earlier versions, so it does not enforce the Benchmark Tier.
 
 ### Judging
