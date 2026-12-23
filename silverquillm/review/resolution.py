@@ -28,7 +28,13 @@ from silverquillm.karn.definition import KarnError, canonical, digest
 from .defects import DefectList, entry_digest
 from .findings import finding_digest, findings_digest
 from .judgments import Judgments
-from .prompts import defect_prompt, finding_prompt, parse_defect_answer, parse_finding_answer
+from .prompts import (
+    MAX_UNCOVERED,
+    defect_prompt,
+    finding_prompt,
+    parse_defect_answer,
+    parse_finding_answer,
+)
 
 BOTH = ("first", "second")
 DECIDER = "decider"
@@ -60,6 +66,9 @@ class Incomplete:
     """The questions that can be asked now; answering them may raise others."""
     unopened: tuple[int, ...] = ()
     """Findings with a claim that must still become a pending entry; none once lists are locked."""
+    full: tuple[int, ...] = ()
+    """Findings whose claims would take them past ``MAX_UNCOVERED`` entries. None is opened for
+    them: judges who never match the entries of their own claims would go on without end."""
 
 
 @dataclass(frozen=True)
@@ -325,8 +334,12 @@ def resolve(
     settled = _settle(findings, defects, judgments, version)
     unlisted = [(i, claim) for i, a in sorted(settled.stands.items()) for claim in _unlinked(a)]
     if settled.missing or (unlisted and not locked):
-        unopened = () if locked else tuple(dict.fromkeys(index for index, _ in unlisted))
-        return Incomplete(tuple(settled.missing), unopened)
+        claims = [] if locked else _unopened(findings, defects, judgments, settled.stands)
+        return Incomplete(
+            missing=tuple(settled.missing),
+            unopened=tuple(claim.finding for claim in claims if not claim.full),
+            full=tuple(claim.finding for claim in claims if claim.full),
+        )
     reported: dict[str, set[int]] = defaultdict(set)
     opened = {}
     for index, answer in sorted(settled.stands.items()):
@@ -349,12 +362,60 @@ def resolve(
     )
 
 
+@dataclass(frozen=True)
+class Unopened:
+    """A Finding whose standing answer has claims not yet linked to entries."""
+
+    finding: int
+    answer: dict
+    claims: list[dict]
+    """What an entry for each of the answer's separate claims says."""
+    entries: list[str | None]
+    """The entry each claim has already, from an earlier answer or an interrupted run."""
+    full: bool
+
+
+def origin_of(judgments: Judgments, index: int) -> dict:
+    """The origin of the entries that a Finding's claims open."""
+    return {
+        "kind": "finding",
+        "candidate_hash": judgments.candidate_hash,
+        "run_id": judgments.run_id,
+        "finding": index,
+    }
+
+
+def _unopened(
+    findings: list[dict], defects: DefectList, judgments: Judgments, stands: dict[int, dict]
+) -> list[Unopened]:
+    """A claim keeps an entry only when it is the entry's claim word for word. The judge was
+    shown the others and still called this one separate, so it needs an entry of its own."""
+    found = []
+    for index, answer in sorted(stands.items()):
+        if not _unlinked(answer):
+            continue
+        finding, value, origin = findings[index], answer["value"], origin_of(judgments, index)
+        own = [entry for entry in defects.entries if entry["origin"] == origin]
+        claims = [claim_of(finding, value, at) for at in range(len(value["uncovered"]))]
+        # One that was split no longer stands for a single claim.
+        free = [entry for entry in own if defects.standing(entry["id"])["id"] in defects.listed]
+        entries = []
+        for claim in claims:
+            same = next((entry for entry in free if entry["claim"] == claim), None)
+            if same is not None:
+                free.remove(same)
+            entries.append(same and same["id"])
+        full = len(own) + entries.count(None) > MAX_UNCOVERED
+        found.append(Unopened(index, answer, claims, entries, full))
+    return found
+
+
 def unopened_claims(
     findings: list[dict], defects: DefectList, judgments: Judgments | None, version: str
-) -> list[tuple[int, dict]]:
-    """Each Finding with a claim that has no entry, and the answer that stands for it."""
+) -> list[Unopened]:
+    """The Findings for which entries can be opened."""
     stands = _settle(findings, defects, judgments, version).stands
-    return [(index, answer) for index, answer in stands.items() if _unlinked(answer)]
+    return [c for c in _unopened(findings, defects, judgments, stands) if not c.full]
 
 
 def prompt_for(question: Question, findings: list[dict], defects: DefectList) -> str:

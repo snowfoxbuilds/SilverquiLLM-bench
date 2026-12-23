@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Protocol
 
 from silverquillm.karn.benchmark import is_benchmark_id
-from silverquillm.karn.definition import KarnError, canonical, read_regular, strict_json
+from silverquillm.karn.definition import KarnError, read_regular, strict_json
 from silverquillm.karn.exclusions import load_exclusions
 from silverquillm.karn.records import KarnRunRecord, read_record
 from silverquillm.results_repo import (
@@ -35,14 +35,14 @@ from .documents import ReviewFormatError
 from .findings import findings_digest, validate_review_block
 from .judgments import Judges, Judgments, read_review_judgments, write_judgments
 from .layout import BENCHMARK_ID, Layout
-from .prompts import MAX_UNCOVERED, judging_version
+from .prompts import judging_version
 from .resolution import (
     Incomplete,
     Question,
     Resolution,
-    claim_of,
     current_answers,
     lists_locked,
+    origin_of,
     prompt_for,
     read_reply,
     resolve,
@@ -293,24 +293,6 @@ def with_answers(
     )
 
 
-def _claims_again(
-    defects: DefectList, own: list[dict], matched: list[str], made: list[dict]
-) -> list[dict]:
-    """The separate claims *made* of a Finding as they are stored, each with the entry it
-    already has among the Finding's *own*, or none.
-
-    A Finding asked again may state its claims in other words. As many as it has unmatched
-    entries are taken for those entries' claims, or judges who never match an entry they were
-    shown would open another each time. A Finding never has more entries than one answer may
-    state claims, so asking ends whatever the judges say.
-    """
-    spare = [e for e in own if defects.standing(e["id"])["id"] not in matched]
-    if len(made) <= len(spare) or (own and len(own) + len(made) > MAX_UNCOVERED):
-        return [{"claim": e["claim"]["scenario"], "entry": e["id"]} for e in spare or own]
-    known = {canonical(entry["claim"]): entry["id"] for entry in own}
-    return [{"claim": c["scenario"], "entry": known.get(canonical(c))} for c in made]
-
-
 def open_entries(
     review: Review, defects: DefectList, version: str
 ) -> tuple[DefectList, Judgments, list[str]]:
@@ -323,46 +305,37 @@ def open_entries(
     """
     entries, new = list(defects.entries), []
     linked: dict[int, dict | None] = {}
-    for index, answer in unopened_claims(review.findings, defects, review.judgments, version):
-        origin = {
-            "kind": "finding",
-            "candidate_hash": review.candidate_hash,
-            "run_id": review.run_id,
-            "finding": index,
-        }
-        there = review.judgments.lists[answer["list_version"]]
-        own, changed = [], False
-        for entry in defects.entries:
-            if entry["origin"] == origin:
-                stated = entry["claim"]["scenario"]
-                if still_carries(defects, entry["id"], review.findings[index], stated):
-                    own.append(entry)
-                else:
-                    changed = changed or entry["id"] not in there
-        if changed:
-            linked[index] = None
+    for claims in unopened_claims(review.findings, defects, review.judgments, version):
+        finding, value = review.findings[claims.finding], claims.answer["value"]
+        origin = origin_of(review.judgments, claims.finding)
+        there = review.judgments.lists[claims.answer["list_version"]]
+        if any(
+            entry["origin"] == origin
+            and entry["id"] not in there
+            and not still_carries(defects, entry["id"], finding, entry["claim"]["scenario"])
+            for entry in defects.entries
+        ):
+            linked[claims.finding] = None
             continue
-        value = answer["value"]
-        made = [
-            claim_of(review.findings[index], value, position)
-            for position in range(len(value["uncovered"]))
-        ]
-        claims = _claims_again(defects, own, value["entries"], made)
-        for claim, wording in zip(claims, made, strict=False):
-            if claim["entry"] is None:
-                claim["entry"] = DefectList(defects.item, entries).next_id()
+        uncovered = []
+        for given, claim, entry_id in zip(
+            value["uncovered"], claims.claims, claims.entries, strict=True
+        ):
+            if entry_id is None:
+                entry_id = DefectList(defects.item, entries).next_id()
                 entries.append(
                     {
-                        "id": claim["entry"],
+                        "id": entry_id,
                         "status": "pending",
-                        "claim": wording,
+                        "claim": claim,
                         "evidence": [],
                         "origin": origin,
                         "ruling": None,
                     }
                 )
-                new.append(claim["entry"])
-        linked[index] = {**answer, "value": {**value, "uncovered": claims}}
+                new.append(entry_id)
+            uncovered.append({**given, "entry": entry_id})
+        linked[claims.finding] = {**claims.answer, "value": {**value, "uncovered": uncovered}}
     answers = []
     for answer in review.judgments.answers:
         about = answer["subject"] if answer["question"] == "finding" else None

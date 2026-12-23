@@ -35,6 +35,7 @@ from silverquillm.review.judging import (
 from silverquillm.review.judgments import Judge, Judges, read_judges, write_judges
 from silverquillm.review.layout import Layout
 from silverquillm.review.prompts import (
+    MAX_UNCOVERED,
     defect_prompt,
     finding_prompt,
     judging_version,
@@ -100,6 +101,8 @@ class TokenJudges:
         self.overrides = overrides
         self.asked: list[tuple[str, str]] = []
         self.rounds: list[tuple[str, int]] = []
+        self.given: list[tuple[str, dict, dict]] = []
+        """Every answer about a Finding, as given: the judge, the Finding, the answer."""
         self.stopped = False
 
     def honest(self, prompt: str) -> tuple[str, dict]:
@@ -123,6 +126,8 @@ class TokenJudges:
             text = override(prompt, reply) if override else reply
             if text is not None:
                 replies[key] = text if isinstance(text, str) else json.dumps(text)
+            if kind == "finding" and isinstance(text, dict):
+                self.given.append((role, block(prompt, "finding"), text))
         return Asked(replies)
 
     def stop(self):
@@ -389,6 +394,23 @@ def _operator(repo: Repo, rng: random.Random) -> None:
     repo.write(*entries.values())
 
 
+def stored_answers(repo: Repo, run_id: str = "one") -> list[tuple[str, dict, dict]]:
+    """The stored answers about Findings in the form ``TokenJudges.given`` has them."""
+    review = next(r for r in select_reviews(repo.root) if r.run_id == run_id)
+    return [
+        (
+            answer["judge"],
+            review.findings[answer["subject"]],
+            {
+                "entries": answer["value"]["entries"],
+                "uncovered": [claim["claim"] for claim in answer["value"]["uncovered"]],
+            },
+        )
+        for answer in review.judgments.answers
+        if answer["question"] == "finding"
+    ]
+
+
 def _answers_that_stand(repo: Repo, tier: str) -> None:
     """Each Finding reports and claims exactly what one stored answer about it says."""
     review = select_reviews(repo.root)[0]
@@ -416,7 +438,9 @@ def _answers_that_stand(repo: Repo, tier: str) -> None:
 def test_every_finding_ends_with_a_match_or_a_claim_from_one_answer(repo, monkeypatch, tier, seed):
     rng = random.Random(seed)
     repo.write(entry("d01", "a"), entry("d02", "b"))
-    repo.review("one", *(finding("a", "b") for _ in range(rng.randint(1, 3))))
+    count = rng.randint(1, 3)
+    repo.review("one", *({**finding("a", "b"), "line": n} for n in range(1, count + 1)))
+    given = []
     real = judging_module.write_defects, judging_module.write_judgments
 
     def dying(write):
@@ -433,10 +457,17 @@ def test_every_finding_ends_with_a_match_or_a_claim_from_one_answer(repo, monkey
         with monkeypatch.context() as patch:
             patch.setattr(judging_module, "write_defects", dying(real[0]))
             patch.setattr(judging_module, "write_judgments", dying(real[1]))
+            judges = RandomJudges(rng, silent=0.2)
             with contextlib.suppress(KeyboardInterrupt):
-                repo.judge(RandomJudges(rng, silent=0.2), tier)
-        assert not repo.judge(RandomJudges(rng, silent=0), tier)[0].incomplete
-        _answers_that_stand(repo, tier)
+                repo.judge(judges, tier)
+        report, last = repo.judge(RandomJudges(rng, silent=0), tier)
+        given += judges.given + last.given
+        assert all(answer in given for answer in stored_answers(repo))
+        if report.incomplete:
+            lacking = report.incomplete["one"]
+            assert lacking.full and not lacking.missing and not lacking.unopened
+        else:
+            _answers_that_stand(repo, tier)
         assert not repo.judge(tier=tier)[1].asked
         if turn < 5:
             _operator(repo, rng)
@@ -967,37 +998,128 @@ def test_merging_a_duplicate_ends_it_even_when_the_judges_would_repeat_it(
     assert not repo.judge(_stubborn())[1].asked
 
 
-@pytest.mark.parametrize("claimed", [("a",), ("a", "b")])
 @pytest.mark.parametrize("apart", [False, True])
-def test_judges_who_repeat_themselves_open_one_duplicate_for_each_finding(repo, claimed, apart):
-    """Each duplicate is reported by the other Finding too, which must not go on for ever."""
+def test_findings_whose_claims_ask_each_other_again_end(repo, apart):
+    """Each duplicate is reported by the other Finding too. A Finding's only claim is its own
+    text whatever the judges say, so it opens one entry."""
     if apart:
-        repo.review("one", finding(*claimed))
-        repo.review("two", finding(*claimed))
+        repo.review("one", finding("a"))
+        repo.review("two", finding("a"))
     else:
-        repo.review("one", finding(*claimed), {**finding(*claimed), "line": 9})
-    judges, asks = _stubborn(), []
-    honest = judges.ask
-
-    def ask(role, questions):
-        asks.append(role)
-        assert len(asks) < 40, "asking never ends"
-        return honest(role, questions)
-
-    judges.ask = ask
-    assert repo.judge(judges)[0].opened == {"r01": ["d02", "d03"]}
-    matched = {"d01"} if "b" in claimed else set()
-    assert repo.outcome("one").reported.keys() == matched | ({"d02"} if apart else {"d02", "d03"})
+        repo.review("one", finding("a"), {**finding("a"), "line": 9})
+    report, _ = repo.judge(_stubborn())
+    assert report.opened == {"r01": ["d02", "d03"]} and not report.incomplete
+    assert repo.outcome("one").reported.keys() == ({"d02"} if apart else {"d02", "d03"})
 
     def operator(entries):
         merge(entries, "d02", "d01")
         merge(entries, "d03", "d01")
 
     repo.edit(operator)
-    report, _ = repo.judge(judges)
+    report, _ = repo.judge(_stubborn())
     assert not report.opened and not report.incomplete
     assert repo.outcome("one").reported == {"d01": (0,) if apart else (0, 1)}
     assert not repo.judge()[1].asked
+
+
+@pytest.mark.parametrize("apart", [False, True])
+def test_claims_put_in_new_words_for_ever_end_at_the_bound_and_are_not_rewritten(repo, apart):
+    if apart:
+        repo.review("one", finding("a", "b"))
+        repo.review("two", {**finding("a", "b"), "line": 9})
+    else:
+        repo.review("one", finding("a", "b"), {**finding("a", "b"), "line": 9})
+    report, judges = repo.judge(_stubborn())
+    entries = repo.list().entries
+    origins = Counter((e["origin"].get("run_id"), e["origin"].get("finding")) for e in entries)
+    assert origins.pop((None, None)) == 1 and max(origins.values()) == MAX_UNCOVERED
+    full = [(run_id, index) for run_id, i in report.incomplete.items() for index in i.full]
+    assert full and all(origins[key] == MAX_UNCOVERED for key in full)
+    for run_id in ["one", "two"] if apart else ["one"]:
+        assert all(answer in judges.given for answer in stored_answers(repo, run_id))
+    # It says so again, asks nothing and opens nothing.
+    again, judges = repo.judge(_stubborn())
+    assert again.incomplete == report.incomplete and not judges.asked and not again.opened
+
+
+def _rejudged(repo: Repo, first: list[str], then: list[str], **options):
+    """A Finding whose claims are *first* and, for other judges, *then*, beside its match."""
+    kinds = ("first_finding", "second_finding", "decider_finding")
+    if not repo.layout.judgments.exists():
+        repo.review("one", finding("a", "new"))
+    repo.judge(TokenJudges(**dict.fromkeys(kinds, saying(["d01"], *first))))
+    repo.judges("b")
+    judges = TokenJudges(**dict.fromkeys(kinds, saying(["d01"], *then)))
+    return repo.judge(judges, **options)[0], judges
+
+
+def test_fewer_claims_from_other_judges_are_kept_as_they_gave_them(repo):
+    report, judges = _rejudged(repo, ["fault-b", "fault-c"], ["fault-d"])
+    assert report.opened == {"r01": ["d04"]} and report.complete == ["one"]
+    assert sorted(map(str, stored_answers(repo))) == sorted(map(str, judges.given))
+    assert repo.list().entry("d04")["claim"]["scenario"] == "fault-d"
+    # The entries no judge claims now wait for the operator and count for nobody.
+    assert repo.outcome("one").reported == {"d01": (0,), "d04": (0,)}
+    assert [e["id"] for e in repo.list().active("pending")] == ["d02", "d03", "d04"]
+    assert not repo.judge()[1].asked
+
+
+def test_an_exact_earlier_claim_keeps_its_entry_beside_a_new_one(repo):
+    report, judges = _rejudged(repo, ["fault-b", "fault-c"], ["fault-d", "fault-c"])
+    assert report.opened == {"r01": ["d04"]}
+    assert sorted(map(str, stored_answers(repo))) == sorted(map(str, judges.given))
+    review = select_reviews(repo.root)[0]
+    decided = next(a for a in review.judgments.answers if a["judge"] == "decider")
+    assert decided["value"]["uncovered"] == [
+        {"claim": "fault-d", "entry": "d04"},
+        {"claim": "fault-c", "entry": "d03"},
+    ]
+    assert repo.outcome("one").reported == {"d01": (0,), "d03": (0,), "d04": (0,)}
+
+
+@pytest.mark.parametrize("extra, fits", [(5, True), (6, False)])
+def test_a_finding_takes_no_more_entries_than_the_bound(repo, monkeypatch, tmp_path, extra, fits):
+    before = [f"fault-x{n}" for n in range(MAX_UNCOVERED - 5)]
+    report, judges = _rejudged(repo, before, [f"fault-y{n}" for n in range(extra)])
+    assert sorted(map(str, stored_answers(repo))) == sorted(map(str, judges.given))
+    assert (report.complete == ["one"]) is fits
+    assert len(repo.list().entries) == 1 + len(before) + (extra if fits else 0)
+    if not fits:
+        assert report.incomplete["one"] == Incomplete(missing=(), full=(0,))
+        shown = CliRunner().invoke(main, judge_command(repo, monkeypatch, tmp_path))
+        assert shown.exit_code == 1
+        assert "finding 0 would have more than 20 entries, none was opened" in shown.output
+
+
+@pytest.mark.parametrize("write", ["write_defects", "write_judgments"])
+def test_entries_opened_before_an_interruption_are_found_for_the_same_answer(
+    repo, monkeypatch, write
+):
+    real, calls = getattr(judging_module, write), []
+
+    def die(*args):
+        calls.append(args)
+        if write == "write_judgments" and any(
+            c["entry"] for a in args[1].answers for c in a["value"].get("uncovered", ())
+        ):
+            raise KeyboardInterrupt
+        real(*args)
+        if write == "write_defects":
+            raise KeyboardInterrupt
+
+    repo.review("one", finding("a", "new"))
+    kinds = ("first_finding", "second_finding", "decider_finding")
+    judges = TokenJudges(**dict.fromkeys(kinds, saying(["d01"], "fault-b", "fault-c")))
+    with monkeypatch.context() as patch:
+        patch.setattr(judging_module, write, die)
+        with pytest.raises(KeyboardInterrupt):
+            repo.judge(judges)
+    assert [e["id"] for e in repo.list().entries] == ["d01", "d02", "d03"]
+    denied = lambda prompt, reply: {"reported": False, "findings": []}
+    report, later = repo.judge(TokenJudges(first_defect=denied, second_defect=denied))
+    assert not report.opened and "finding" not in {kind for _, kind in later.asked}
+    assert sorted(map(str, stored_answers(repo))) == sorted(map(str, judges.given))
+    assert repo.outcome("one").opened == {0: ("d02", "d03")}
 
 
 def test_a_claim_whose_entry_left_the_list_is_asked_about_again(judged):
@@ -1203,16 +1325,21 @@ def test_reviews_of_other_items_are_not_reported_as_left_out(repo):
     assert not repo.judge(items=["r01"])[0].left_out
 
 
-def test_the_command_says_how_many_reviews_it_left_out_and_why(repo, monkeypatch, tmp_path):
-    repo.review("one", finding("a"))
-    repo.review("two", change=ended("failed"))
-    repo.review("six", change=ended("failed"))
+def judge_command(repo: Repo, monkeypatch, tmp_path: Path) -> list[str]:
+    """``review judge`` with stand-in judges."""
     monkeypatch.setattr(judge_host, "load_judges", lambda *a, **k: {})
     monkeypatch.setattr(judge_host, "JudgeContainers", lambda *a, **k: TokenJudges())
     arguments = ["review", "judge", "--results-repo", str(repo.root)]
     for name in ("first-build", "second-build", "decider-build", "results-dir", "state-root"):
         arguments += [f"--{name}", str(tmp_path)]
-    arguments += ["--bench-root", str(Path(__file__).resolve().parents[1])]
+    return [*arguments, "--bench-root", str(Path(__file__).resolve().parents[1])]
+
+
+def test_the_command_says_how_many_reviews_it_left_out_and_why(repo, monkeypatch, tmp_path):
+    repo.review("one", finding("a"))
+    repo.review("two", change=ended("failed"))
+    repo.review("six", change=ended("failed"))
+    arguments = judge_command(repo, monkeypatch, tmp_path)
     result = CliRunner().invoke(main, arguments)
     assert result.exit_code == 0, result.output
     assert "left out 2 reviews: execution_failed" in result.output
