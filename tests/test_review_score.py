@@ -157,9 +157,11 @@ def refusals():
     question = Question("defect", "d01", "first")
     whole = {i: reported(i, run="run-" + i) for i in ("r01", "r02", "r03")}
     unjudged = {**whole, "r02": (whole["r02"][0], Incomplete((question,)))}
+    full = {**whole, "r02": (whole["r02"][0], Incomplete((), full=(0, 3)))}
     return [
         ("items_without_review", {"r01": whole["r01"], "r03": whole["r03"]}, None, ["r02"]),
         ("reviews_not_fully_judged", unjudged, None, ["run-r02"]),
+        ("reviews_not_fully_judged", full, None, ["run-r02: too many entries for finding 0, 3"]),
         ("items_without_defect_list", whole, lambda lists: lists.pop("r03"), ["r03"]),
         (
             "no_listed_defects",
