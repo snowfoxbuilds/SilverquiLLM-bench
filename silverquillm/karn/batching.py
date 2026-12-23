@@ -28,7 +28,8 @@ from .grader import DEFAULT_GRADING_TIMEOUT
 from .login import LOGIN_PLUGINS, LoginInUseError
 from .login_pool import LoginPool, LoginPoolUnavailableError, enrolled_slots, logins_root
 from .model_server import (
-    DEFAULT_ANTHROPIC_CONCURRENCY,
+    ANTHROPIC_ENGINE,
+    HOSTED_APIS,
     ModelServerHost,
     extend_gpu_cooldowns,
     gpu_slot_availability,
@@ -43,8 +44,12 @@ from .scheduler_worker import SpawnWorker, owner_alive
 FORMAT = "karn-v5"
 # The deferral key of entries waiting for a GPU Slot: no login plugin is named this.
 MODEL_SERVER_POOL = "model_server"
-# Anthropic-engine runs, bounded by the host's relay slots (#291).
+# Anthropic-engine runs, bounded by the host's relay slots (#291), and OpenAI-engine runs,
+# bounded by their own (#322): one deferral pool per hosted API's engine.
 ANTHROPIC_RELAY_POOL = "anthropic_relay"
+RELAY_POOLS = {engine + "_relay": engine for engine in HOSTED_APIS}
+# The refusal that defers an entry, to the relay pool it waits in.
+RELAY_BUSY_POOLS = {api.busy_reason: api.engine + "_relay" for api in HOSTED_APIS.values()}
 FORMATS = ("karn-v4", FORMAT)
 # Seconds each Docker call of the live-run cap may take before the scheduler's own count stands.
 LIVE_COUNT_DOCKER_TIMEOUT = 5
@@ -768,15 +773,17 @@ class KarnScheduler:
             self._warn(problem + "; that GPU Slot is skipped")
         return claimable
 
-    def _relay_slot_claimable(self) -> bool:
-        """Whether an Anthropic-engine entry could claim a relay slot now; an unreadable host
-        config lets the entry retry and refuse with its own reason."""
+    def _relay_slot_claimable(self, pool: str = ANTHROPIC_RELAY_POOL) -> bool:
+        """Whether an entry of the pool's engine could claim a relay slot now; an unreadable
+        host config lets the entry retry and refuse with its own reason."""
         try:
             host = self.model_server_host or host_model_server()
         except KarnError:
             return True
-        concurrency = host.anthropic_concurrency or DEFAULT_ANTHROPIC_CONCURRENCY
-        return relay_slot_availability(self.options["state_root"], concurrency)
+        engine = RELAY_POOLS.get(pool, ANTHROPIC_ENGINE)
+        return relay_slot_availability(
+            self.options["state_root"], host.relay_concurrency(engine), engine=engine
+        )
 
     def _extend_gpu_cooldowns(self) -> None:
         """Extend the GPU Slot Cooldowns ending while their GPUs are used outside the bench,
@@ -1172,8 +1179,8 @@ class KarnScheduler:
                     if gpu_claimable is None:
                         gpu_claimable = self._gpu_slot_claimable()
                     claimable = gpu_claimable
-                elif plugin == ANTHROPIC_RELAY_POOL:
-                    claimable = self._relay_slot_claimable()
+                elif plugin in RELAY_POOLS:
+                    claimable = self._relay_slot_claimable(plugin)
                 else:
                     pool = LoginPool(logins_root(self.options["state_root"]) / plugin, plugin)
                     models = deferred_models.get(name)
@@ -1454,8 +1461,8 @@ class KarnScheduler:
             resource = (
                 MODEL_SERVER_POOL
                 if value == "model_server_busy"
-                else ANTHROPIC_RELAY_POOL
-                if value == "anthropic_relay_busy"
+                else RELAY_BUSY_POOLS[value]
+                if value in RELAY_BUSY_POOLS
                 else job.get("plugin") or value.rsplit(":", 1)[-1]
             )
             if resource not in LOGIN_PLUGINS:
@@ -1547,6 +1554,8 @@ class KarnScheduler:
                         job["model"] = value
                     elif kind == "gpu_slot":
                         job["gpu_slot"] = value
+                    elif kind == "relay_pool":
+                        job["relay_pool"] = value
                     elif kind == "relay_slot":
                         job["relay_slot"] = value
                     elif kind == "selected" and job["group"] is not None:
@@ -1560,7 +1569,7 @@ class KarnScheduler:
                         if "gpu_slot" in job:
                             plugin = MODEL_SERVER_POOL
                         elif "relay_slot" in job:
-                            plugin = ANTHROPIC_RELAY_POOL
+                            plugin = job.get("relay_pool", ANTHROPIC_RELAY_POOL)
                         else:
                             plugin = value.split("/", 1)[0] if value else "unpooled"
                         admitted = not queued_first(job["name"], plugin, value)
@@ -1607,8 +1616,8 @@ class KarnScheduler:
                             if job.get("held")
                             else MODEL_SERVER_POOL
                             if value == "model_server_busy"
-                            else ANTHROPIC_RELAY_POOL
-                            if value == "anthropic_relay_busy"
+                            else RELAY_BUSY_POOLS[value]
+                            if value in RELAY_BUSY_POOLS
                             # A member refused at launch names no pool: its own login does.
                             else job["plugin"]
                             if job.get("plugin")
