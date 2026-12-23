@@ -5,6 +5,8 @@ never reused and an older judge's answer can still be read. An entry's digest co
 claim alone: a ruling changes what the entry is worth, never what a judge was asked. The
 root cause a confirmed entry names is part of its ruling: no judge sees the id, so giving or
 changing one asks nothing again, but like any ruling it makes another version of the list.
+So does a merge's ``names_root_cause``, by which the operator says whether the merged claim
+names the root cause of the entry it went into.
 """
 
 from __future__ import annotations
@@ -47,7 +49,8 @@ EVIDENCE_KINDS = ("audited_test", "reproduction", "rule", "source", "audit")
 REFUTING_EVIDENCE = ("reproduction", "rule")
 CLAIM_TEXTS = ("scenario", "expected", "actual", "cause")
 #: The key each status adds to the ones every entry has; a confirmed one also has its
-#: ``root_cause``, which :func:`_check_root_causes` checks over the whole list.
+#: ``root_cause``, which :func:`_check_root_causes` checks over the whole list, and a merged
+#: one its ``names_root_cause``.
 STATUS_KEY = {
     "confirmed": "in_test_results",
     "neutral": "neutral_reason",
@@ -119,7 +122,9 @@ def _entry(value: object, where: str) -> dict:
     entry = fields(
         value,
         where,
-        common | ({STATUS_KEY[status]} if status in STATUS_KEY else set()),
+        common
+        | ({STATUS_KEY[status]} if status in STATUS_KEY else set())
+        | ({"names_root_cause"} if status == "merged" else set()),
         {"root_cause"} if status == "confirmed" else (),
     )
     matching(entry["id"], where + ".id", ENTRY_ID)
@@ -136,6 +141,8 @@ def _entry(value: object, where: str) -> dict:
         )
         if len(set(into)) != len(into) or (len(into) == 1) != (status == "merged"):
             refuse(where + ".into", "a merge names one entry, a split two or more different ones")
+        if status == "merged":
+            boolean(entry["names_root_cause"], where + ".names_root_cause")
     _check_evidence(
         status, entry.get("neutral_reason"), [row["kind"] for row in evidence], where + ".evidence"
     )
@@ -213,6 +220,16 @@ class DefectList:
         while entry["status"] == "merged":
             entry = self._by_id[entry["into"][0]]
         return entry
+
+    def names_root_cause(self, entry_id: str) -> bool:
+        """Whether the claim of *entry_id* names the root cause of the entry it stands for now:
+        always its own, and another's only when every merge on the way there says so."""
+        entry = self._by_id[entry_id]
+        while entry["status"] == "merged":
+            if not entry["names_root_cause"]:
+                return False
+            entry = self._by_id[entry["into"][0]]
+        return True
 
     def replacements(self, entry_id: str) -> list[str]:
         """The active entries *entry_id* now stands for: itself, or what replaced it."""

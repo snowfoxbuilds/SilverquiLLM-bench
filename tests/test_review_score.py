@@ -27,7 +27,7 @@ from silverquillm.review.score import (
 
 from .review_fixtures import as_review
 from .test_monitor import DEFINITION, IDENTITY, valid_record
-from .test_review_judging import RULING, Repo, entry, finding
+from .test_review_judging import Repo, entry, finding, merge
 
 
 def sha(text: str) -> str:
@@ -221,7 +221,7 @@ def test_nothing_to_score_is_unavailable():
 def test_counts_follow_the_current_ruling_and_skip_tombstones():
     defects = DefectList("r01", [
         entry("d01", "a"),
-        entry("d02", "b", "merged", into=["d01"]),
+        entry("d02", "b", "merged", into=["d01"], names_root_cause=True),
         entry("d03", "c", "neutral", neutral_reason="out_of_scope"),
         entry("d04", "e", "false"),
         entry("d05", "f", "pending"),
@@ -441,7 +441,7 @@ def test_merging_two_entries_counts_their_defect_once(repo):
     repo.record("one-r02", "r02")
     repo.judge()
     assert repo.score()[0]["listed_defects"] == 2
-    repo.edit(lambda e: e.update(d02=entry("d02", "b", "merged", into=["d01"])))
+    repo.edit(lambda e: merge(e, "d02", "d01"))
     assert repo.score()[0]["reason"] == "reviews_not_fully_judged"
     repo.judge()
     row = repo.score()[0]
@@ -456,11 +456,7 @@ def test_a_claim_merged_into_a_confirmed_defect_is_found_once(repo):
     repo.judge()
     assert (repo.score()[0]["defects_found"], repo.score()[0]["pending_claims"]) == (1.0, 1.0)
 
-    def merge(entries):
-        opened = entries["d02"]
-        entries["d02"] = {**opened, "status": "merged", "into": ["d01"], "ruling": RULING}
-
-    repo.edit(merge)
+    repo.edit(lambda e: merge(e, "d02", "d01"))
     repo.judge()
     row = repo.score()[0]
     assert (row["listed_defects"], row["defects_found"], row["score"]) == (1, 1.0, 1.0)

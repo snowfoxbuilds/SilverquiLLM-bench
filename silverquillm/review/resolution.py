@@ -3,11 +3,14 @@
 Everything here is pure: the same Findings, Defect List, answers and Benchmark Tier always
 give the same result, so counts and scores are derived when wanted and never stored.
 
-One answer stands for each Finding, and it says both which entries the Finding reports and
-which of its claims are separate. Taken from two answers, a fault could be counted twice or
-not at all. So where judges disagree about whether a Finding reports an entry, in one
-direction or between the two, the decider is asked about that Finding, once it was shown the
-entry, and its answer is the one that stands.
+One answer stands for each Finding, and it says which entries the Finding reports, of which it
+names the root cause, and which of its claims are separate. Taken from two answers, a fault
+could be counted twice or not at all. So where judges disagree about whether a Finding reports
+an entry, in one direction or between the two, or names its root cause, the decider is asked
+about that Finding, once it was shown the entry, and its answer is the one that stands.
+
+A Finding also names the root cause of the entry its own claim became. When that entry was
+merged into another, the operator said at the merge whether the claim names that one's.
 
 An answer counts only while it is current. A defect's answer is current while the entry
 still reads as it did when the judge saw it; a ruling changes nothing a judge saw. A
@@ -77,6 +80,9 @@ class Resolution:
 
     reported: dict[str, tuple[int, ...]]
     """Each active entry the review reports, once, with the Findings that report it."""
+    causes_named: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    """Each of the reported entries whose root cause the review names, with the Findings that
+    name it."""
     unlisted: tuple[tuple[int, str], ...] = ()
     """Claims that match nothing on a locked list, as (Finding, claim). They are pending for
     good: no entry can be opened for them. Two Findings may state the same one."""
@@ -87,6 +93,12 @@ class Resolution:
     disputed_findings: tuple[int, ...] = ()
     """Findings the two judges matched to different entries, or found a different number of
     separate claims in, settled by the decider."""
+    disputed_causes: tuple[int, ...] = ()
+    """Findings the two judges matched to the same entries, but of which they named different
+    root causes, settled by the decider. No dispute about the entries."""
+    compared_causes: int = 0
+    """Findings they matched to the same entries, one or more, so that such a dispute was
+    possible."""
     uncompared_findings: tuple[int, ...] = ()
     """Findings on which they showed no difference but each stated separate claims in its own
     words, which the decider then stated. No sign of a disagreement."""
@@ -156,6 +168,15 @@ def _became(answer: dict, defects: DefectList) -> set[str]:
     claims = answer["value"]["uncovered"]
     return {
         defects.standing(claim["entry"])["id"] for claim in claims if defects.entry(claim["entry"])
+    }
+
+
+def _claimed_causes(answer: dict, defects: DefectList) -> set[str]:
+    """Those of them whose root cause the claim names."""
+    return {
+        defects.standing(claim["entry"])["id"]
+        for claim in answer["value"]["uncovered"]
+        if claim["entry"] and defects.names_root_cause(claim["entry"])
     }
 
 
@@ -235,6 +256,8 @@ class _Settled:
     missing: list[Question] = field(default_factory=list)
     disputed_defects: list[str] = field(default_factory=list)
     disputed_findings: list[int] = field(default_factory=list)
+    disputed_causes: list[int] = field(default_factory=list)
+    compared_causes: int = 0
     uncompared: list[int] = field(default_factory=list)
     conflicts: list[str] = field(default_factory=list)
     compared: int = 0
@@ -296,10 +319,17 @@ def _settle_findings(
         first, second = (current[question]["value"] for question in asked)
         decider = Question("finding", index, DECIDER)
         settled.alone[index] = current[asked[0]]
+        settled.compared_causes += bool(first["entries"]) and first["entries"] == second["entries"]
+        other_causes = first["entries"] == second["entries"] and first["causes"] != second["causes"]
+        if other_causes:
+            settled.disputed_causes.append(index)
         if not same_answer(first, second):
             settled.disputed_findings.append(index)
         elif first["uncovered"]:
             settled.uncompared.append(index)
+        elif other_causes and decider not in current:
+            settled.missing.append(decider)
+            continue
         else:
             settled.stands[index] = current.get(decider, current[asked[0]])
             continue
@@ -311,7 +341,7 @@ def _settle_findings(
 
 
 def same_answer(first: dict, second: dict) -> bool:
-    """Whether two judges' answers about one Finding show no difference."""
+    """Whether two judges' answers about one Finding show no difference in what it reports."""
     return first["entries"] == second["entries"] and len(first["uncovered"]) == len(
         second["uncovered"]
     )
@@ -341,6 +371,7 @@ def resolve(
             full=tuple(claim.finding for claim in claims if claim.full),
         )
     reported: dict[str, set[int]] = defaultdict(set)
+    causes: dict[str, set[int]] = defaultdict(set)
     opened = {}
     for index, answer in sorted(settled.stands.items()):
         became = _became(answer, defects)
@@ -348,14 +379,19 @@ def resolve(
             opened[index] = tuple(sorted(became))
         for entry_id in {*answer["value"]["entries"], *became}:
             reported[entry_id].add(index)
+        for entry_id in {*answer["value"]["causes"], *_claimed_causes(answer, defects)}:
+            causes[entry_id].add(index)
     heard = set().union(*reported.values(), (index for index, _ in unlisted))
     assert heard == set(range(len(findings))), "a Finding reports nothing and claims nothing"
     return Resolution(
         reported={e: tuple(sorted(reported[e])) for e in defects.listed if e in reported},
+        causes_named={e: tuple(sorted(causes[e])) for e in defects.listed if e in causes},
         unlisted=tuple(unlisted),
         opened=opened,
         disputed_defects=tuple(settled.disputed_defects),
         disputed_findings=tuple(settled.disputed_findings),
+        disputed_causes=tuple(settled.disputed_causes),
+        compared_causes=settled.compared_causes,
         uncompared_findings=tuple(settled.uncompared),
         conflicts=tuple(settled.conflicts),
         compared=settled.compared,

@@ -1,9 +1,11 @@
 """How often the judges are right where they agree, against Findings labelled by hand.
 
 ``labels.json`` names, for each labelled Finding, every Defect List entry it reports, those
-its own claims became included, and says whether it also claims something no entry covers. A
-label that names an entry since merged stands for the one it was merged into. After a split
-only a person can say which part the Finding reports, so the label is refused.
+its own claims became included, those of them whose root cause it names, and whether it also
+claims something no entry covers. A label that names an entry since merged stands for the one
+it was merged into, and for that one's root cause only when the merge says that they are the
+same. After a split only a person can say which part the Finding reports, so the label is
+refused.
 
 The two judges are measured by what they answered themselves, each on the list it was shown,
 never by what the decider made of it.
@@ -39,11 +41,14 @@ THRESHOLD = 0.95
 
 
 def _label(value: object, where: str) -> dict:
-    label = fields(value, where, {"run_id", "finding", "entries", "unlisted"})
+    label = fields(value, where, {"run_id", "finding", "entries", "causes", "unlisted"})
     matching(label["run_id"], where + ".run_id", RUN_ID)
     integer(label["finding"], where + ".finding")
-    named = rows(label["entries"], where + ".entries", lambda v, at: matching(v, at, ENTRY_ID))
-    sorted_unique(named, where + ".entries")
+    for name in ("entries", "causes"):
+        named = rows(label[name], f"{where}.{name}", lambda v, at: matching(v, at, ENTRY_ID))
+        sorted_unique(named, f"{where}.{name}")
+    if not set(label["causes"]) <= set(label["entries"]):
+        refuse(where + ".causes", "must be among the entries the finding reports")
     boolean(label["unlisted"], where + ".unlisted")
     return label
 
@@ -108,7 +113,7 @@ def measure_accuracy(results_repo: Path, labels: list[dict], tier: str) -> dict:
     by_run: dict[str, dict[int, dict]] = defaultdict(dict)
     for label in labels:
         by_run[label["run_id"]][label["finding"]] = label
-    findings, defects_asked = Direction(), Direction()
+    findings, defects_asked, causes = Direction(), Direction(), Direction()
     conflicts = compared = 0
     reviews = defaultdict(list)
     for review in select_reviews(results_repo):
@@ -130,16 +135,30 @@ def measure_accuracy(results_repo: Path, labels: list[dict], tier: str) -> dict:
         truth = {}
         for index, label in labelled.items():
             truth[index] = _labelled_entries(label, defects)
+            first, second = (current[Question("finding", index, judge)]["value"] for judge in BOTH)
+            # Only the naming is measured here, so where the entries themselves are in doubt
+            # there is nothing to compare.
+            named = {
+                defects.standing(entry_id)["id"]
+                for entry_id in label["causes"]
+                if defects.names_root_cause(entry_id)
+            }
+            for entry_id in sorted({*first["entries"]} & {*second["entries"]} & truth[index]):
+                says = entry_id in first["causes"]
+                causes.count(
+                    says == (entry_id in second["causes"]),
+                    says == (entry_id in named),
+                    f"{run_id} finding {index} {entry_id}",
+                )
             if index in outcome.uncompared_findings:
                 findings.asked += 1
                 findings.uncompared += 1
                 continue
             # Where they agree now, neither judge stated a separate claim: an entry that came
             # later, or a claim no entry covers, is one they missed.
-            matched = set(current[Question("finding", index, "first")]["value"]["entries"])
             findings.count(
                 index not in outcome.disputed_findings,
-                matched == truth[index] and not label["unlisted"],
+                set(first["entries"]) == truth[index] and not label["unlisted"],
                 f"{run_id} finding {index}",
             )
         if len(labelled) == len(review.findings):
@@ -155,6 +174,7 @@ def measure_accuracy(results_repo: Path, labels: list[dict], tier: str) -> dict:
     return {
         "threshold": THRESHOLD,
         "finding_to_list": findings.to_dict(),
+        "root_causes_named": causes.to_dict(),
         "defect_to_findings": defects_asked.to_dict(),
         "direction_conflicts": {
             "conflicts": conflicts,

@@ -81,7 +81,7 @@ OWN = {
     "neutral": {"neutral_reason": "inherited"},
     "false": {},
     "pending": {},
-    "merged": {"into": ["d01"]},
+    "merged": {"into": ["d01"], "names_root_cause": True},
     "split": {"into": ["d01", "d02"]},
 }
 
@@ -352,6 +352,9 @@ def test_replaced_entries_stay_and_lead_to_the_active_ones(tmp_path):
         [entry("d01"), entry("d01")],
         [entry("d01"), entry("d001")],
         [entry("d01", "merged", into=["d09"])],
+        [entry("d01"), entry("d02", "merged", names_root_cause="yes")],
+        [entry("d01"), {k: v for k, v in entry("d02", "merged").items() if k[:5] != "names"}],
+        [entry("d01"), entry("d02"), entry("d03", "split", names_root_cause=True)],
         [entry("d01", "merged", into=["d01"])],
         [entry("d01", "merged", into=["d02"]), entry("d02", "merged", into=["d01"])],
         [entry("d01"), entry("d02"), entry("d03", "merged", into=["d01", "d02"])],
@@ -379,8 +382,12 @@ def test_an_inconsistent_defect_list_is_refused(bad):
 
 def test_judgments_round_trip_in_a_fixed_order(tmp_path):
     answers = [
-        answer("finding", 10, {"entries": ["d01"], "uncovered": []}),
-        answer("finding", 2, {"entries": ["d01"], "uncovered": [{"claim": "x", "entry": "d02"}]}),
+        answer("finding", 10, {"entries": ["d01"], "causes": [], "uncovered": []}),
+        answer(
+            "finding",
+            2,
+            {"entries": ["d01"], "causes": ["d01"], "uncovered": [{"claim": "x", "entry": "d02"}]},
+        ),
         answer("defect", "d01", {"reported": False, "findings": []}, "second"),
         answer("defect", "d01", {"reported": True, "findings": [0, 2]}),
     ]
@@ -403,10 +410,15 @@ def test_judgments_round_trip_in_a_fixed_order(tmp_path):
         answer("defect", "d01", {"reported": False, "findings": [1]}),
         answer("defect", "d01", {"reported": True, "findings": [2, 1]}),
         answer("defect", 1, {"reported": False, "findings": []}),
-        answer("finding", "d01", {"entries": ["d01"], "uncovered": []}),
-        answer("finding", 1, {"entries": [], "uncovered": []}),
+        answer("finding", "d01", {"entries": ["d01"], "causes": [], "uncovered": []}),
+        answer("finding", 1, {"entries": [], "causes": [], "uncovered": []}),
+        answer("finding", 1, {"entries": ["d01"], "uncovered": []}),
+        answer("finding", 1, {"entries": ["d01"], "causes": ["d02"], "uncovered": []}),
+        answer(
+            "finding", 1, {"entries": ["d01", "d02"], "causes": ["d02", "d01"], "uncovered": []}
+        ),
         answer("finding", 1, {"reported": False, "findings": []}),
-        answer("finding", 1, {"entries": ["d01"], "uncovered": []}, "third"),
+        answer("finding", 1, {"entries": ["d01"], "causes": [], "uncovered": []}, "third"),
     ],
 )
 def test_an_inconsistent_answer_is_refused(bad):
