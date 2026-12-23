@@ -199,8 +199,9 @@ def judge_command(
     try:
         with terminate_as_interrupt():
             tier = benchmark_tier(bench_root)
+            in_use = read_judges(Layout(results_repo).judges)
             judging = JudgeContainers(
-                load_judges(read_judges(Layout(results_repo).judges), builds, host=host),
+                load_judges(in_use, builds, host=host),
                 state_root=state_root,
                 results_dir=results_dir,
                 results_repo=results_repo,
@@ -209,7 +210,13 @@ def judge_command(
                 report=say,
             )
             report = judge_reviews(
-                results_repo, judging, tier=tier, runs=runs, items=items, report=say
+                results_repo,
+                judging,
+                in_use=in_use,
+                tier=tier,
+                runs=runs,
+                items=items,
+                report=say,
             )
     except (KarnError, OSError) as error:
         raise click.ClickException(str(error)) from None

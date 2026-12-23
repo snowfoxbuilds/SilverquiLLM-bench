@@ -18,11 +18,11 @@ from silverquillm.karn.workspace_archive import archive_dir, materialize, read_m
 from silverquillm.results_repo import RESULTS_DIRNAME, InvalidRunRecordError
 
 from .accuracy import read_labels
-from .defects import DefectList, read_defects
+from .defects import DefectList, read_item_defects
 from .documents import CANDIDATE_HASH, ReviewFormatError
 from .findings import validate_review_block
 from .items import ReviewItem, read_item, read_test_results
-from .judgments import Judgments, read_judges, read_judgments
+from .judgments import Judgments, misplaced, read_judges, read_judgments
 from .layout import (
     BENCHMARK_ID,
     DEFECTS,
@@ -190,11 +190,9 @@ class _Check:
         if not path.exists():
             self.lacks(path)
             return
-        defects = self.read(path, read_defects)
+        defects = self.read(path, lambda path: read_item_defects(path, item_id))
         if defects is None:
             return
-        if defects.item != item_id:
-            self.problem(path, f"names {defects.item} in the directory of {item_id}")
         self.lists[item_id] = defects
         for entry in defects.entries:
             if entry["origin"]["kind"] == "finding":
@@ -233,16 +231,18 @@ class _Check:
                     self.check_judged(path, judged)
 
     def check_judged(self, path: Path, judged: Judgments) -> None:
-        if path != self.layout.judgment(judged.candidate_hash, judged.run_id):
-            self.problem(path, "names another run than its location")
+        kept_for = path.parent.name, path.name.removesuffix(".json")
+        problem = misplaced(judged, *kept_for)
+        if problem is not None:
+            self.problem(path, problem)
             return
-        record_dir = self.repo / RESULTS_DIRNAME / judged.candidate_hash / judged.run_id
-        block = self.review_of(record_dir)
+        block = self.review_of(self.repo / RESULTS_DIRNAME / judged.candidate_hash / judged.run_id)
         if block is None:
             self.problem(path, "judges a run that is no recorded review")
             return
-        if block["item"] != judged.item:
-            self.problem(path, f"judges {judged.item}, but the run reviewed {block['item']}")
+        problem = misplaced(judged, *kept_for, block["item"])
+        if problem is not None:
+            self.problem(path, problem)
         if block["findings_digest"] != judged.findings_digest:
             self.problem(path, "was made on other findings than the record holds")
         elif any(index >= len(block["findings"]) for index in judged.named_findings()):

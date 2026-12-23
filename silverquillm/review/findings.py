@@ -8,6 +8,7 @@ an empty list; a missing or malformed file is a failed run.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -32,6 +33,8 @@ MAX_FINDINGS = 200
 MAX_CARDS = 50
 TEXT_FIELDS = ("file", "scenario", "expected", "actual", "cause")
 STATUSES = ("valid", "missing", "malformed")
+# Fixed, so that not even the reason repeats anything of a file that holds a secret.
+WITHHELD = "withheld: it may quote a login secret"
 
 
 def _finding(value: object, where: str) -> dict:
@@ -84,9 +87,32 @@ class HarvestedFindings:
         }
 
 
-def read_findings(directory: Path, name: str = FINDINGS_FILE) -> HarvestedFindings:
+def strings_in(value: object) -> Iterator[bytes]:
+    """Every string in parsed JSON, keys included, as the bytes a secret is known by."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            yield item.encode("utf-8", "surrogatepass")
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, dict):
+            pending.extend(item)
+            pending.extend(item.values())
+
+
+def read_findings(
+    directory: Path,
+    name: str = FINDINGS_FILE,
+    *,
+    quotes_secret: Callable[[bytes], bool] = lambda data: False,
+) -> HarvestedFindings:
     """Read the reviewer's *name* in *directory*, which itself must be trusted; never raises
-    for what the reviewer left there."""
+    for what the reviewer left there.
+
+    Nothing of a file is kept once *quotes_secret* recognizes any of it, whether as written
+    or behind JSON's escapes.
+    """
     try:
         descriptor = open_directory(Path(directory))
     except FileNotFoundError:
@@ -103,8 +129,13 @@ def read_findings(directory: Path, name: str = FINDINGS_FILE) -> HarvestedFindin
         return HarvestedFindings("malformed", "not a readable regular file")
     finally:
         os.close(descriptor)
+    if quotes_secret(raw):
+        return HarvestedFindings("malformed", WITHHELD)
     try:
-        return HarvestedFindings("valid", None, validate_findings(strict_json(raw)))
+        value = strict_json(raw)
+        if any(map(quotes_secret, strings_in(value))):
+            return HarvestedFindings("malformed", WITHHELD)
+        return HarvestedFindings("valid", None, validate_findings(value))
     except KarnError as error:
         return HarvestedFindings("malformed", str(error))
 

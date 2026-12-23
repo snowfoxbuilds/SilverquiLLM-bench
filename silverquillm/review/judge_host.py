@@ -12,7 +12,7 @@ import os
 import threading
 import uuid
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 from silverquillm.karn.definition import KarnError, canonical, load_candidate, strict_json
@@ -24,12 +24,18 @@ from silverquillm.karn.subscription_usage import provider_for
 from silverquillm.karn.usage_limit import check_quietly
 from silverquillm.safe_files import open_directory, read_regular_at
 
+from .documents import ReviewFormatError
+from .findings import strings_in
 from .judging import Asked
 from .judgments import ROLES, Judges
+from .prompts import reply_value
 
 ANSWERS_FILE = "answers.jsonl"
+WITHHELD = "answers withheld: "
 MAX_ANSWERS_BYTES = 64 * 1024 * 1024
 LOGIN_POLL_SECONDS = 15
+# Why a judge construct ends its run early.
+FAILURE_CODES = ("authentication", "usage_limit", "tools_available")
 
 
 def load_judges(judges: Judges, builds: dict[str, Path], *, host: DockerHost) -> dict:
@@ -49,11 +55,14 @@ def load_judges(judges: Judges, builds: dict[str, Path], *, host: DockerHost) ->
     return candidates
 
 
-def read_answers(directory: Path, asked: set[str]) -> tuple[dict[str, str], list[str]]:
+def read_answers(
+    directory: Path, asked: set[str], quotes_secret: Callable[[bytes], bool]
+) -> tuple[dict[str, str], list[str]]:
     """The answers in *directory* by question id, and what was wrong with the rest.
 
     A line cut short, an id not asked and a repeated id give no answer; they never spoil
-    the others.
+    the others. Nor does a line that quotes a secret of the judge's login, which is neither
+    kept nor repeated in a diagnostic.
     """
     try:
         descriptor = open_directory(Path(directory))
@@ -65,7 +74,7 @@ def read_answers(directory: Path, asked: set[str]) -> tuple[dict[str, str], list
         return {}, ["no readable " + ANSWERS_FILE]
     replies: dict[str, str] = {}
     seen: Counter = Counter()
-    unusable, errors = 0, Counter()
+    unusable, withheld, errors = 0, 0, Counter()
     for line in raw.split(b"\n"):
         if not line.strip():
             continue
@@ -73,6 +82,9 @@ def read_answers(directory: Path, asked: set[str]) -> tuple[dict[str, str], list
             row = strict_json(line)
         except (KarnError, RecursionError):
             row = None
+        if quotes_secret(line) or any(map(quotes_secret, _said(row))):
+            withheld += 1
+            continue
         given = isinstance(row, dict) and row.get("ok") is True
         if (
             not isinstance(row, dict)
@@ -90,9 +102,20 @@ def read_answers(directory: Path, asked: set[str]) -> tuple[dict[str, str], list
             errors[ascii(row["error"][:80])] += 1
     repeated = {question for question, count in seen.items() if count > 1}
     problems = [f"{count} questions failed: {error}" for error, count in sorted(errors.items())]
+    if withheld:
+        problems.append(f"{withheld} lines withheld: they quote a login secret")
     if unusable or repeated:
         problems.append(f"{unusable} unusable lines and {len(repeated)} repeated ids refused")
     return {key: text for key, text in replies.items() if key not in repeated}, problems
+
+
+def _said(row: object) -> Iterator[bytes]:
+    """Every string of an answers line, and of the JSON its text holds behind escapes of its
+    own."""
+    yield from strings_in(row)
+    if isinstance(row, dict) and isinstance(row.get("text"), str):
+        with contextlib.suppress(ReviewFormatError):
+            yield from strings_in(reply_value(row["text"]))
 
 
 class JudgeContainers:
@@ -161,7 +184,9 @@ class JudgeContainers:
                     runs_dir=self.results_dir,
                     results_repo=self.results_repo,
                 )
-        return self.outcome(result, {key for key, _ in questions})
+        # A candidate with no login has no secret to quote.
+        quotes = result.quotes_secret if profile is not None else lambda data: False
+        return self.outcome(result, {key for key, _ in questions}, quotes)
 
     def login(self, role: str, pool, candidate, held: contextlib.ExitStack):
         """A free slot, waited for without missing a stop."""
@@ -182,17 +207,23 @@ class JudgeContainers:
                 self.stopping.wait(LOGIN_POLL_SECONDS)
         return None
 
-    def outcome(self, result, asked: set[str]) -> Asked:
+    def outcome(
+        self, result, asked: set[str], quotes_secret: Callable[[bytes], bool] | None
+    ) -> Asked:
+        if not result.workspace_stopped:
+            return Asked({}, stopped=WITHHELD + "the container is not known to have stopped")
+        if quotes_secret is None:
+            return Asked({}, stopped=WITHHELD + "the login's secrets are not all known")
         replies, problems = {}, []
         if result.output_path is not None:
-            replies, problems = read_answers(Path(result.output_path), asked)
+            replies, problems = read_answers(Path(result.output_path), asked, quotes_secret)
         document = result.result_document if isinstance(result.result_document, dict) else {}
         code = document.get("failure_code")
         stopped = None
         if self.stopping.is_set():
             stopped = "interrupted"
         elif isinstance(code, str):
-            stopped = ascii(code[:80])
+            stopped = ascii(code) if code in FAILURE_CODES else "an unknown failure"
         elif result.status not in ("completed", "deadline"):
             stopped = result.error or f"container {result.status}, exit {result.exit_code}"
         elif result.status == "deadline":

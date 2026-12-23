@@ -9,6 +9,7 @@ import copy
 import json
 import os
 import re
+import sys
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,21 +21,25 @@ from silverquillm.cli import main
 from silverquillm.karn import execution, recovery
 from silverquillm.karn.definition import KarnError, canonical, decode_definition, load_candidate
 from silverquillm.karn.execution import run_benchmark
-from silverquillm.karn.host import DockerHost
+from silverquillm.karn.host import DockerHost, HostResult
+from silverquillm.karn.login_pool import LoginPool
 from silverquillm.karn.records import KarnRunRecord
 from silverquillm.monitor import Monitor
 from silverquillm.monitor.details import record_detail, workspace_view
 from silverquillm.monitor.headless import snapshot_document
 from silverquillm.results_repo import InvalidRunRecordError, iter_run_records
-from silverquillm.review.findings import MAX_FINDINGS_BYTES
-from silverquillm.review.runs import refuse_host_paths_in_workspace
+from silverquillm.review.findings import MAX_FINDINGS_BYTES, WITHHELD, read_findings
+from silverquillm.review.layout import Layout
+from silverquillm.review.runs import ReviewTask, check_workspace_mounts
 
 from .retained_runs import building
+from .review_fixtures import as_review
 from .test_karn_end_to_end import grader_image  # noqa: F401 -- fixtures
 from .test_karn_execution import FixtureHost
 from .test_karn_host import FakeDocker, make_candidate
 from .test_karn_lifecycle import (
     ContainerDocker,
+    SessionDocker,
     completed,
     enroll,
     held_elsewhere,
@@ -42,6 +47,7 @@ from .test_karn_lifecycle import (
     scheduler,
     with_login_plugin,
 )
+from .test_monitor import valid_record
 from .test_review_formats import FINDING
 from .test_review_staging import staged, template  # noqa: F401 -- fixtures
 
@@ -180,12 +186,56 @@ def test_a_harvest_that_breaks_never_completes(review, monkeypatch):
     assert "review" not in record.run_metadata
 
 
-def test_staging_that_fails_records_no_findings(review, staged):  # noqa: F811
-    source = next((staged.repo / "workspaces").rglob("workspace.json"))
-    source.unlink()
+def stage_once_then(monkeypatch, error):
+    """The item proves ready, then staging it for the run itself raises *error*."""
+    stage, staged_before = ReviewTask.stage, []
+
+    def failing(self, destination):
+        if staged_before:
+            raise error
+        staged_before.append(destination)
+        return stage(self, destination)
+
+    monkeypatch.setattr(ReviewTask, "stage", failing)
+
+
+def test_staging_that_fails_records_no_findings(review, monkeypatch):
+    stage_once_then(monkeypatch, KarnError("archive_gone"))
     record = run_benchmark(**review)
-    assert execution_of(record)[:2] == ("host_failed", "staging")
+    assert execution_of(record) == ("host_failed", "staging", "archive_gone")
     assert "review" not in record.run_metadata
+
+
+def without(pattern):
+    return lambda repo: next(repo.glob(pattern)).unlink()
+
+
+def names_another(repo):
+    path = Layout(repo).item("r01")
+    path.write_text(json.dumps({**json.loads(path.read_text()), "id": "r02"}))
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        without("workspaces/*/*/workspace.json"),
+        without("workspaces/*/*/workspace.patch"),
+        without("results/*/*/manifest.json"),
+        without("reviews/fra-review/items/r01/test-results.json"),
+        names_another,
+    ],
+    ids=["archive", "patch", "record", "test-results", "another-item"],
+)
+def test_an_item_that_is_not_ready_takes_no_login_and_leaves_no_run(review, monkeypatch, damage):
+    def acquired(*args, **kwargs):
+        raise AssertionError("a login was taken")
+
+    monkeypatch.setattr(LoginPool, "acquire", acquired)
+    with_login(review)
+    damage(review["results_repo"])
+    with pytest.raises(KarnError):
+        run_benchmark(**review)
+    assert not review["results_dir"].exists()
 
 
 @pytest.mark.parametrize(
@@ -205,6 +255,12 @@ def test_a_wrong_item_is_refused_before_anything_exists(review, changes, message
 
 def mount(runtime, name):
     return next(row for row in runtime["mounts"] if row["name"] == name)
+
+
+def hide(row):
+    """Keep the mount on the host: the container never sees it."""
+    del row["target"]
+    row["exposure"] = "host"
 
 
 def bootstrap_file(runtime, moved):
@@ -233,6 +289,14 @@ def bootstrap_file(runtime, moved):
 @pytest.mark.parametrize(
     ("change", "message"),
     [
+        (
+            lambda runtime: runtime["mounts"].remove(mount(runtime, "workspace")),
+            "review_needs_a_workspace_mount",
+        ),
+        (
+            lambda runtime: hide(mount(runtime, "workspace")),
+            "review_needs_a_workspace_mount",
+        ),
         (
             lambda runtime: mount(runtime, "bootstrap").update(purpose="output"),
             "review_needs_one_writable_output_mount",
@@ -269,7 +333,7 @@ def test_a_construct_that_cannot_review_safely_is_refused(review, change, messag
 
 
 def test_a_bootstrap_outside_the_workspace_is_accepted(tmp_path):
-    refuse_host_paths_in_workspace(make_candidate(tmp_path, bootstrap=True).runtime)
+    check_workspace_mounts(make_candidate(tmp_path, bootstrap=True).runtime)
 
 
 def test_the_host_mounts_the_workspace_read_only_only_when_asked(tmp_path):
@@ -325,6 +389,13 @@ if refused == len(tries) and "PYTHONPATH" not in os.environ:
 # --- The record -----------------------------------------------------------------------------
 
 
+@pytest.fixture(scope="module")
+def recorded():
+    record = as_review(valid_record("review-1"), "r01", [FINDING])
+    record.validate()
+    return record
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -335,24 +406,31 @@ if refused == len(tries) and "PYTHONPATH" not in os.environ:
         lambda m: m["execution"].update(status="failed", failure_stage="findings"),
         lambda m: m.update(grading_isolation={}),
         lambda m: m.update(grading_source={}),
+        lambda m: m.update(git_history={}),
         lambda m: m["review"].update(
             findings_status="missing", findings_problem="none", findings=None, findings_digest=None
         ),
     ],
 )
-def test_an_inconsistent_review_record_is_refused(review, change):
-    record = run_benchmark(**review)
-    manifest = copy.deepcopy(record.manifest)
+def test_an_inconsistent_review_record_is_refused(recorded, change):
+    manifest = copy.deepcopy(recorded.manifest)
     change(manifest["run_metadata"])
     with pytest.raises(InvalidRunRecordError):
-        KarnRunRecord(manifest, record.scores).validate()
+        KarnRunRecord(manifest, recorded.scores).validate()
 
 
-def test_only_a_review_carries_findings(review, template):  # noqa: F811
-    block = run_benchmark(**review).run_metadata["review"]
+def test_a_review_is_missing_every_suite_for_one_reason(recorded):
+    for suite in recorded.scores:
+        scores = copy.deepcopy(recorded.scores)
+        scores[suite]["missing_reasons"] = ["no_usable_workspace_or_snapshot"]
+        with pytest.raises(InvalidRunRecordError, match="never graded"):
+            KarnRunRecord(recorded.manifest, scores).validate()
+
+
+def test_only_a_review_carries_findings(recorded, template):  # noqa: F811
     manifest = copy.deepcopy(template.record.manifest)
     KarnRunRecord(manifest, template.record.scores).validate()
-    manifest["run_metadata"]["review"] = block
+    manifest["run_metadata"]["review"] = recorded.run_metadata["review"]
     with pytest.raises(InvalidRunRecordError, match="only a code review run"):
         KarnRunRecord(manifest, template.record.scores).validate()
 
@@ -383,37 +461,37 @@ def recover(review, monkeypatch):
     return next(r for _, r in iter_run_records(review["results_repo"]) if r.run_id == "review-1")
 
 
-@pytest.mark.parametrize(("output", "status"), [(VALID, "valid"), (None, "missing")])
-def test_an_interrupted_review_is_recovered_without_grading(review, monkeypatch, output, status):
-    killed(review, output)
+def test_an_interrupted_review_is_recovered_without_grading_or_findings(review, monkeypatch):
+    killed(review)
     record = recover(review, monkeypatch)
     metadata = record.run_metadata
     assert execution_of(record)[0] == "interrupted"
-    assert metadata["review"]["findings_status"] == status
     assert metadata["benchmark_input"]["review_item"] == "r01"
+    assert "review" not in metadata
     assert metadata["grading_source"] is None and not UNGRADED & metadata.keys()
     assert [score["missing_reasons"] for score in record.scores.values()] == [["review_run"]] * 3
 
 
-def test_a_review_killed_while_staging_is_recovered_without_findings(review, monkeypatch):
-    from silverquillm.review.runs import ReviewTask
-
-    def die(self, destination):
-        raise SystemExit(137)
-
-    monkeypatch.setattr(ReviewTask, "stage", die)
+def test_a_review_killed_while_staging_is_recovered(review, monkeypatch):
+    stage_once_then(monkeypatch, SystemExit(137))
     with pytest.raises(SystemExit):
         run_benchmark(**review)
     record = recover(review, monkeypatch)
     assert execution_of(record)[0] == "interrupted" and "review" not in record.run_metadata
 
 
-def test_a_refused_or_failed_review_holds_no_login(review):
+def with_login(review):
+    """Give the construct its login plugin and enroll one slot, which is returned."""
     with_login_plugin(
         load_candidate(review["build_output"], "bare", image_inspector=lambda ref: {"Id": ref})
     )
-    profile = pool_slot(review["state_root"])
+    profile = pool_slot(Path(review["state_root"]).resolve())
     enroll(profile)
+    return profile
+
+
+def test_a_refused_or_failed_review_holds_no_login(review):
+    profile = with_login(review)
     with pytest.raises(KarnError, match="review_item_unavailable"):
         run_benchmark(**{**review, "review_item": "r99"})
     record = run_benchmark(**{**review, "host": Reviewer(None)})
@@ -421,6 +499,108 @@ def test_a_refused_or_failed_review_holds_no_login(review):
     assert execution_of(record)[1] == "findings"
     with held_elsewhere(profile):
         pass  # Taking the lock waits for as long as a run holds it.
+
+
+# --- Secrets --------------------------------------------------------------------------------
+
+SECRET = "synthetic-access_token"  # As the fixture login holds it.
+ESCAPED = "".join(f"\\u{ord(character):04x}" for character in SECRET)
+
+
+def quoting(text):
+    return json.dumps({"findings": [{**FINDING, "cause": "QUOTE"}]}).replace("QUOTE", text)
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        quoting(f"The log shows {SECRET}."),
+        quoting(ESCAPED),
+        json.dumps({"findings": [], SECRET: 1}),
+        '{"findings": [], "' + ESCAPED + '": 1}',
+        json.dumps({"findings": [{**FINDING, "line": SECRET}]}),
+        "not json " + SECRET,
+    ],
+    ids=["text", "escaped", "key", "escaped-key", "wrong-type", "not-json"],
+)
+def test_nothing_of_a_file_that_quotes_a_secret_is_kept(tmp_path, written):
+    (tmp_path / "findings.json").write_text(written)
+    found = read_findings(tmp_path, quotes_secret=lambda data: SECRET.encode() in data)
+    assert found.to_record("r01") == {
+        "item": "r01",
+        "findings_status": "malformed",
+        "findings_problem": WITHHELD,
+        "findings": None,
+        "findings_digest": None,
+    }
+
+
+class WritingDocker(SessionDocker):
+    """A container that leaves *findings*, after its CLI rotated the login to *rotated*."""
+
+    def __init__(self, findings, rotated=None):
+        super().__init__()
+        self.findings, self.rotated = findings, rotated
+
+    def command(self, *args, **kwargs):
+        if args[0] == "create":
+            self.output = next(
+                part.split(",")[1].removeprefix("src=")
+                for part in map(str, args)
+                if part.startswith("type=bind") and "dst=/output" in part
+            )
+        if args[0] == "start":
+            (Path(self.output) / "findings.json").write_text(self.findings)
+            if self.rotated:
+                login = Path(self.native) / "auth.json"
+                login.write_text(login.read_text().replace(SECRET, self.rotated))
+        return super().command(*args, **kwargs)
+
+
+@pytest.mark.skipif(sys.version_info[:2] != (3, 13), reason="pinned Plugin SDK needs 3.13")
+@pytest.mark.parametrize(
+    ("findings", "rotated", "kept"),
+    [
+        (VALID, None, True),
+        (quoting(SECRET), None, False),
+        (quoting("rotated-access_token"), "rotated-access_token", False),
+        (quoting(SECRET), "rotated-access_token", False),
+        (VALID, "rotated-access_token", True),
+    ],
+    ids=["clean", "quoted", "rotated", "quoted-before-rotation", "clean-after-rotation"],
+)
+def test_a_review_that_quotes_its_login_is_recorded_without_it(review, findings, rotated, kept):
+    profile = with_login(review)
+    host = DockerHost(
+        docker=WritingDocker(findings, rotated),
+        plugin_cache=Path(review["state_root"]).resolve() / "plugins",
+        plugin_python=sys.executable,
+    )
+    record = run_benchmark(**{**review, "host": host})
+    block = record.run_metadata["review"]
+    if kept:
+        assert execution_of(record) == ("completed", None, None)
+        assert block["findings_status"] == "valid"
+    else:
+        assert execution_of(record) == ("failed", "findings", "findings_malformed")
+        assert block["findings_problem"] == WITHHELD
+    assert "access_token" not in json.dumps(record.manifest)
+    assert profile.pending() is None
+
+
+def test_findings_are_withheld_when_the_logins_secrets_are_not_all_known(review):
+    with_login(review)
+    # This host never harvested the login, so it cannot say what is a secret.
+    record = run_benchmark(**review)
+    assert execution_of(record) == ("failed", "findings", "findings_malformed")
+    assert record.run_metadata["review"]["findings_problem"] == WITHHELD
+
+
+def test_a_host_result_shows_no_secret_it_can_recognize():
+    result = HostResult("run", {}, "name", "/w", "/e", 1)
+    result.quotes_secret = lambda data: SECRET.encode() in data
+    assert result.quotes_secret(SECRET.encode())
+    assert "quotes_secret" not in result.to_dict() and SECRET not in repr(result)
 
 
 # --- Batches, commands and the monitor ------------------------------------------------------

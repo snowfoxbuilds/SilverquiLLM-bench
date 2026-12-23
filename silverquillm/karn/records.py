@@ -61,6 +61,7 @@ GRADED_RUN_KEYS = (
     "grading_inputs",
     "grading_failure",
     "baseline_comparison",
+    "git_history",
 )
 #: The suites the baseline comparison compares with the unmodified Workspace.
 COMPARED_SUITES = ("fdn", "engine")
@@ -345,7 +346,10 @@ class KarnRunRecord:
         if (
             metadata["grading_source"] is not None
             or any(key in metadata for key in GRADED_RUN_KEYS)
-            or any(score["evaluated"] for score in self.scores.values())
+            or any(
+                score["evaluated"] or score.get("missing_reasons") != ["review_run"]
+                for score in self.scores.values()
+            )
         ):
             raise InvalidRunRecordError("a code review run is never graded")
         status = None

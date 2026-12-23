@@ -131,15 +131,21 @@ The first direction finds the missed defects and counts each found one once, how
 A defect is reported only when fixing what the Finding describes would fix it, so "copying is broken" reports nothing.
 Where the two judges agree, their answer stands.
 Where they differ, or the two directions contradict each other, a stronger model decides; how often the directions do is a health check on the judges (grilling 2026-12-22).
-The two directions contradict each other when both judges agree within each and the results differ.
+About a Finding, the judges differ when they match it to different entries or find a different number of separate claims in it.
+Whenever both find a separate claim, the stronger model answers for that Finding as well, though nothing shows that they differ: the claims are texts of their own wording, and code cannot tell whether two of them mean the same.
+Its answer then stands for the whole Finding, so a pending entry is in its words, and the disagreement statistics leave these Findings out.
+The two directions contradict each other when the judges agree on a defect and the answers that stand for the Findings say otherwise.
 Only a review that counts in a score is judged: it executed, no exclusion names it, and its Findings are valid.
 A Finding that was judged before an entry existed is asked about again only when a judge says it reports that entry, or when an entry it covered was merged, split or reworded.
+The same holds for an entry its own claim became: once that entry no longer describes the claim, the claim would otherwise be lost with the old wording.
 A judge is shown what was claimed and nothing else: no entry's status, ruling or evidence, and nothing about the review's author.
-Each question is asked in a session of its own, with every tool its CLI can turn off turned off, and an answer that breaks the format or names something the judge was not shown is refused and asked for again.
+Each question is asked in a session of its own, with every tool its CLI can turn off turned off, and an answer that breaks the format, names something the judge was not shown or quotes a secret of its login is refused and asked for again.
 The judges run on the same subscription logins as other runs (grilling 2026-12-22).
 Their answers are kept beside the Run Record as Regrades are, and the Findings in the record never change.
 
 About 100 hand-labelled Findings from the pilot check the judges, which must be at least 95% accurate where they agree; otherwise stronger judges replace them.
+A label names every entry the Finding reports and says whether it also claims something no entry covers, so a claim the judges invent counts against them.
+After an entry is split, only a person can say which part a Finding reports, so a label naming it must be made again.
 
 ### Adjudication
 

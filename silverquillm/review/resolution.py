@@ -6,8 +6,8 @@ give the same result, so counts and scores are derived when wanted and never sto
 An answer counts only while it is current. A defect's answer is current while the entry
 still reads as it did when the judge saw it; a ruling changes nothing a judge saw. A
 Finding's answers are dropped together, and asked again, when an entry they name was
-merged, split or reworded, or when an entry they were never shown turns out to be reported
-by that Finding.
+merged, split or reworded, when an entry one of its claims became no longer describes that
+claim, or when an entry they were never shown turns out to be reported by that Finding.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 
 from silverquillm.karn.definition import KarnError, canonical, digest
 
-from .defects import DefectList, Listed, entry_digest
+from .defects import DefectList, entry_digest
 from .findings import finding_digest, findings_digest
 from .judgments import Judgments
 from .prompts import defect_prompt, finding_prompt, parse_defect_answer, parse_finding_answer
@@ -68,11 +68,15 @@ class Resolution:
     disputed_defects: tuple[str, ...] = ()
     """Entries on which the two judges differed, settled by the decider."""
     disputed_findings: tuple[int, ...] = ()
-    """Findings whose number of uncovered claims the two judges gave differently."""
+    """Findings the two judges matched to different entries, or found a different number of
+    separate claims in, settled by the decider."""
+    uncompared_findings: tuple[int, ...] = ()
+    """Findings on which they showed no difference but each stated separate claims in its own
+    words, which the decider then stated. No sign of a disagreement."""
     conflicts: tuple[str, ...] = ()
-    """Entries on which the judges agreed in each direction and the directions contradict."""
+    """Entries on which the two judges agreed, against the standing answers about the Findings."""
     compared: int = 0
-    """Entries on which both directions were agreed, so that a conflict was possible."""
+    """Entries on which they agreed, so that a conflict was possible."""
 
 
 def shown(defects: DefectList) -> dict[str, str]:
@@ -109,8 +113,10 @@ def claim_of(findings: list[dict], index: int, value: dict, position: int) -> di
     }
 
 
-def _links(answers: list[dict]) -> set[str]:
-    return {c["entry"] for a in answers for c in a["value"]["uncovered"] if c["entry"]}
+def _links(answer: dict) -> dict[str, int]:
+    """The entries the answer's uncovered claims became, with each claim's position."""
+    claims = answer["value"]["uncovered"]
+    return {claim["entry"]: position for position, claim in enumerate(claims) if claim["entry"]}
 
 
 def _unlinked(answer: dict) -> list[str]:
@@ -141,8 +147,8 @@ def current_answers(
             for index in answer["value"]["findings"]:
                 naming[index].add(subject)
     for index, answers in about.items():
-        links = _links(answers)
-        if links <= now.keys() and not any(
+        links = {entry_id for answer in answers for entry_id in _links(answer)}
+        if all(_links_hold(findings, index, answer, defects) for answer in answers) and not any(
             now.get(entry_id) != judgments.lists[answer["list_version"]].get(entry_id)
             for answer in answers
             for entry_id in {*answer["value"]["entries"], *naming[index]} - links
@@ -151,27 +157,33 @@ def current_answers(
     return current
 
 
+def _links_hold(findings: list[dict], index: int, answer: dict, defects: DefectList) -> bool:
+    """Whether each entry the answer's claims became still describes that claim: once reworded
+    it may mean another fault, and the claim would be lost with its text."""
+    return all(
+        entry_id in defects.listed
+        and claim_of(findings, index, answer["value"], position) in defects.listed[entry_id].claims
+        for entry_id, position in _links(answer).items()
+    )
+
+
 @dataclass
 class _FindingDirection:
-    """Each Finding's two verdicts, and the answer that stands."""
+    """The answer that stands for each Finding, and how it came to stand."""
 
-    verdicts: dict[int, tuple[dict, dict]] = field(default_factory=dict)
     final: dict[int, dict] = field(default_factory=dict)
     disputed: list[int] = field(default_factory=list)
+    uncompared: list[int] = field(default_factory=list)
     missing: list[Question] = field(default_factory=list)
 
-    def claimed(self, entry_id: str) -> bool | None:
-        """Whether some Finding reports the entry; None when the two judges differ."""
-        if entry_id in _links(list(self.final.values())):
-            return True
-        first, second = (
-            any(entry_id in pair[judge]["entries"] for pair in self.verdicts.values())
-            for judge in (0, 1)
-        )
-        return first if first == second else None
+    def claimed(self, entry_id: str) -> bool:
+        return any(entry_id in answer["value"]["entries"] for answer in self.final.values())
 
 
 def _finding_direction(findings: list[dict], current: dict[Question, dict]) -> _FindingDirection:
+    """The judges agree on a Finding when they match it to the same entries and neither states
+    a separate claim. Two such claims are texts, which nothing here can show to mean the same,
+    so the decider answers then too; only a difference that can be seen is a dispute."""
     direction = _FindingDirection()
     for index in range(len(findings)):
         asked = [Question("finding", index, judge) for judge in BOTH]
@@ -179,35 +191,26 @@ def _finding_direction(findings: list[dict], current: dict[Question, dict]) -> _
         if missing:
             direction.missing += missing
             continue
-        final = current[asked[0]]
         first, second = (current[question]["value"] for question in asked)
-        if len(first["uncovered"]) != len(second["uncovered"]):
+        standing = asked[0]
+        if not same_answer(first, second):
             direction.disputed.append(index)
-            decider = Question("finding", index, DECIDER)
-            if decider not in current:
-                direction.missing.append(decider)
-                continue
-            final = current[decider]
-            first = second = final["value"]
-        direction.verdicts[index] = first, second
-        direction.final[index] = final
+            standing = Question("finding", index, DECIDER)
+        elif first["uncovered"]:
+            direction.uncompared.append(index)
+            standing = Question("finding", index, DECIDER)
+        if standing in current:
+            direction.final[index] = current[standing]
+        else:
+            direction.missing.append(standing)
     return direction
 
 
-def _own_claims(
-    findings: list[dict], listed: dict[str, Listed], direction: _FindingDirection
-) -> dict[str, set[int]]:
-    """Entries that still read exactly as the Finding they came from: that Finding reports
-    them, with nothing left for a judge to say."""
-    own: dict[str, set[int]] = defaultdict(set)
-    for index, answer in direction.final.items():
-        for position, claim in enumerate(answer["value"]["uncovered"]):
-            entry_id = claim["entry"]
-            if entry_id is not None:
-                made = claim_of(findings, index, answer["value"], position)
-                if listed[entry_id].digest == entry_digest({"id": entry_id, "claim": made}):
-                    own[entry_id].add(index)
-    return own
+def same_answer(first: dict, second: dict) -> bool:
+    """Whether two judges' answers about one Finding show no difference."""
+    return first["entries"] == second["entries"] and len(first["uncovered"]) == len(
+        second["uncovered"]
+    )
 
 
 def resolve(
@@ -227,7 +230,12 @@ def resolve(
     listed = defects.listed
     current = current_answers(findings, defects, judgments, version)
     direction = _finding_direction(findings, current)
-    own = _own_claims(findings, listed, direction)
+    # A link holds only while its entry carries the claim, so that Finding reports the entry
+    # and a judge has nothing left to say.
+    own: dict[str, set[int]] = defaultdict(set)
+    for index, answer in direction.final.items():
+        for entry_id in _links(answer):
+            own[entry_id].add(index)
     missing, reported = list(direction.missing), {}
     disputed, conflicts, compared = [], [], 0
     for entry_id in listed if findings else ():
@@ -248,8 +256,8 @@ def resolve(
             disputed.append(entry_id)
         elif not direction.missing:
             claimed = direction.claimed(entry_id)
-            compared += claimed is not None
-            if claimed is not None and claimed != first["reported"]:
+            compared += 1
+            if claimed != first["reported"]:
                 conflicts.append(entry_id)
                 settle = True
         if settle:
@@ -265,15 +273,15 @@ def resolve(
         unopened = () if locked else tuple(dict.fromkeys(index for index, _ in unlisted))
         return Incomplete(tuple(missing), unopened)
     opened = {
-        index: tuple(c["entry"] for c in answer["value"]["uncovered"] if c["entry"])
-        for index, answer in direction.final.items()
+        index: tuple(_links(answer)) for index, answer in direction.final.items() if _links(answer)
     }
     return Resolution(
         reported=reported,
         unlisted=tuple(unlisted),
-        opened={index: entries for index, entries in opened.items() if entries},
+        opened=opened,
         disputed_defects=tuple(disputed),
         disputed_findings=tuple(direction.disputed),
+        uncompared_findings=tuple(direction.uncompared),
         conflicts=tuple(conflicts),
         compared=compared,
     )

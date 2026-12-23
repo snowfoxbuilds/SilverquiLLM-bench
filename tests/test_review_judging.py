@@ -159,6 +159,7 @@ class Repo:
 
     def judge(self, judges=None, tier: str = "Beta", **options):
         judges = judges or TokenJudges()
+        options.setdefault("in_use", read_judges(self.layout.judges))
         return judge_reviews(self.root, judges, tier=tier, **options), judges
 
     def outcome(self, run_id: str, tier: str = "Beta"):
@@ -292,6 +293,44 @@ def test_judges_who_count_uncovered_claims_differently_are_settled_by_the_decide
     assert report.opened == {"r01": ["d02"]}
 
 
+def saying(entries, *claims):
+    return lambda prompt, reply: {"entries": list(entries), "uncovered": list(claims)}
+
+
+def test_judges_who_match_a_finding_to_different_entries_are_settled_by_the_decider(repo):
+    repo.write(entry("d01", "a"), entry("d02", "b"))
+    repo.review("one", finding("a", "b"))
+    first, second = saying(["d01"]), saying(["d02"])
+    report, judges = repo.judge(
+        TokenJudges(
+            first_finding=first, second_finding=second, decider_finding=lambda prompt, reply: None
+        )
+    )
+    # Without the decider the review has no counts; asked again, only its answer is missing.
+    assert [(q.kind, q.judge) for q in report.incomplete["one"].missing] == [("finding", "decider")]
+    _, judges = repo.judge()
+    assert judges.asked == [("decider", "finding")]
+    outcome = repo.outcome("one")
+    assert outcome.disputed_findings == (0,) and outcome.uncompared_findings == ()
+    assert outcome.reported == {"d01": (0,), "d02": (0,)}
+
+
+def test_separate_claims_are_put_in_the_deciders_words_and_are_no_dispute(repo):
+    repo.review("one", finding("a", "new"))
+    first, second = saying(["d01"], "fault-one thing"), saying(["d01"], "fault-another thing")
+    _, judges = repo.judge(
+        TokenJudges(
+            first_finding=first,
+            second_finding=second,
+            decider_finding=saying(["d01"], "fault-new, clearly"),
+        )
+    )
+    assert repo.list().entry("d02")["claim"]["scenario"] == "fault-new, clearly"
+    outcome = repo.outcome("one")
+    assert outcome.disputed_findings == () and outcome.uncompared_findings == (0,)
+    assert Counter(judges.asked)["decider", "finding"] == 1
+
+
 def test_a_review_that_found_nothing_needs_no_judge(repo):
     repo.review("one")
     report, judges = repo.judge()
@@ -405,8 +444,10 @@ def test_stopping_between_the_list_and_the_answers_opens_no_second_entry(
     assert [e["id"] for e in repo.list().entries] == ["d01", "d02", "d03"]
     outcome = repo.outcome("one")
     assert outcome.reported == {"d01": (0,), "d02": (0,), "d03": (0,)}
-    # Denied, the entries are linked; otherwise the Finding is asked again and covers them.
-    assert set(outcome.opened.get(0, ())) == ({"d02", "d03"} if denied else set())
+    # Denied, the entries are linked while they read as they were written; otherwise the
+    # Finding is asked again and covers them.
+    linked = denied and not reworded
+    assert set(outcome.opened.get(0, ())) == ({"d02", "d03"} if linked else set())
 
 
 def merge(entries: dict, entry_id: str, into: str) -> None:
@@ -421,7 +462,8 @@ def test_a_new_claim_is_not_linked_to_an_entry_the_operator_merged_away(repo):
         **reply,
         "uncovered": [claim for claim in reply["uncovered"] if claim != "fault-later"],
     }
-    repo.judge(TokenJudges(first_finding=without_later, second_finding=without_later))
+    kinds = ("first_finding", "second_finding", "decider_finding")
+    repo.judge(TokenJudges(**dict.fromkeys(kinds, without_later)))
     assert repo.outcome("one").reported == {"d01": (0,), "d02": (0,)}
     repo.edit(lambda e: merge(e, "d02", "d01"))
     # Asked again because of the merge, the judges now state the claim they had missed.
@@ -571,6 +613,45 @@ def test_two_judging_runs_cannot_overlap(repo):
     assert report.complete == ["one"]
 
 
+def test_answers_carry_the_judges_that_were_loaded_and_not_a_later_file(repo):
+    repo.review("one", finding("a"))
+    loaded = read_judges(repo.layout.judges)
+    repo.judges("b")
+    repo.judge(in_use=loaded)
+    assert isinstance(repo.outcome("one"), Incomplete)
+    stored = json.loads(next(repo.layout.judgments.glob("*/one.json")).read_text())
+    assert stored["judging_version"] == judging_version(loaded)
+    assert len(repo.judge()[1].asked) == 4
+
+
+def test_a_list_of_another_item_is_neither_judged_nor_written(repo):
+    repo.write(entry("d01", "a"), item="p01")
+    repo.review("one", finding("new"))
+    repo.review("six", finding("a"), item="p01")
+    write_defects(repo.layout.defects("r01"), DefectList("r02", [entry("d01", "a")]))
+    before = repo.layout.defects("r01").read_bytes()
+    report, _ = repo.judge()
+    assert report.complete == ["six"] and list(report.incomplete) == ["one"]
+    assert not report.opened and repo.layout.defects("r01").read_bytes() == before
+    assert [p for p in report.problems if "names r02 in the directory of r01" in p]
+
+
+@pytest.mark.parametrize(
+    "change", [{"run_id": "two"}, {"candidate_hash": "e" * 64}, {"item": "r02"}, None]
+)
+def test_judgments_that_are_not_the_reviews_own_hold_up_that_review_alone(repo, change):
+    repo.review("one", finding("a"))
+    repo.review("two", finding("a"))
+    repo.judge()
+    path = next(repo.layout.judgments.glob("*/one.json"))
+    path.write_text(json.dumps({**json.loads(path.read_text()), **change}) if change else "{}")
+    before = path.read_bytes()
+    report, judges = repo.judge()
+    assert report.complete == ["two"] and list(report.incomplete) == ["one"]
+    assert not judges.asked and path.read_bytes() == before
+    assert [p for p in report.problems if p.startswith("one: unusable judgments")]
+
+
 # The Adjudication event table
 
 
@@ -674,6 +755,38 @@ def test_changed_judges_answer_everything_again_and_never_beside_the_old(judged)
             json.loads(path.read_text())["judging_version"],
         )
         assert versions[0] != versions[1]
+
+
+@pytest.mark.parametrize("status", ["confirmed", "neutral", "false"])
+def test_ruling_on_the_entry_a_finding_opened_asks_nothing(judged, status):
+    judged.edit(
+        lambda e: e["d02"].update(
+            status=status,
+            ruling=dict(RULING),
+            evidence=[{"kind": "rule", "value": "x"}],
+            **OWN.get(status, {}),
+        )
+    )
+    assert not judged.judge()[1].asked
+    assert judged.outcome("one").reported == {"d01": (0,), "d02": (1,)}
+
+
+def test_rewording_an_opened_entry_asks_its_finding_again(judged):
+    judged.edit(lambda e: e["d02"]["claim"].update(expected="Clearer."))
+    report, judges = judged.judge()
+    assert Counter(judges.asked)["first", "finding"] == 1 and not report.opened
+    assert judged.outcome("one").reported == {"d01": (0,), "d02": (1,)}
+    assert not judged.judge()[1].asked
+
+
+def test_an_opened_entry_turned_into_another_fault_gives_its_claim_back(judged):
+    judged.edit(lambda e: e["d02"].update(claim=entry("d02", "unrelated")["claim"]))
+    report, _ = judged.judge()
+    # The claim is not lost with the entry's old text: it is open for a ruling again.
+    assert report.opened == {"r01": ["d03"]}
+    assert judged.list().entry("d03")["claim"]["cause"] == "fault-new"
+    assert judged.outcome("one").reported == {"d01": (0,), "d03": (1,)}
+    assert not judged.judge()[1].asked
 
 
 def test_a_reworded_entry_is_asked_about_again(judged):
@@ -828,12 +941,6 @@ def test_the_command_says_how_many_reviews_it_left_out_and_why(repo, monkeypatch
     assert refused.exit_code == 1 and "two: execution_failed" in refused.output
 
 
-def test_damaged_judgments_are_refused_and_not_taken_for_none(judged):
-    next(judged.layout.judgments.glob("*/one.json")).write_text("{}")
-    with pytest.raises(KarnError, match="review_unreadable:one"):
-        judged.judge()
-
-
 def test_the_check_accepts_what_judging_writes(judged):
     problems = [p for p in check_reviews(judged.root).problems if "item.json" not in p.path]
     assert problems == []
@@ -843,7 +950,10 @@ def test_the_check_accepts_what_judging_writes(judged):
 
 
 def labels(repo: Repo, *rows: tuple) -> list[dict]:
-    document = [{"run_id": r, "finding": f, "entries": e} for r, f, e in rows]
+    document = [
+        {"run_id": run_id, "finding": index, "entries": entries, "unlisted": bool(more)}
+        for run_id, index, entries, *more in rows
+    ]
     write_document(repo.layout.labels, {"format_version": 1, "labels": document})
     return read_labels(repo.layout.labels)
 
@@ -878,3 +988,64 @@ def test_labels_must_name_judged_findings_and_entries(judged):
     ):
         with pytest.raises(KarnError, match=problem):
             measure_accuracy(judged.root, labels(judged, row), "Beta")
+
+
+def released(repo: Repo, *claims: str, says_more: bool) -> dict:
+    """The accuracy on a Released list of judges who all give *claims* beside d01."""
+    repo.review("one", finding("a"))
+    says = saying(["d01"], *claims)
+    repo.judge(
+        TokenJudges(first_finding=says, second_finding=says, decider_finding=says), "Released"
+    )
+    row = ("one", 0, ["d01"], *([True] if says_more else []))
+    return measure_accuracy(repo.root, labels(repo, row), "Released")["finding_to_list"]
+
+
+def test_a_claim_the_judges_invented_is_an_error(repo):
+    measured = released(repo, "fault-invented", says_more=False)
+    assert (measured["agreed"], measured["accurate"]) == (1, 0)
+
+
+def test_a_claim_off_the_list_that_the_label_expects_is_right(repo):
+    measured = released(repo, "fault-real", says_more=True)
+    assert (measured["agreed"], measured["accurate"]) == (1, 1)
+
+
+def test_a_claim_off_the_list_that_the_judges_missed_is_an_error(repo):
+    measured = released(repo, says_more=True)
+    assert (measured["agreed"], measured["accurate"]) == (1, 0)
+
+
+def test_the_judges_are_measured_by_their_own_answers_and_not_the_deciders(repo):
+    repo.review("one", finding("a"))
+    says = saying(["d01"], "fault-invented")
+    repo.judge(TokenJudges(first_finding=says, second_finding=says), "Released")
+    # The decider dropped the claim, but both judges had made it.
+    assert repo.outcome("one", "Released").unlisted == ()
+    row = labels(repo, ("one", 0, ["d01"]))
+    assert measure_accuracy(repo.root, row, "Released")["finding_to_list"]["accuracy"] == 0
+
+
+def test_a_label_follows_a_merge_and_is_refused_after_a_split(judged):
+    row = labels(judged, ("one", 1, ["d02"]))
+    judged.edit(lambda e: merge(e, "d02", "d01"))
+    judged.judge()
+    assert measure_accuracy(judged.root, row, "Beta")["finding_to_list"]["accuracy"] == 1
+
+    def split(entries):
+        entries["d01"].pop("in_test_results")
+        entries["d01"].update(status="split", into=["d03", "d04"], ruling=dict(RULING))
+        entries.update(d03=entry("d03", "a"), d04=entry("d04", "new"))
+
+    judged.edit(split)
+    judged.judge()
+    # Which of the two the Finding reports, only a person can say.
+    with pytest.raises(KarnError, match="label_names_split_entry:one:1:d02"):
+        measure_accuracy(judged.root, row, "Beta")
+
+
+def test_a_label_says_whether_the_finding_claims_more(repo):
+    bare = [{"run_id": "one", "finding": 0, "entries": []}]
+    write_document(repo.layout.labels, {"format_version": 1, "labels": bare})
+    with pytest.raises(ReviewFormatError, match="missing unlisted"):
+        read_labels(repo.layout.labels)

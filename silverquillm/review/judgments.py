@@ -171,6 +171,26 @@ def read_judgments(path: Path) -> Judgments:
     )
 
 
+def misplaced(
+    judged: Judgments, candidate_hash: str, run_id: str, item: str | None = None
+) -> str | None:
+    """How a judgments file is not about the review it is kept for; None when it is."""
+    if (judged.candidate_hash, judged.run_id) != (candidate_hash, run_id):
+        return "names another run than its location"
+    if item is not None and judged.item != item:
+        return f"judges {judged.item}, but the run reviewed {item}"
+    return None
+
+
+def read_review_judgments(path: Path, candidate_hash: str, run_id: str, item: str) -> Judgments:
+    """The answers about one review, refused when the file is about another."""
+    judged = read_judgments(path)
+    problem = misplaced(judged, candidate_hash, run_id, item)
+    if problem is not None:
+        refuse("", problem)
+    return judged
+
+
 def write_judgments(path: Path, judgments: Judgments) -> None:
     """Write the answers in a fixed order, so judging again changes only what it answered."""
     document = judgments.to_document()
