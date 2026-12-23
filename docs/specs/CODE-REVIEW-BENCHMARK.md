@@ -18,8 +18,10 @@ The benchmark measures reviewer capability only; gaps it exposes in the Audited 
 
 The reviewer judges the implementer's change, presented as a pull request is: the staged fra-hard-v2 baseline as one commit and the implementation as one commit on top (grilling 2026-12-22).
 A defect counts when it makes a target card misbehave or when the change breaks an existing card.
-A Known Defect the implementer inherited counts when it makes a target card misbehave.
-A correct report of any other inherited defect is neutral: neither rewarded nor penalised.
+A Known Defect the implementer inherited counts only when a target-card Audited Test fails because of it (grilling 2026-12-23).
+A correct report of any other inherited defect is neutral, neither rewarded nor penalised, even when it shows a target card misbehaving in a way no Audited Test covers.
+That keeps the rule objective and lets an implementation that passes every target-card Audited Test be clean.
+A defect the change introduced counts whether or not an Audited Test finds it.
 
 ### What one defect is
 
@@ -113,6 +115,7 @@ Everything private is under `reviews/fra-review/` in the Results Repo:
 - The Findings themselves are in the Run Record.
 
 `silverquillm review check` validates these files, alone and against the archives and Run Records they name.
+It takes the locked fra-hard-v2 Workspace from the bench checkout, and refuses to run when Review Items exist but that Workspace cannot be read.
 It does not compare them with their earlier versions, so it does not enforce the Benchmark Tier.
 
 ### Judging
@@ -144,12 +147,12 @@ The baseline tells a defect the change introduced from one it inherited, which t
 | Reviewed Workspace | Baseline | Oracle | Ruling |
 | --- | --- | --- | --- |
 | Fails | Passes | Passes | Confirmed: the change introduced it |
-| Fails | Fails | Passes | Confirmed when a target card misbehaves because of it, otherwise neutral |
-| Fails | Cannot tell: the scenario needs something the change added, or does not finish | Passes | Confirmed when the scenario shows a target card misbehaving, otherwise still pending |
+| Fails | Fails | Passes | Inherited: confirmed when a target-card Audited Test fails because of it, otherwise neutral |
+| Fails | Cannot tell: the scenario needs something the change added, such as a target card that is a stub in the baseline, or does not finish | Passes | Confirmed when the code shows that the change introduced it, or when it is inherited and a target-card Audited Test fails because of it; still pending while its origin is unknown |
 | Passes | Any | Passes | The scenario does not show the claim: still pending, unless it tests exactly what was claimed, which refutes it |
 | Any | Any | Fails or does not finish | The scenario or the oracle is wrong: still pending |
 
-- Confirmed: it becomes a listed defect, or a neutral one when it is an inherited defect no target card depends on.
+- Confirmed: it becomes a listed defect, or a neutral one when it is an inherited defect that makes no target-card Audited Test fail.
 - Refuted: it becomes a known false claim.
   This takes a test showing the correct behaviour or a rule showing the claim is wrong.
 - Out of scope: a claim about style, missing tests, multiplayer or hypothetical cards becomes a neutral entry, since it breaks the prompt's rules without being false; it is counted and shown.
@@ -216,7 +219,8 @@ Later candidates may be published as provisional while their new claims are pend
 
 A claim first made after release is never adjudicated, so the benchmark is released only once new candidates stop raising new claims.
 Such a claim leaves the list and the number of listed defects as they are.
-If two later reviews both make it, each has one more pending claim and a provisional score, however often either is read again.
+If two later reviews both make it, each has it pending and a provisional score, however often either is read again.
+A review that makes it in two Findings has two pending claims: only a judge could tell that they are one, and neither the score nor its being provisional depends on the number.
 The Results Repo's own check enforces the tier over what it holds (grilling 2026-12-22).
 
 ## Relevant ADRs
