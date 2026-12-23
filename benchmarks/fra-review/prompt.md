@@ -23,6 +23,8 @@ The cards that had to be implemented, with their directories in `implementation/
 
 # What to report
 
+Be thorough. Due to the size of the implementation, there may be many defects, exceeding that of a typical code review. Make sure you cover each implemented card, and find as many valid defects as you can.
+
 Report every defect that meets both rules, and give its root cause:
 
 1. **One defect is one root cause.** Whatever a single fix would clear is one defect, however many symptoms it has or tests it fails. Use one finding for each.
@@ -32,7 +34,7 @@ The root cause is the fault whose fix clears the whole defect, and not only one 
 
 The question for each listed card is whether it does what its `card_spec.json` and `RULEBOOK.txt` say when it is played in this code. Report a defect when:
 
-- **a listed card does not work as it should.** It does not matter where the fault lies, in the card, in the engine or in another card it depends on, or whether the fault was there before the change.
+- **a listed card does not work as it should.** It does not matter where the fault lies, in the card, in the engine or in another card it depends on, or whether the fault was there before the change. An engine fault that makes a listed card misbehave counts even if it makes other cards misbehave in the same way, and so does a listed card that ignores what another card's text says.
 - **the change broke something.** Another card or an engine behavior worked before the change and no longer does.
 
 Do not report anything else. In particular, when another card does not do what its own text says, and it was already like that before the change, that is not a defect of this review, even if a listed card is part of the scenario.
