@@ -67,6 +67,8 @@ def validate_finding_value(value: object, where: str = "value") -> dict:
     answer = fields(value, where, {"entries", "uncovered"})
     sorted_unique(rows(answer["entries"], where + ".entries", _entry_id), where + ".entries")
     rows(answer["uncovered"], where + ".uncovered", _uncovered)
+    if not answer["entries"] and not answer["uncovered"]:
+        refuse(where, "a finding that matches nothing makes a separate claim")
     return answer
 
 
@@ -98,6 +100,9 @@ class Judgments:
     findings_digest: str
     judging_version: str
     answers: list[dict]
+    lists: dict[str, dict[str, str]]
+    """For each Defect List version an answer was asked on, every entry then in it and the
+    digest of how it read, which tells what the judge never saw."""
 
     def named_entries(self) -> set[str]:
         """Every Defect List entry the answers mention."""
@@ -124,6 +129,7 @@ class Judgments:
             "findings_digest": self.findings_digest,
             "judging_version": self.judging_version,
             "answers": self.answers,
+            "lists": self.lists,
         }
 
 
@@ -131,6 +137,14 @@ def judgments_from_document(document: dict) -> Judgments:
     answers = rows(document["answers"], "answers", _answer)
     if len({answer_key(answer) for answer in answers}) != len(answers):
         refuse("answers", "a judge answers one question twice")
+    lists = document["lists"]
+    if not isinstance(lists, dict) or lists.keys() != {a["list_version"] for a in answers}:
+        refuse("lists", "must hold exactly the list versions the answers were asked on")
+    for version, entries in lists.items():
+        if not isinstance(entries, dict):
+            refuse(f"lists.{version}", "must be an object")
+        for entry_id, value in entries.items():
+            sha256(value, f"lists.{version}.{_entry_id(entry_id, 'lists')}")
     return Judgments(
         run_id=matching(document["run_id"], "run_id", RUN_ID),
         candidate_hash=matching(document["candidate_hash"], "candidate_hash", CANDIDATE_HASH),
@@ -138,6 +152,7 @@ def judgments_from_document(document: dict) -> Judgments:
         findings_digest=sha256(document["findings_digest"], "findings_digest"),
         judging_version=sha256(document["judging_version"], "judging_version"),
         answers=answers,
+        lists=lists,
     )
 
 
@@ -145,9 +160,37 @@ def read_judgments(path: Path) -> Judgments:
     return judgments_from_document(
         read_document(
             path,
-            {"run_id", "candidate_hash", "item", "findings_digest", "judging_version", "answers"},
+            {
+                "run_id",
+                "candidate_hash",
+                "item",
+                "findings_digest",
+                "judging_version",
+                "answers",
+                "lists",
+            },
         )
     )
+
+
+def misplaced(
+    judged: Judgments, candidate_hash: str, run_id: str, item: str | None = None
+) -> str | None:
+    """How a judgments file is not about the review it is kept for; None when it is."""
+    if (judged.candidate_hash, judged.run_id) != (candidate_hash, run_id):
+        return "names another run than its location"
+    if item is not None and judged.item != item:
+        return f"judges {judged.item}, but the run reviewed {item}"
+    return None
+
+
+def read_review_judgments(path: Path, candidate_hash: str, run_id: str, item: str) -> Judgments:
+    """The answers about one review, refused when the file is about another."""
+    judged = read_judgments(path)
+    problem = misplaced(judged, candidate_hash, run_id, item)
+    if problem is not None:
+        refuse("", problem)
+    return judged
 
 
 def write_judgments(path: Path, judgments: Judgments) -> None:

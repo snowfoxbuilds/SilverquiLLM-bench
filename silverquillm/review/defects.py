@@ -8,8 +8,11 @@ claim alone: a ruling changes what the entry is worth, never what a judge was as
 from __future__ import annotations
 
 import re
+from collections import defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import date
+from functools import cached_property
 from pathlib import Path
 
 from silverquillm.karn.definition import canonical, digest
@@ -139,6 +142,28 @@ def entry_digest(entry: dict) -> str:
 
 
 @dataclass(frozen=True)
+class Listed:
+    """An active entry as a judge sees it: its claim, and those of the entries merged into it."""
+
+    entries: list[dict]
+    """The entry itself, then those merged into it."""
+
+    @property
+    def claims(self) -> list[dict]:
+        return [entry["claim"] for entry in self.entries]
+
+    @cached_property
+    def digest(self) -> str:
+        return self.digest_without(())
+
+    def digest_without(self, merged: Collection[str]) -> str:
+        """How it would read had the entries *merged* never been merged into it."""
+        own, *others = self.entries
+        digests = [entry_digest(e) for e in (own, *(o for o in others if o["id"] not in merged))]
+        return digest(canonical(digests)) if len(digests) > 1 else digests[0]
+
+
+@dataclass(frozen=True)
 class DefectList:
     item: str
     entries: list[dict]
@@ -147,7 +172,7 @@ class DefectList:
     def __post_init__(self):
         object.__setattr__(self, "_by_id", {entry["id"]: entry for entry in self.entries})
 
-    @property
+    @cached_property
     def version(self) -> str:
         """The digest scores and judge answers name the list by."""
         return digest(canonical(self.to_document()))
@@ -159,6 +184,24 @@ class DefectList:
         """The entries judges are asked about, or those of one status."""
         wanted = ACTIVE if status is None else (status,)
         return [entry for entry in self.entries if entry["status"] in wanted]
+
+    @cached_property
+    def listed(self) -> dict[str, Listed]:
+        """The active entries by id, as a judge sees them. One that others were merged into
+        reads differently from before, so it is asked about again."""
+        merged: dict[str, list[dict]] = defaultdict(list)
+        for entry in self.entries:
+            target = self.standing(entry["id"])
+            if target is not entry and target["status"] not in TOMBSTONES:
+                merged[target["id"]].append(entry)
+        return {e["id"]: Listed([e, *merged[e["id"]]]) for e in self.active()}
+
+    def standing(self, entry_id: str) -> dict:
+        """The entry *entry_id* was merged into, or itself; it may have been split since."""
+        entry = self._by_id[entry_id]
+        while entry["status"] == "merged":
+            entry = self._by_id[entry["into"][0]]
+        return entry
 
     def replacements(self, entry_id: str) -> list[str]:
         """The active entries *entry_id* now stands for: itself, or what replaced it."""
@@ -208,6 +251,14 @@ def defects_from_document(document: dict) -> DefectList:
 
 def read_defects(path: Path) -> DefectList:
     return defects_from_document(read_document(path, {"item", "entries"}))
+
+
+def read_item_defects(path: Path, item: str) -> DefectList:
+    """*item*'s Defect List, refused when the file says it is another item's."""
+    defects = read_defects(path)
+    if defects.item != item:
+        refuse("item", f"names {defects.item} in the directory of {item}")
+    return defects
 
 
 def write_defects(path: Path, defects: DefectList) -> None:

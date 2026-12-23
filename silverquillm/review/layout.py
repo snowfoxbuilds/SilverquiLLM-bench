@@ -21,6 +21,7 @@ ITEM = "item.json"
 TEST_RESULTS = "test-results.json"
 DEFECTS = "defects.json"
 JUDGES = "judges.json"
+LABELS = "labels.json"
 
 
 def item_role(item_id: str) -> str:
@@ -58,6 +59,11 @@ class Layout:
     @property
     def judges(self) -> Path:
         return self.root / JUDGES
+
+    @property
+    def labels(self) -> Path:
+        """Findings matched by hand, which the judges are measured against."""
+        return self.root / LABELS
 
     def item_dir(self, item_id: str) -> Path:
         return self.items / matching(item_id, "review item", ITEM_ID)

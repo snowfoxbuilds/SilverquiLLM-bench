@@ -108,6 +108,7 @@ Everything private is under `reviews/fra-review/` in the Results Repo:
 | `items/<item>/defects.json` | Its Defect List |
 | `judgments/<candidate-hash>/<run-id>.json` | The judges' answers about one review |
 | `judges.json` | The three judges in use |
+| `labels.json` | Findings matched with the Defect Lists by hand, which the judges are measured against |
 
 - A Review Item's id is opaque (`r01`, `p01`), so it says nothing about the implementation in a queue or a Run Record.
 - A Defect List entry keeps its id for good: one that is merged or split stays, naming what replaced it.
@@ -133,10 +134,36 @@ The first direction finds the missed defects and counts each found one once, how
 A defect is reported only when fixing what the Finding describes would fix it, so "copying is broken" reports nothing.
 Where the two judges agree, their answer stands.
 Where they differ, or the two directions contradict each other, a stronger model decides; how often the directions do is a health check on the judges (grilling 2026-12-22).
+It decides about a Finding, by answering the second direction's question, and that one answer then says both which entries the Finding reports and which of its claims are separate.
+Every Finding therefore ends with at least one matched entry or one separate claim, all from one answer: taken from two answers, one fault could count twice, or a claim could vanish when its only match was rejected.
+An entry is reported when the answer that stands for some Finding matches it.
+
+About a Finding, the stronger model is asked when:
+
+- the judges match it to different entries or find a different number of separate claims in it;
+- both find a separate claim, though nothing shows that they differ: the claims are texts of their own wording, and code cannot tell whether two of them mean the same, so the disagreement statistics leave these Findings out;
+- the judges asked about a defect both say that this Finding reports it, or both that it does not, and the judges asked about the Finding say otherwise, which is a contradiction of the two directions;
+- only one of the judges asked about a defect names this Finding, and they agree on no other that reports it.
+
+Only a review that counts in a score is judged: it executed, no exclusion names it, and its Findings are valid.
+A Finding is asked about again only when a judge says that it reports an entry it was not shown as the entry now reads, or when an entry it covered was merged away, split or reworded.
+The same holds for an entry its own claim became: once that entry no longer describes the claim, the claim would otherwise be lost with the old wording.
+Merging that entry into another settles the claim instead: the Finding then reports the entry it was merged into.
+An answer is stored as the judge gave it, with the entry of each separate claim beside the claim.
+A claim keeps an entry that this Finding opened earlier only when it is that entry's claim word for word; any other opens an entry of its own, since the judge was shown the earlier ones and still called this one separate.
+The cost is a duplicate that the operator merges, where taking a new claim for an old one would lose it.
+An entry the Finding no longer claims stays on the list for the operator and no longer counts for this review.
+A Finding never has more than 20 entries, because judges who put a listed claim in new words each time would open duplicates without end: past that none is opened, and the review stays incomplete with that reason.
+
+A judge is shown what was claimed and nothing else: no entry's status, ruling or evidence, and nothing about the review's author.
+Each question is asked in a session of its own, with every tool its CLI can turn off turned off, and an answer that breaks the format, names something the judge was not shown or quotes a secret of its login is refused and asked for again.
 The judges run on the same subscription logins as other runs (grilling 2026-12-22).
 Their answers are kept beside the Run Record as Regrades are, and the Findings in the record never change.
 
 About 100 hand-labelled Findings from the pilot check the judges, which must be at least 95% accurate where they agree; otherwise stronger judges replace them.
+A label names every entry the Finding reports and says whether it also claims something no entry covers, so a claim that both judges leave out counts against them.
+Findings in which both state a separate claim are counted apart and are no part of the accuracy, since nothing shows whether the two mean the same claim; with no other labelled Finding there is no result.
+After an entry is split, only a person can say which part a Finding reports, so a label naming it must be made again.
 
 ### Adjudication
 
@@ -175,6 +202,9 @@ What each event does to an entry (grilling 2026-12-22):
 - One comparison never mixes judge versions.
 - Once the Defect Lists are locked, a claim that no entry covers opens none: it stays in that review's judge answers, which name the version of the list they were made on, and counts as pending there.
 - Reviews judged at the same time may each open a pending entry for one claim; the entries are merged when either is adjudicated.
+  `silverquillm review judge` makes this rare: it opens entries for one review of an item at a time, then asks the item's other reviews about them first.
+- An entry others were merged into is shown to the judges with their wording beside its own.
+- Rulings, merges and splits are edits to the Defect List file, which `silverquillm review check` validates.
 - Judge answers name the version of the Defect List they were made on, and an answer made on an older one is brought up to date before a score is derived.
 - A judge call that fails is retried; until it succeeds the review has no Review Counts, never zeros.
 

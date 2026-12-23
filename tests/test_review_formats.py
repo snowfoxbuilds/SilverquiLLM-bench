@@ -53,7 +53,7 @@ from silverquillm.review.judgments import (
 )
 from silverquillm.review.layout import Layout
 
-from .review_fixtures import as_review
+from .review_fixtures import as_review, invented_bench
 from .test_monitor import CANDIDATE_HASH as SOURCE
 from .test_monitor import IDENTITY, OTHER_HASH, OTHER_IDENTITY, valid_record
 
@@ -132,6 +132,7 @@ def judgment_document(*answers: dict, **changes) -> dict:
         "findings_digest": SHA,
         "judging_version": SHA,
         "answers": list(answers),
+        "lists": {SHA: {}} if answers else {},
         **changes,
     }
 
@@ -351,7 +352,7 @@ def test_an_inconsistent_defect_list_is_refused(bad):
 
 def test_judgments_round_trip_in_a_fixed_order(tmp_path):
     answers = [
-        answer("finding", 10, {"entries": [], "uncovered": []}),
+        answer("finding", 10, {"entries": ["d01"], "uncovered": []}),
         answer("finding", 2, {"entries": ["d01"], "uncovered": [{"claim": "x", "entry": "d02"}]}),
         answer("defect", "d01", {"reported": False, "findings": []}, "second"),
         answer("defect", "d01", {"reported": True, "findings": [0, 2]}),
@@ -375,9 +376,10 @@ def test_judgments_round_trip_in_a_fixed_order(tmp_path):
         answer("defect", "d01", {"reported": False, "findings": [1]}),
         answer("defect", "d01", {"reported": True, "findings": [2, 1]}),
         answer("defect", 1, {"reported": False, "findings": []}),
-        answer("finding", "d01", {"entries": [], "uncovered": []}),
+        answer("finding", "d01", {"entries": ["d01"], "uncovered": []}),
+        answer("finding", 1, {"entries": [], "uncovered": []}),
         answer("finding", 1, {"reported": False, "findings": []}),
-        answer("finding", 1, {"entries": [], "uncovered": []}, "third"),
+        answer("finding", 1, {"entries": ["d01"], "uncovered": []}, "third"),
     ],
 )
 def test_an_inconsistent_answer_is_refused(bad):
@@ -458,12 +460,7 @@ def results_repo_template(tmp_path_factory) -> Path:
     repo.mkdir()
     archived_source(repo, "run-1", benchmark="fra-hard-v2")
     recorded_review(repo)
-    workspace = repo.parent / "bench" / "benchmarks" / "fra-hard-v2" / "workspace"
-    (workspace / "engine").mkdir(parents=True)
-    (workspace / "engine" / "core.py").write_text("base")
-    (workspace.parent / "config.json").write_text(
-        json.dumps({"draft_set": {"primary_set_code": "XYZ"}, "cards": ["1"]})
-    )
+    invented_bench(repo.parent / "bench")
     layout = Layout(repo)
     write_item(layout.item("r01"), ReviewItem("r01", "scored", SOURCE, "run-1", "claude"))
     write_test_results(layout.test_results("r01"), PytestResults(SHA, suite("pass"), suite("fail")))
