@@ -128,6 +128,8 @@ _TOOL_CALL_REASONS = _TRANSCRIPT_REASONS | {
     "native_state_belongs_to_other_run",
     "native_state_unavailable",
     "native_tool_identity_missing",
+    # A response without its id is skipped with the tool calls in it.
+    "native_response_identity_missing",
 }
 
 
@@ -295,15 +297,15 @@ def normalize_transcript(lines: Iterable[str]) -> tuple[list[dict[str, Any]], li
                 if isinstance(block, dict) and block.get("type") == "tool_use":
                     call = _shaped(block.get("id"), "tool_use", problems)
                     if call:
-                        # Only which kinds of code the command runs, never the command.
+                        name = _shaped(block.get("name"), "tool_name", problems)
                         tools[call] = base(
                             "tool_call",
                             "tool:" + call,
                             timestamp,
                             call_id=call,
-                            tool_name=_shaped(block.get("name"), "tool_name", problems)
-                            or "tool_use",
-                            **claude_tool_fields(block.get("name"), block.get("input")),
+                            tool_name=name or "tool_use",
+                            # Only which kinds of code the command runs, never the command.
+                            **claude_tool_fields(name, block.get("input")),
                         )
                     else:
                         problems.append("native_tool_identity_missing")

@@ -1464,3 +1464,23 @@ def test_a_call_without_a_usable_name_is_unread_and_later_rows_survive(tmp_path,
     if not named:
         # A name of the wrong type was always flagged as a rejected label; a missing one not.
         assert result["usage"]["completeness"] == "complete"
+
+
+def test_a_skipped_response_leaves_the_executed_code_partial():
+    skipped = [
+        json.dumps({**row, "message": {k: v for k, v in row["message"].items() if k != "id"}})
+        for row in map(json.loads, assistant("msg_01", "req_01", [tool_use("toolu_01")]))
+    ]
+    rows, problems = normalize_transcript([prompt(), *skipped, *bash_transcript("ls")[1:]])
+    assert problems == ["native_response_identity_missing"]
+    summary = summarize_events(
+        [json.loads(json.dumps(row)) for row in rows],
+        exit_kind="completed",
+        collection_reasons=problems,
+        adapter="claude",
+    )
+    assert summary["executed_code"] == {
+        "value": {"commands": 0, "kinds": {}, "unparsed": 0},
+        "completeness": "partial",
+        "reasons": ["native_response_identity_missing"],
+    }
