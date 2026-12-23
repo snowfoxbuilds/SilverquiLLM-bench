@@ -19,11 +19,10 @@ The benchmark measures reviewer capability only; gaps it exposes in the Audited 
 The reviewer judges the implementer's change, presented as a pull request is: the staged fra-hard-v2 baseline as one commit and the implementation as one commit on top (grilling 2026-12-22).
 The prompt names the target cards and asks one question of each: does it do what its card text and the rules say in this code, wherever the fault lies and whether or not it was there before.
 That is the boundary of the implementation benchmark too, where an engine fault a target card depends on fails the card.
-A defect counts when it makes a target card misbehave or when the change breaks an existing card.
-A Known Defect the implementer inherited counts only when a target-card Audited Test fails because of it (grilling 2026-12-23).
-A correct report of any other inherited defect is neutral, neither rewarded nor penalised, even when it shows a target card misbehaving in a way no Audited Test covers.
-That keeps the rule objective and lets an implementation that passes every target-card Audited Test be clean.
-A defect the change introduced counts whether or not an Audited Test finds it.
+A defect counts when it makes a target card misbehave and its fix lies in a target card or the engine, or when the change broke another card or an engine behavior that worked before (grilling 2026-12-23).
+Whether the fault is older than the change makes no difference to a target card, and neither does whether an Audited Test fails because of it: the Audited Tests miss most of what reviewers find.
+A correct report is neutral, neither rewarded nor penalised, only when it is about cards or mechanics unrelated to the implementation task, such as another card whose own code was already wrong, even when a target card is in the scenario (grilling 2026-12-23).
+A small effect does not make a defect neutral.
 
 ### What one defect is
 
