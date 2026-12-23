@@ -88,6 +88,7 @@ Before launch the bench reads the version of `python3` on the candidate image's 
 A candidate without `python3`, or older than 3.13 (the floor SilverquiLLM itself requires), is refused as `candidate_python_unsupported`; a supported version without a built grader is refused as `grader_image_unavailable`.
 The Run Record states the candidate's Python version, and SilverquiLLM's tests run on every minor version that has a grader.
 The grader also runs two suites that are shown or compared and never scored: a Workspace's own whole `pytest` run, and one host-supplied test file with only the host's Test Interface beside it (grilling 2026-12-22).
+The Workspace's run uses the grader's own pytest, without pytest-timeout, so a per-test timeout in the Workspace's configuration does not apply and only the whole suite has a deadline.
 A suite that is cut short, leaves out a test it collected, or runs nothing is an error, never a partial result.
 Nothing is mounted writable: the result returns as one size-capped, framed line on the container's stdout and is untrusted data, accepted only in the exact evaluation shape with bounded counts; a timeout, failure, oversized or rejected output records absent grades with the reason.
 Each Run Record states its grading isolation and grader image ID.

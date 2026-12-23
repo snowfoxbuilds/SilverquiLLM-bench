@@ -153,6 +153,32 @@ def test_a_workspace_configuration_cannot_thin_its_suite_unseen(
     assert refused.value.reason == "tests_incomplete:" + reason
 
 
+@pytest.mark.parametrize(
+    ("configuration", "expected"),
+    [
+        ("testpaths = tests", {"tests/test_a.py::test_1": "pass"}),
+        ("", {"tests/test_a.py::test_1": "pass", "test_outside.py::test_outside": "fail"}),
+    ],
+)
+def test_a_workspaces_configured_test_paths_decide_what_runs(tmp_path, configuration, expected):
+    workspace = tmp_path / "workspace"
+    (workspace / "tests").mkdir(parents=True)
+    (workspace / "pytest.ini").write_text(f"[pytest]\n{configuration}\n")
+    (workspace / "tests/test_a.py").write_text("def test_1(): pass\n")
+    (workspace / "test_outside.py").write_text("def test_outside(): assert False\n")
+    result = local_grader().run_workspace_tests(workspace)
+    assert {test.test: test.outcome for test in result.tests} == expected
+
+
+def test_a_deselection_inside_the_configured_test_paths_is_refused(tmp_path):
+    workspace = tmp_path / "workspace"
+    (workspace / "tests").mkdir(parents=True)
+    (workspace / "pytest.ini").write_text("[pytest]\ntestpaths = tests\naddopts = -k test_3\n")
+    (workspace / "tests/test_a.py").write_text(THIN)
+    with pytest.raises(GraderError, match="tests_incomplete:tests_deselected"):
+        local_grader().run_workspace_tests(workspace)
+
+
 def test_a_conftest_that_stops_the_session_is_refused(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()

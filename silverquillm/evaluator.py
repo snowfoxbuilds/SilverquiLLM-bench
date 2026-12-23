@@ -982,7 +982,7 @@ class _PytestRun:
 
 
 def _run_pytest(
-    test_path: Path,
+    test_path: Path | None,
     pythonpath_parts: list[str],
     timeout: int = 60,
     capture_test_nodes: bool = False,
@@ -993,6 +993,9 @@ def _run_pytest(
     whole_session: bool = False,
 ) -> _PytestRun:
     """Run pytest on *test_path* with a custom PYTHONPATH.
+
+    With no *test_path*, pytest chooses what to run as it does for a bare ``pytest`` in
+    *isolated_workspace*: the configured ``testpaths``, which any explicit target overrides.
 
     Node capture loads a generated reporter as its own pytest plugin
     (``-p <module>``) from a fresh temporary directory placed first on
@@ -1017,7 +1020,7 @@ def _run_pytest(
         sys.executable,
         "-m",
         "pytest",
-        str(test_path),
+        *([] if test_path is None else [str(test_path)]),
         "--tb=short",
         "-q",
         "--no-header",
@@ -2082,11 +2085,11 @@ def run_workspace_tests(workspace: Path, timeout: int) -> dict:
 
     A module that fails to collect is one error and hides no other module's tests.
     That configuration also decides what is collected, which no report can show: a module it
-    ignores is simply absent.
+    ignores, or one outside its ``testpaths``, is simply absent.
     """
     with _writable_copy(workspace) as copy:
         return _suite_outcomes(_run_pytest(
-            copy, [str(copy)], timeout=timeout, capture_test_nodes=True,
+            None, [str(copy)], timeout=timeout, capture_test_nodes=True,
             isolated_workspace=copy, suite_dir=".",
             options=("--continue-on-collection-errors",), whole_session=True,
         ))
