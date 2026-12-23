@@ -325,3 +325,49 @@ def test_a_timed_out_python_probe_leaves_no_container_or_volume(python_image, mo
             ["docker", "volume", "rm", volume], capture_output=True, check=False
         )
         assert leftover.returncode != 0, f"anonymous volume {volume} outlived the probe"
+
+
+@pytest.mark.integration
+def test_the_unmodified_workspaces_own_suite_runs_whole_in_the_grader(grader_image):
+    benchmark = load_benchmark(REPO, "fra-hard-v2")
+    result = ContainerGrader(grader_image).run_workspace_tests(benchmark.root / "workspace")
+    assert result.summary == {"passed": 1713, "failed": 26, "skipped": 0, "errors": 0}
+
+
+@pytest.mark.integration
+def test_a_test_file_tells_the_oracle_from_the_unmodified_workspace(tmp_path, grader_image):
+    benchmark = load_benchmark(REPO, "fra-hard-v2")
+    audited = benchmark.root / "data/tests/audited/war/war_143/tests.py"
+    test_file = tmp_path / "reproduction.py"
+    test_file.write_text(
+        audited.read_text().replace("from card_impl import", "from cards.war.war_143.card_impl import")
+    )
+    grader = ContainerGrader(grader_image)
+    oracle = grader.run_test_file(
+        benchmark, benchmark.root / "data/test_oracle_workspace", test_file
+    )
+    unmodified = grader.run_test_file(benchmark, benchmark.root / "workspace", test_file)
+    assert oracle.summary["passed"] == len(oracle.tests) == len(unmodified.tests)
+    assert unmodified.summary["failed"] > unmodified.summary["passed"]
+
+
+@pytest.mark.integration
+def test_hostile_workspace_tests_are_contained(tmp_path, grader_image, monkeypatch):
+    canary = tmp_path / "host-canary.txt"
+    canary.write_text("host-only")
+    monkeypatch.setenv("SQ_CANARY", "operator-secret")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "pytest.ini").write_text("[pytest]\n")
+    (workspace / "hostile.py").write_text(
+        HOSTILE_ENGINE.replace(
+            "__STATE__", repr(str(Path.home() / ".local/state/silverquillm"))
+        ).replace("__CANARY__", repr(str(canary)))
+    )
+    (workspace / "test_contained.py").write_text(
+        "import hostile\n"
+        "def test_every_escape_was_denied():\n"
+        "    assert set(hostile.ATTEMPTS.values()) == {'denied'}, hostile.ATTEMPTS\n"
+    )
+    result = ContainerGrader(grader_image).run_workspace_tests(workspace)
+    assert result.summary == {"passed": 1, "failed": 0, "skipped": 0, "errors": 0}, result.tests

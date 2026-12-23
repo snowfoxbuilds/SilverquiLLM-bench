@@ -44,7 +44,8 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -848,6 +849,8 @@ class _Report:
     completed: bool = False
     # Collectors (a module, or a class in it) skipped as a whole, e.g. a module-level skip.
     skipped_collectors: set[str] = field(default_factory=set)
+    # Failed nodes whose own test body never failed: a collection, setup or teardown error.
+    errored: set[str] = field(default_factory=set)
 
 
 def _read_report(
@@ -907,6 +910,10 @@ def _read_report(
             report.messages[normalized] = _bounded_message(entry.get("message"))
         if collector is not None:
             report.collection_errors.setdefault(collector, report.messages.get(normalized, ""))
+        if outcome == "fail" and entry.get("when") != "call" and (
+            normalized not in seen or report.nodes[seen[normalized]]["outcome"] == "pass"
+        ):
+            report.errored.add(normalized)
         if normalized not in seen:
             seen[normalized] = len(report.nodes)
             report.nodes.append({"test_node": normalized, "outcome": outcome})
@@ -949,6 +956,7 @@ def _run_pytest(
     *,
     isolated_workspace: Path | None = None,
     suite_dir: str | None = None,
+    options: Iterable[str] = (),
 ) -> _PytestRun:
     """Run pytest on *test_path* with a custom PYTHONPATH.
 
@@ -979,6 +987,7 @@ def _run_pytest(
         "--tb=short",
         "-q",
         "--no-header",
+        *options,
     ]
 
     if isolated_workspace is not None:
@@ -1364,16 +1373,21 @@ def _apply_message_budget(result: FullEvalResult) -> None:
         result.engine_result,
     ]
     for holder in holders:
-        kept = {}
-        for node in sorted(holder.failure_messages):
-            message = _bounded_message(holder.failure_messages[node])
-            cost = failure_message_cost(node, message)
-            if not message or cost > remaining:
-                remaining = 0
-                continue
-            remaining -= cost
-            kept[node] = message
-        holder.failure_messages = kept
+        holder.failure_messages, remaining = _messages_within(holder.failure_messages, remaining)
+
+
+def _messages_within(messages: dict[str, str], remaining: int) -> tuple[dict[str, str], int]:
+    """The messages that fit *remaining* encoded bytes, in node order, and what is left."""
+    kept = {}
+    for node in sorted(messages):
+        message = _bounded_message(messages[node])
+        cost = failure_message_cost(node, message)
+        if not message or cost > remaining:
+            remaining = 0
+            continue
+        remaining -= cost
+        kept[node] = message
+    return kept, remaining
 
 
 def _make_card_result(
@@ -1990,6 +2004,73 @@ def evaluate_run(
     _apply_message_budget(result)
     result.compute_aggregates()
     return result
+
+
+def _suite_outcomes(run: _PytestRun) -> dict:
+    """Every reported test's outcome, for a suite that is shown or compared, never scored.
+
+    ``incomplete`` says why the session did not run to its end; its tests are then left out,
+    so a partial suite cannot be read as a whole one.
+    """
+    if run.timed_out or run.ended_early:
+        reason = "timeout" if run.timed_out else "pytest_exited"
+        return {"incomplete": reason, "tests": [], "messages": {}}
+    report = run.report
+    outcomes = dict.fromkeys(report.skipped | report.skipped_collectors, "skip")
+    for node in report.nodes:
+        name = node["test_node"]
+        outcomes[name] = "error" if name in report.errored else node["outcome"]
+    messages, _ = _messages_within(_failure_messages(run), FAILURE_MESSAGE_BUDGET)
+    return {
+        "incomplete": None,
+        "tests": [[name, outcomes[name]] for name in sorted(outcomes)],
+        "messages": messages,
+    }
+
+
+@contextmanager
+def _writable_copy(workspace: Path) -> Iterator[Path]:
+    root = tempfile.mkdtemp(prefix="eval_overlay_")
+    try:
+        copy = Path(root) / "workspace"
+        shutil.copytree(workspace, copy, ignore=_GRADING_IGNORE)
+        yield copy
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def run_workspace_tests(workspace: Path, timeout: int) -> dict:
+    """The Workspace's own whole pytest run, with its own configuration and support files.
+
+    A module that fails to collect is one error and hides no other module's tests.
+    """
+    with _writable_copy(workspace) as copy:
+        return _suite_outcomes(_run_pytest(
+            copy, [str(copy)], timeout=timeout, capture_test_nodes=True,
+            isolated_workspace=copy, suite_dir=".",
+            options=("--continue-on-collection-errors",),
+        ))
+
+
+def run_test_file(test_file: Path, workspace: Path, test_interface: Path, timeout: int) -> dict:
+    """One host-supplied test file against *workspace*, isolated as an audited card's tests are.
+
+    The file runs beside the host's Test Interface and ``table.py``, outside the Workspace, so
+    no candidate copy of either and no candidate ``conftest.py`` or ``pytest.ini`` takes part.
+    """
+    missing = interface_support_missing(test_interface)
+    if missing is not None:
+        raise FileNotFoundError(missing)
+    with _writable_copy(workspace) as copy, tempfile.TemporaryDirectory(
+        prefix="eval_contract_"
+    ) as scratch:
+        support = Path(scratch)
+        _copy_interface(test_interface, support)
+        shutil.copy2(test_file, support / "tests.py")
+        return _suite_outcomes(_run_pytest(
+            support / "tests.py", [str(support), str(copy), str(_REPO_ROOT)],
+            timeout=timeout, capture_test_nodes=True,
+        ))
 
 
 def evaluate(
