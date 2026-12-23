@@ -275,6 +275,12 @@ def net_review_score_command(candidates, runs, each, bench_root, results_repo):
     one says why. A Review Item or Defect List that cannot be read, or a selected run
     without a readable record, stops the command and is named.
 
+    The score is (defects found + root causes named - false claims) / (listed defects +
+    root causes). `recall` and `precision` are about defects alone; `root_cause_recall` is
+    the share of the root causes that were named. A root cause behind defects of several
+    Review Items counts once, averaged over them, in the score and again within each of
+    `own_family` and `other_family`, so theirs need not add up to the whole.
+
     `provisional` is true while a claim still waits for a ruling; `pending_claims` counts them.
     On a Released benchmark no claim can be ruled on any more, so `final` is true, the score
     is never provisional, and the line has `claims_never_ruled_on` in place of
