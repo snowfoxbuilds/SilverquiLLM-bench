@@ -85,12 +85,14 @@ The baseline tells a defect the change introduced from one it inherited, which t
 | Reviewed Workspace | Baseline | Oracle | Ruling |
 | --- | --- | --- | --- |
 | Fails | Passes | Passes | Confirmed: the change introduced it |
-| Fails | Fails | Passes | Inherited: confirmed when a target-card Audited Test fails because of it, otherwise neutral |
-| Fails | Cannot tell: the scenario needs something the change added, such as a target card that is a stub in the baseline, or does not finish | Passes | Confirmed when the code shows that the change introduced it, or when it is inherited and a target-card Audited Test fails because of it; still pending while its origin is unknown |
+| Fails | Fails | Passes | Inherited: neutral |
+| Fails | Cannot tell: the scenario needs something the change added, such as a target card that is a stub in the baseline, or does not finish | Passes | Confirmed when the code shows that the change made it, neutral when it shows that the fault is inherited; still pending while its origin is unknown |
 | Passes | Any | Passes | The scenario does not show the claim: still pending, unless it tests exactly what was claimed, which refutes it |
 | Any | Any | Fails or does not finish | The scenario or the oracle is wrong: still pending |
 
-- Confirmed: it becomes a listed defect, or a neutral one when it is an inherited defect that makes no target-card Audited Test fail.
+- Confirmed: it becomes a listed defect.
+- Inherited: it becomes a neutral entry.
+  When new code of the change repeats an old fault, the part in the new code is a defect of its own and the old part a neutral one.
 - Refuted: it becomes a known false claim.
   This takes a test showing the correct behaviour or a rule showing the claim is wrong.
 - Out of scope: a claim about style, missing tests, multiplayer or hypothetical cards becomes a neutral entry, since it breaks the prompt's rules without being false; it is counted and shown.

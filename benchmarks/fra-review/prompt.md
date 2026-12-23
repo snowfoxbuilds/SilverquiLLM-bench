@@ -30,7 +30,12 @@ Report every defect that meets both rules, and give its root cause:
 
 The root cause is the fault whose fix clears the whole defect, and not only one card or symptom of it. A finding that names it earns more than one that only describes the misbehavior.
 
-A defect counts when it makes one of the listed cards misbehave, or when the change breaks a card or engine behavior that worked before. The code before the change has defects of its own. Report one only when it makes a listed card misbehave: some of those count, and the rest neither help nor hurt the review.
+Review the new change, not the code it started from. A defect counts when the change made it:
+
+- a listed card misbehaves because of what the change wrote, or because it left out something the card needs. New code that ignores a rule, or an effect the engine already has, is such a defect.
+- a card or engine behavior that worked before no longer does.
+
+The code before the change has bugs of its own. Do not report them, even where one also affects a listed card: a bug is an old one when the game could already go wrong in that way before the change, with the cards it had then. When unsure, compare with `git show HEAD~1:<path>`. Reporting an old bug earns nothing.
 
 Do not report style, naming, performance, missing tests, documentation, multiplayer games, or problems that need a card `implementation/` does not have.
 

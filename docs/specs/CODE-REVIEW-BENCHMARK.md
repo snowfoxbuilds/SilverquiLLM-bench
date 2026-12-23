@@ -17,11 +17,13 @@ The benchmark measures reviewer capability only; gaps it exposes in the Audited 
 ### What is reviewed
 
 The reviewer judges the implementer's change, presented as a pull request is: the staged fra-hard-v2 baseline as one commit and the implementation as one commit on top (grilling 2026-12-22).
-A defect counts when it makes a target card misbehave or when the change breaks an existing card.
-A Known Defect the implementer inherited counts only when a target-card Audited Test fails because of it (grilling 2026-12-23).
-A correct report of any other inherited defect is neutral, neither rewarded nor penalised, even when it shows a target card misbehaving in a way no Audited Test covers.
-That keeps the rule objective and lets an implementation that passes every target-card Audited Test be clean.
-A defect the change introduced counts whether or not an Audited Test finds it.
+A defect counts when the change made it: a target card misbehaves because of what the change wrote or left out, or an existing card no longer works.
+It counts whether or not an Audited Test finds it.
+New code that ignores a rule or an effect the engine already has is a defect of the change, however old that effect is.
+
+A defect is inherited when the game could already go wrong in that way before the change, with the cards it had then.
+It never counts, even when a target-card Audited Test fails because of it, and the prompt asks reviewers not to report it (operator, 2026-12-23, after the pilot's first two reviews reported 29 and 74 defects, many of them old ones).
+A correct report of one is neutral, neither rewarded nor penalised.
 
 ### What one defect is
 
@@ -33,7 +35,7 @@ Four rules decide what the hidden defect lists hold; the reviewer's prompt state
 - A defect is small: when it is unclear whether one fix or two would be needed, it is split.
 - A defect is independent: one that shows only after another is fixed is not listed beside it.
 
-The same root cause can lie behind defects of several Review Items, as when the implementers inherited one fault of the engine.
+The same root cause can lie behind defects of several Review Items, as when several implementers make the same mistake.
 Each of those defects counts in its own item, since each implementation really misbehaves and each review has to find it afresh, and naming the root cause itself earns one point more ([Net Review Score](#net-review-score)).
 
 The hidden list alone sets how many defects there are, whatever way a reviewer groups its findings (grilling 2026-12-22).
