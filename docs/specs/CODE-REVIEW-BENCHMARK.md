@@ -1,6 +1,6 @@
 Status: DRAFT
 
-Last updated: 2026-12-22
+Last updated: 2026-12-23
 
 # Code Review Benchmark
 
@@ -25,11 +25,16 @@ A defect the change introduced counts whether or not an Audited Test finds it.
 
 ### What one defect is
 
-Two rules decide what the hidden defect lists hold, and the reviewer's prompt states both (grilling 2026-12-22):
+Four rules decide what the hidden defect lists hold; the reviewer's prompt states the first two (grilling 2026-12-22, 2026-12-23):
 
 - One defect is one root cause: whatever a single fix would clear is one defect, however many Audited Tests it fails.
 - A defect is demonstrable: a two-player game using only cards in the Workspace goes wrong under `RULEBOOK.txt`.
   Style, missing tests, multiplayer and hypothetical cards are outside the benchmark.
+- A defect is small: when it is unclear whether one fix or two would be needed, it is split.
+- A defect is independent: one that shows only after another is fixed is not listed beside it.
+
+The same root cause can lie behind defects of several Review Items, as when the implementers inherited one fault of the engine.
+Each of those defects counts in its own item, since each implementation really misbehaves and each review has to find it afresh, and naming the root cause itself earns one point more ([Net Review Score](#net-review-score)).
 
 The hidden list alone sets how many defects there are, whatever way a reviewer groups its findings (grilling 2026-12-22).
 Several findings covering one listed defect count as that one defect, and one finding covering several listed defects counts as each of them.
@@ -111,6 +116,7 @@ Everything private is under `reviews/fra-review/` in the Results Repo:
 | `labels.json` | Findings matched with the Defect Lists by hand, which the judges are measured against |
 
 - A Review Item's id is opaque (`r01`, `p01`), so it says nothing about the implementation in a queue or a Run Record.
+- A confirmed entry gives its root cause an opaque id (`c01`), shared by the entries of other Review Items with the same cause and by none of its own (grilling 2026-12-23).
 - A Defect List entry keeps its id for good: one that is merged or split stays, naming what replaced it.
 - A judge's answer is tied to an entry's claim and not to its ruling, so a ruling never needs new judging.
 - Only answers are stored; Review Counts and scores are derived from them and the current Defect List.
@@ -128,10 +134,22 @@ They work in both directions (grilling 2026-12-22):
 | Direction | The judge is given | It answers |
 | --- | --- | --- |
 | Defect to Findings | One listed defect and all of the review's Findings | Whether the Findings report the defect |
-| Finding to Defect List | One Finding and the whole Defect List | Every entry it covers, and any separate claim in it that no entry covers |
+| Finding to Defect List | One Finding and the whole Defect List | Every entry it covers, which of their root causes it names, and any separate claim in it that no entry covers |
 
 The first direction finds the missed defects and counts each found one once, however many Findings report it; the second finds the claims that match nothing.
-A defect is reported only when fixing what the Finding describes would fix it, so "copying is broken" reports nothing.
+Reporting a defect and naming its root cause are two tests (grilling 2026-12-23):
+
+- A Finding **reports** a defect when it describes the listed misbehaviour concretely, or names its cause.
+- It **names the root cause** when fixing what it describes would clear the whole defect.
+
+| Invented defect: no source of damage checks for protection | Reports it | Names the root cause |
+| --- | --- | --- |
+| "Shock still damages a creature with protection from red, because Shock never checks for it" | Yes | No |
+| "Nothing that deals damage checks for protection" | Yes | Yes |
+| "Protection is broken" | No | No |
+
+A Finding with the right misbehaviour and a wrong explanation reports the defect, and the explanation is no False Claim; a separate claim in it is judged as any other.
+A Finding names the root cause of the entry its own claim became, so a claim with a wrong or narrower cause is reworded before it is confirmed, which has the Finding judged against the new wording.
 Where the two judges agree, their answer stands.
 Where they differ, or the two directions contradict each other, a stronger model decides; how often the directions do is a health check on the judges (grilling 2026-12-22).
 It decides about a Finding, by answering the second direction's question, and that one answer then says both which entries the Finding reports and which of its claims are separate.
@@ -141,6 +159,7 @@ An entry is reported when the answer that stands for some Finding matches it.
 About a Finding, the stronger model is asked when:
 
 - the judges match it to different entries or find a different number of separate claims in it;
+- they match it to the same entries but differ on whose root cause it names; its answer may then deny the root cause and keep the match;
 - both find a separate claim, though nothing shows that they differ: the claims are texts of their own wording, and code cannot tell whether two of them mean the same, so the disagreement statistics leave these Findings out;
 - the judges asked about a defect both say that this Finding reports it, or both that it does not, and the judges asked about the Finding say otherwise, which is a contradiction of the two directions;
 - only one of the judges asked about a defect names this Finding, and they agree on no other that reports it.
@@ -161,7 +180,8 @@ The judges run on the same subscription logins as other runs (grilling 2026-12-2
 Their answers are kept beside the Run Record as Regrades are, and the Findings in the record never change.
 
 About 100 hand-labelled Findings from the pilot check the judges, which must be at least 95% accurate where they agree; otherwise stronger judges replace them.
-A label names every entry the Finding reports and says whether it also claims something no entry covers, so a claim that both judges leave out counts against them.
+A label names every entry the Finding reports and those whose root cause it names, and says whether it also claims something no entry covers, so a claim that both judges leave out counts against them.
+Naming root causes is the finer call, so its accuracy is measured apart, against the same 95%, over the matches where the judges agree on it.
 Findings in which both state a separate claim are counted apart and are no part of the accuracy, since nothing shows whether the two mean the same claim; with no other labelled Finding there is no result.
 After an entry is split, only a person can say which part a Finding reports, so a label naming it must be made again.
 
@@ -213,22 +233,25 @@ What each event does to an entry (grilling 2026-12-22):
 ### Net Review Score
 
 ```
-Net Review Score = (Defects Found − False Claims) / listed defects
+Net Review Score = (Defects Found + Root Causes Named − False Claims) / (listed defects + root causes)
 ```
 
 The score is the aggregate over the Review Set (grilling 2026-12-22).
-Each Review Item's counts are averaged over the candidate's reviews of it, then summed over the ten.
-A single review has only Review Counts, its defects found and missed, False Claims and pending claims, because a clean Review Item has no defects to divide by.
+Defects Found and False Claims are averaged over the candidate's reviews of each Review Item, then summed over the ten.
+Root Causes Named is averaged for each distinct cause instead: the share of the item's reviews that name it, averaged over the scored items that have it, then summed over the causes (grilling 2026-12-23).
+A single review has only Review Counts, its defects found and missed, root causes named, False Claims and pending claims, because a clean Review Item has no defects to divide by.
 
 | Count | Meaning |
 | --- | --- |
 | Defects Found | Distinct listed defects a review reports |
+| Root Causes Named | Distinct root causes of listed defects that a review names |
 | False Claims | Distinct refuted claims a review makes; repeating one costs once |
 
 - Reporting nothing scores 0, a perfect review scores 1, and there is no floor.
-- All defects weigh the same.
+- All defects weigh the same, and each distinct root cause behind them adds one point, so a cause behind defects of n Review Items is worth n + 1 (grilling 2026-12-23).
+  With one cause behind defects of two items, both always found and no False Claims, naming the cause in every review scores (2 + 1) / 3 = 1, and only in the reviews of one item (2 + ½) / 3 = 5/6, however many reviews each item has.
 - Recall and precision are shown beside it; a candidate that made no judged claim has no precision.
-- Pending claims are left out but counted, and a score with any is provisional.
+- Pending claims are left out but counted, and make a score provisional until the benchmark is Released; then none can be adjudicated any more, so the score is final and shows their number (grilling 2026-12-23).
 - Results also show each reviewer on implementations from its own model family and from the other.
 
 `silverquillm net-review-score` derives the score when asked, from the Run Records, the judges' answers and the current Defect Lists; it is never stored.
@@ -254,7 +277,7 @@ The pilot runs in this order (grilling 2026-12-22):
 3. Adjudicate every claim they raise.
 4. Publish once neither has a pending claim.
 
-Later candidates may be published as provisional while their new claims are pending.
+Until release, later candidates may be published as provisional while their new claims are pending.
 
 ### Benchmark Tiers
 
@@ -266,8 +289,8 @@ Later candidates may be published as provisional while their new claims are pend
 
 A claim first made after release is never adjudicated, so the benchmark is released only once new candidates stop raising new claims.
 Such a claim leaves the list and the number of listed defects as they are.
-If two later reviews both make it, each has it pending and a provisional score, however often either is read again.
-A review that makes it in two Findings has two pending claims: only a judge could tell that they are one, and neither the score nor its being provisional depends on the number.
+If two later reviews both make it, each shows it as never ruled on, however often either is read again.
+A review that makes it in two Findings shows two such claims: only a judge could tell that they are one, and the score does not depend on the number.
 The Results Repo's own check enforces the tier over what it holds (grilling 2026-12-22).
 
 ## Relevant ADRs
