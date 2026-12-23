@@ -95,7 +95,8 @@ class Resolution:
     separate claims in, settled by the decider."""
     disputed_causes: tuple[int, ...] = ()
     """Findings the two judges matched to the same entries, but of which they named different
-    root causes, settled by the decider. No dispute about the entries."""
+    root causes, settled by the decider. No dispute about the entries. Findings of which both
+    state separate claims are not among them, nor in ``compared_causes``."""
     compared_causes: int = 0
     """Findings they matched to the same entries, one or more, so that such a dispute was
     possible."""
@@ -319,8 +320,9 @@ def _settle_findings(
         first, second = (current[question]["value"] for question in asked)
         decider = Question("finding", index, DECIDER)
         settled.alone[index] = current[asked[0]]
-        settled.compared_causes += bool(first["entries"]) and first["entries"] == second["entries"]
-        other_causes = first["entries"] == second["entries"] and first["causes"] != second["causes"]
+        same = first["entries"] == second["entries"] and not both_claim_apart(first, second)
+        settled.compared_causes += same and bool(first["entries"])
+        other_causes = same and first["causes"] != second["causes"]
         if other_causes:
             settled.disputed_causes.append(index)
         if not same_answer(first, second):
@@ -338,6 +340,12 @@ def _settle_findings(
         else:
             del settled.alone[index]
             settled.missing.append(decider)
+
+
+def both_claim_apart(first: dict, second: dict) -> bool:
+    """Whether each judge states a separate claim. Nothing here can show whether the two mean
+    the same, so such a Finding is in no figure about accuracy or about root causes."""
+    return bool(first["uncovered"] and second["uncovered"])
 
 
 def same_answer(first: dict, second: dict) -> bool:
