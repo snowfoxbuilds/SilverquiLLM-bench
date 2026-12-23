@@ -27,7 +27,7 @@ from silverquillm.review.score import (
 
 from .review_fixtures import as_review
 from .test_monitor import DEFINITION, IDENTITY, valid_record
-from .test_review_judging import Repo, entry, finding
+from .test_review_judging import RULING, Repo, entry, finding
 
 
 def sha(text: str) -> str:
@@ -237,21 +237,24 @@ def test_counts_follow_the_current_ruling_and_skip_tombstones():
 
 def test_judge_health_is_over_what_could_have_gone_wrong():
     review = Review("run", "h", "r01", [finding("a"), finding("b"), finding("c")])
-    # Four entries looked at: the judges differed on one, and one of the other three
-    # contradicts the Findings. One Finding is disputed, one cannot be compared.
+    # Five entries, one of them the review's own claim. Of the other four the judges differed
+    # on one, and one of the two that both directions were asked about is contradicted. One
+    # Finding is disputed, one cannot be compared.
+    defects = DefectList("r01", [entry(f"d0{n}", "abcde"[n - 1]) for n in range(1, 6)])
     resolution = Resolution(
-        reported={"d01": (0,)},
+        reported={"d01": (0,), "d05": (1,)},
+        opened={1: ("d05",)},
         disputed_defects=("d01",),
         conflicts=("d02",),
-        compared=3,
+        compared=2,
         disputed_findings=(0,),
         uncompared_findings=(1,),
     )
-    silent = Review("run", "h", "r01", []), Resolution(reported={})
-    assert judge_health([(review, resolution), silent]) == {
+    silent = Review("run", "h", "r01", []), Resolution(reported={}), defects
+    assert judge_health([(review, resolution, defects), silent]) == {
         "defect_to_findings": {"disputed": 1, "compared": 4, "rate": 0.25},
         "finding_to_list": {"disputed": 1, "compared": 2, "rate": 0.5, "uncompared": 1},
-        "direction_conflicts": {"conflicts": 1, "compared": 3, "rate": 1 / 3},
+        "direction_conflicts": {"conflicts": 1, "compared": 2, "rate": 0.5},
     }
     assert judge_health([silent])["direction_conflicts"]["rate"] is None
 
@@ -400,6 +403,27 @@ def test_merging_two_entries_counts_their_defect_once(repo):
     assert (row["listed_defects"], row["defects_found"], row["score"]) == (1, 1.0, 1.0)
 
 
+def test_a_claim_merged_into_a_confirmed_defect_is_found_once(repo):
+    # The judges take the second Finding for a separate claim, and the operator then rules
+    # that it is the same defect.
+    repo.record("one-r01", "r01", finding("a"), finding("new"))
+    repo.record("one-r02", "r02")
+    repo.judge()
+    assert (repo.score()[0]["defects_found"], repo.score()[0]["pending_claims"]) == (1.0, 1.0)
+
+    def merge(entries):
+        opened = entries["d02"]
+        entries["d02"] = {**opened, "status": "merged", "into": ["d01"], "ruling": RULING}
+
+    repo.edit(merge)
+    repo.judge()
+    row = repo.score()[0]
+    assert (row["listed_defects"], row["defects_found"], row["score"]) == (1, 1.0, 1.0)
+    assert (row["pending_claims"], row["provisional"]) == (0.0, False)
+    # The entry stands for the review's own claim, so no judge could differ on it.
+    assert row["judging"]["defect_to_findings"]["compared"] == 0
+
+
 def test_runs_left_out_are_named_with_the_reason(repo):
     repo.record("one-r01", "r01", finding("a"))
     repo.record("one-r02", "r02")
@@ -466,30 +490,99 @@ def test_a_misplaced_or_damaged_item_file_stops_with_its_path(whole, name, damag
         score_reviews(whole.root, "Beta")
 
 
-def test_an_unreadable_manifest_stops_a_selection_that_includes_it(whole):
+def spoil(path, damage):
+    """Lose or damage a manifest in one way, and return how to put it back."""
+    content = path.read_text()
+    path.unlink()
+    if damage == "directory":
+        path.mkdir()
+    elif damage == "link":
+        path.with_name("elsewhere.json").write_text(content)
+        path.symlink_to("elsewhere.json")
+    elif damage != "missing":
+        path.write_text(content[:40] if damage == "cut" else damage)
+
+    def restore():
+        path.rmdir() if damage == "directory" else path.unlink(missing_ok=True)
+        path.write_text(content)
+
+    return restore
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["missing", "directory", "link", "cut", "[]", "{}", '{"benchmark": null}', '{"benchmark": ""}'],
+)
+def test_a_lost_manifest_stops_a_selection_that_includes_it(whole, damage):
     repeat = whole.record("again-r01", "r01")
     whole.judge()
     before = whole.score()
     assert before[0]["score"] == 0.5
-    path = whole.root / "results" / repeat / "again-r01" / "manifest.json"
-    content = path.read_text()
-    for damaged in (content[:40], "[]", "{}", '{"benchmark": null}'):
-        path.write_text(damaged)
-        with pytest.raises(KarnError, match="manifest_unreadable:.*again-r01/manifest.json"):
-            score_reviews(whole.root, "Beta")
-        with pytest.raises(KarnError, match="manifest_unreadable"):
-            whole.judge()
-        assert score_reviews(whole.root, "Beta", runs=["one-"])[0]["score"] == 1.0
-    path.write_text(content)
-    # A readable record of another benchmark is none of this command's business.
-    write_record(whole.root, valid_record("elsewhere"))
+    restore = spoil(whole.root / "results" / repeat / "again-r01" / "manifest.json", damage)
+    with pytest.raises(KarnError, match="manifest_unreadable:.*again-r01/manifest.json"):
+        score_reviews(whole.root, "Beta")
+    with pytest.raises(KarnError, match="manifest_unreadable"):
+        whole.judge()
+    assert score_reviews(whole.root, "Beta", runs=["one-"])[0]["score"] == 1.0
+    restore()
     assert whole.score() == before
+
+
+def test_what_is_no_run_or_no_review_is_passed_over(whole):
+    before = whole.score()
+    write_record(whole.root, valid_record("elsewhere"))
+    candidate = whole.root / "results" / before[0]["candidate_hash"]
+    for name in ("candidate", ".record-in-flight"):
+        (candidate / name).mkdir()
+    (whole.root / "results" / ".staging" / "run").mkdir(parents=True)
+    (candidate / "note.txt").write_text("not a run")
+    assert whole.score() == before
+
+
+@pytest.mark.parametrize("budget", [[], None, 0, True, "600"])
+def test_a_review_left_out_still_needs_a_budget_to_be_listed_under(repo, budget):
+    candidate = repo.record("pilot", "r01")
+    exclude(repo.root, "pilot", reason="pilot", note="A trial.", excluded_by="operator")
+    path = repo.root / "results" / candidate / "pilot" / "manifest.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "budget_seconds": budget}))
+    with pytest.raises(
+        KarnError, match="manifest_unreadable:.*pilot/manifest.json: budget_seconds"
+    ):
+        score_reviews(repo.root, "Beta")
+
+
+@pytest.mark.parametrize("question", ["defect", "finding"])
+def test_judgments_naming_a_finding_the_review_lacks_cost_only_that_candidate(repo, question):
+    candidate = repo.record("one-r01", "r01", finding("a"))
+    repo.record("one-r02", "r02")
+    other = repo.record("two-r01", "r01", finding("a"), model="gpt-tester-2")
+    repo.record("two-r02", "r02", model="gpt-tester-2")
+    repo.judge()
+    before = repo.score()
+    path = repo.layout.judgment(candidate, "one-r01")
+    content = path.read_text()
+    document = json.loads(content)
+    answer = next(a for a in document["answers"] if a["question"] == question)
+    if question == "finding":
+        answer["subject"] = 1
+    else:
+        answer["value"]["findings"] = [1]
+    path.write_text(json.dumps(document))
+    rows = {row["candidate_hash"]: row for row in repo.score()}
+    assert rows[candidate]["problems"] == {
+        "reviews_not_fully_judged": [
+            "one-r01: unusable judgments: names a finding the review does not have"
+        ]
+    }
+    assert rows[other]["score"] == 1.0
+    path.write_text(content)
+    assert repo.score() == before
 
 
 @pytest.mark.parametrize("name", ["workspace_digest", "prompt_digest"])
 @pytest.mark.parametrize("value", ["absent", None, "None", "sha256:short"])
 def test_a_counted_review_must_name_what_it_was_given(whole, name, value):
-    def spoil(run_id):
+    def drop(run_id):
         (path,) = (whole.root / "results").glob(f"*/{run_id}/manifest.json")
         manifest = json.loads(path.read_text())
         given = manifest["run_metadata"]["benchmark_input"]
@@ -497,10 +590,10 @@ def test_a_counted_review_must_name_what_it_was_given(whole, name, value):
         path.write_text(json.dumps(manifest))
 
     whole.record("one-p01", "p01")
-    spoil("one-p01")
+    drop("one-p01")
     assert whole.score()[0]["available"] is True
     # A silent review, which needs no judging, must name them too.
-    spoil("one-r07")
+    drop("one-r07")
     row = whole.score()[0]
     assert row["problems"] == {"reviews_without_digest": [f"one-r07: {name}"]}
     assert "None" not in json.dumps(row["comparable"])

@@ -224,7 +224,7 @@ There is no score, and the line says why, because a number over part of the Revi
 - a review's record does not name the Workspace and prompt it was given;
 - an item's reviews were given different Workspaces, or the candidate's reviews were given different prompts.
 
-A Review Item or Defect List that cannot be read or names another item, or a selected Run Record that cannot be read, stops the command and is named: passing over it would change a score unnoticed.
+A Review Item or Defect List that cannot be read or names another item, or a selected run without a readable Run Record, stops the command and is named: passing over it would change a score unnoticed.
 A candidate with unequal numbers of reviews per item is still scored, and flagged.
 Excluded runs, failed or interrupted runs, and runs without valid Findings are left out and listed.
 

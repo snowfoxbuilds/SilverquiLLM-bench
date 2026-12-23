@@ -141,18 +141,20 @@ def _rate(part: int, whole: int) -> float | None:
     return part / whole if whole else None
 
 
-def judge_health(judged: Iterable[tuple[Review, Resolution]]) -> dict:
+def judge_health(judged: Iterable[tuple[Review, Resolution, DefectList]]) -> dict:
     """How often the two judges differed, and how often the two directions contradict.
 
-    Each rate is over the cases that could have gone wrong: an entry that a review's own claim
-    became is not among them. Findings on which both judges stated separate claims are counted
-    apart, since nothing tells whether those claims are the same.
+    Each rate is over the cases that could have gone wrong: an entry that stands for a review's
+    own claim is not among them. Findings on which both judges stated separate claims are
+    counted apart, since nothing tells whether those claims are the same, and the directions
+    are compared only where a Finding was asked about an entry as it reads now.
     """
     totals: Counter = Counter()
-    for review, resolution in judged:
-        disputed, uncompared = resolution.disputed_defects, resolution.uncompared_findings
-        totals["disputed_defects"] += len(disputed)
-        totals["defects"] += len(disputed) + resolution.compared
+    for review, resolution, defects in judged:
+        uncompared = resolution.uncompared_findings
+        own = {entry_id for entries in resolution.opened.values() for entry_id in entries}
+        totals["disputed_defects"] += len(resolution.disputed_defects)
+        totals["defects"] += len(defects.listed.keys() - own) if review.findings else 0
         totals["disputed_findings"] += len(resolution.disputed_findings)
         totals["uncompared_findings"] += len(uncompared)
         totals["findings"] += len(review.findings) - len(uncompared)
@@ -234,7 +236,7 @@ def net_review_score(
         counts = [review_counts(outcome, defects) for _, outcome in by_item[item.id]]
         total.add(defects, counts)
         (own if item.implementer_family == family else other).add(defects, counts)
-        judged += by_item[item.id]
+        judged += [(review, outcome, defects) for review, outcome in by_item[item.id]]
     repeats = {item.id: len(by_item[item.id]) for item in scored}
     known = family != UNKNOWN_FAMILY
     return {
@@ -298,12 +300,6 @@ def _load(layout: Layout) -> tuple[dict[str, ReviewItem], dict[str, DefectList]]
     return items, {i: read(read_item_defects, layout.defects(i), i) for i in present}
 
 
-def _in_order(key: tuple[str, object]) -> tuple:
-    # The manifest of a run left out was not validated, so its budget may be anything.
-    candidate_hash, budget = key
-    return candidate_hash, budget if type(budget) is int else -1, str(budget)
-
-
 def _refuse_unmatched(prefixes, names: Iterable[str]) -> None:
     names = list(names)
     for prefix in prefixes:
@@ -346,7 +342,7 @@ def score_reviews(
         "tier": tier,
     }
     rows = []
-    for key in sorted(groups.keys() | dropped.keys(), key=_in_order):
+    for key in sorted(groups.keys() | dropped.keys()):
         candidate_hash, budget = key
         group = groups.get(key, [])
         about = {"candidate_hash": candidate_hash, "budget_seconds": budget}
