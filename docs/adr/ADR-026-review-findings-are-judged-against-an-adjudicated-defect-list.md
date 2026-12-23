@@ -13,7 +13,9 @@ The failing Audited Tests of a reviewed implementation prove some of its defects
 A review is scored against its Review Item's Defect List, which holds confirmed defects, neutral defects and known false claims.
 Two inexpensive models from different families match Findings with the list, in both directions, and a stronger model settles their differences.
 The judges only match; they never decide whether an unlisted claim is true.
-A claim matching no entry is pending until it is adjudicated: a reproduction is run against the reviewed Workspace and the Test Oracle Workspace, and the operator approves the ruling, which then joins the list and re-scores every review.
+A claim matching no entry is pending until it is adjudicated: a reproduction is run against the reviewed Workspace, its baseline and the Test Oracle Workspace, and the operator approves the ruling, which then joins the list and re-scores every review.
+The baseline run tells a defect the change introduced from an inherited one.
+Once the lists are locked by release, such a claim stays pending with the review that made it and never enters the list.
 
 ## Consequences
 

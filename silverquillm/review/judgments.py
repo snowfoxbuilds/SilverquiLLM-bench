@@ -29,6 +29,7 @@ from .documents import (
     write_document,
 )
 from .findings import MAX_FINDINGS
+from .items import FAMILIES
 from .layout import ITEM_ID
 
 ROLES = ("first", "second", "decider")
@@ -165,12 +166,14 @@ class Judge:
     construct: str
     candidate_hash: str
     model: str
+    family: str
 
     def to_dict(self) -> dict:
         return {
             "construct": self.construct,
             "candidate_hash": self.candidate_hash,
             "model": self.model,
+            "family": self.family,
         }
 
 
@@ -188,17 +191,24 @@ class Judges:
 
 
 def _judge(value: object, where: str) -> Judge:
-    judge = fields(value, where, {"construct", "candidate_hash", "model"})
+    judge = fields(value, where, {"construct", "candidate_hash", "model", "family"})
     return Judge(
         construct=text(judge["construct"], where + ".construct", limit=200),
         candidate_hash=matching(judge["candidate_hash"], where + ".candidate_hash", CANDIDATE_HASH),
         model=text(judge["model"], where + ".model", limit=200),
+        family=one_of(judge["family"], where + ".family", FAMILIES),
     )
 
 
 def judges_from_document(document: dict) -> Judges:
-    judges = fields(document["judges"], "judges", ROLES)
-    return Judges(**{role: _judge(judges[role], "judges." + role) for role in ROLES})
+    rows_by_role = fields(document["judges"], "judges", ROLES)
+    judges = Judges(**{role: _judge(rows_by_role[role], "judges." + role) for role in ROLES})
+    # Agreement means something only between judges that do not share their blind spots.
+    if judges.first.family == judges.second.family:
+        refuse("judges", "first and second must be of different model families")
+    if judges.first.candidate_hash == judges.second.candidate_hash:
+        refuse("judges", "first and second must be different candidates")
+    return judges
 
 
 def read_judges(path: Path) -> Judges:

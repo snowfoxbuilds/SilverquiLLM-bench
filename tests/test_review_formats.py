@@ -8,14 +8,16 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
 from silverquillm.cli import main
-from silverquillm.karn.definition import canonical
-from silverquillm.karn.records import KarnRunRecord, write_record
+from silverquillm.karn.records import write_record
+from silverquillm.karn.workspace_archive import archive_dir, archive_run, content_digest
+from silverquillm.review import documents
 from silverquillm.review.check import check_reviews
 from silverquillm.review.defects import (
     defects_from_document,
@@ -51,11 +53,10 @@ from silverquillm.review.judgments import (
 )
 from silverquillm.review.layout import Layout
 
-from .test_monitor import valid_record
+from .test_monitor import CANDIDATE_HASH as SOURCE
+from .test_monitor import IDENTITY, OTHER_HASH, OTHER_IDENTITY, valid_record
 
 SHA = "sha256:" + "a" * 64
-SOURCE = "b" * 64
-TREE = "c" * 40
 FINDING = {
     "cards": ["Paper Golem"],
     "file": "cards/xyz/xyz_1/card_impl.py",
@@ -225,7 +226,31 @@ def test_items_and_test_results_round_trip(tmp_path):
     results = PytestResults(SHA, suite("pass", "fail"), suite("pass", "pass", "error", "skip"))
     write_test_results(tmp_path / "results.json", results)
     assert read_test_results(tmp_path / "results.json") == results
-    assert (tmp_path / "item.json").stat().st_mode & 0o777 == 0o644
+
+
+def test_a_private_file_is_readable_by_its_owner_alone(tmp_path):
+    path = tmp_path / "defects.json"
+    write_defects(path, defect_list())
+    assert path.stat().st_mode & 0o777 == 0o600
+    path.chmod(0o644)
+    write_defects(path, defect_list(entry("d01")))
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_nothing_is_written_that_could_not_be_read_back(tmp_path, monkeypatch):
+    path = tmp_path / "defects.json"
+    longer = entry("d01")
+    longer["claim"]["cause"] = "é" * 100
+    write_defects(path, defect_list(longer))
+    size = path.stat().st_size
+    monkeypatch.setattr(documents, "MAX_FILE_BYTES", size)
+    write_defects(path, defect_list(longer))
+    assert read_defects(path).version == defect_list(longer).version
+    kept = path.read_bytes()
+    longer["claim"]["cause"] = "é" * 100 + "x"
+    with pytest.raises(ReviewFormatError, match="larger than"):
+        write_defects(path, defect_list(longer))
+    assert path.read_bytes() == kept and [p.name for p in tmp_path.iterdir()] == [path.name]
 
 
 @pytest.mark.parametrize(
@@ -309,7 +334,7 @@ def test_replaced_entries_stay_and_lead_to_the_active_ones(tmp_path):
         [entry("d01", "false", evidence=[{"kind": "audit", "value": "looks fine"}])],
         [entry("d01", "false", in_test_results=False)],
         [entry("d01", "neutral", neutral_reason="style")],
-        [entry("d01", origin={"kind": "finding", "run_id": "review-1"})],
+        [entry("d01", origin={"kind": "finding", "run_id": "review-1", "finding": 0})],
         [entry("d01", ruling={**RULING, "date": "22 December"})],
         [{**entry("d01"), "status": "open"}],
         ["d01"],
@@ -359,6 +384,28 @@ def test_an_inconsistent_answer_is_refused(bad):
         judgments_from_document(judgment_document(bad))
 
 
+@pytest.mark.parametrize(
+    "second",
+    [
+        Judge("judge-a", "1" * 64, "model-a", "claude"),
+        Judge("judge-d", "4" * 64, "model-d", "claude"),
+        Judge("judge-a", "1" * 64, "model-a", "gpt"),
+        Judge("judge-e", "5" * 64, "model-e", "llama"),
+    ],
+)
+def test_the_two_judges_are_independent(tmp_path, second):
+    path = tmp_path / "judges.json"
+    write_judges(path, JUDGES)
+    assert read_judges(path) == JUDGES
+    dependent = Judges(JUDGES.first, second, JUDGES.decider)
+    with pytest.raises(ReviewFormatError):
+        write_judges(path, dependent)
+    assert read_judges(path) == JUDGES
+    path.write_text(json.dumps(dependent.to_document()))
+    with pytest.raises(ReviewFormatError):
+        read_judges(path)
+
+
 def test_a_judge_answers_a_question_once():
     once = answer("defect", "d01", {"reported": False, "findings": []})
     with pytest.raises(ReviewFormatError, match="twice"):
@@ -368,57 +415,79 @@ def test_a_judge_answers_a_question_once():
 # --- The check ------------------------------------------------------------------------------
 
 
-@pytest.fixture
-def results_repo(tmp_path) -> Path:
-    """A Results Repo with one complete Review Item and one judged review of it."""
-    archive = tmp_path / "workspaces" / SOURCE / "run-1"
-    archive.mkdir(parents=True)
-    (archive / "workspace.json").write_bytes(
-        canonical(
-            {
-                "format_version": 1,
-                "run_id": "run-1",
-                "candidate_hash": SOURCE,
-                "baseline": {"tree": TREE},
-                "graded": {"tree": TREE, "content_digest": SHA},
-                "patch": {"sha256": SHA},
-            }
-        )
-    )
-    (tmp_path / "baselines").mkdir()
-    (tmp_path / "baselines" / f"{TREE}.bundle").write_bytes(b"bundle")
-    review = valid_record("review-1")
-    manifest = {**review.manifest, "benchmark": "fra-review"}
-    manifest["run_metadata"]["review"] = {
-        "item": "r01",
+def archived_source(repo: Path, run_id: str, *, base="base", status="completed", **manifest):
+    """A recorded run whose Workspace is archived as a run archives one."""
+    run_dir = repo.parent / "runs" / run_id
+    for name, text in (("snapshots/00000", base), ("workspace_final", base + " and more")):
+        (run_dir / name / "engine").mkdir(parents=True)
+        (run_dir / name / "engine" / "core.py").write_text(text)
+    baseline, final = (run_dir / name for name in ("snapshots/00000", "workspace_final"))
+    record = valid_record(run_id)
+    record.manifest.update(manifest)
+    metadata = record.run_metadata
+    metadata["benchmark_input"] = {"workspace_digest": content_digest(baseline)}
+    metadata["execution"]["status"] = status
+    metadata["grading_source"] = {
+        "selected": "workspace_final",
+        "final": {"path": "workspace_final", "digest": content_digest(final)},
+        "snapshots": [
+            {"path": "snapshots/00000", "kind": "baseline", "retained": True, "errors": []}
+        ],
+    }
+    write_record(repo, record)
+    archive_run(repo, record, run_dir)
+
+
+def recorded_review(repo: Path, run_id="review-1", *, item="r01", identity=IDENTITY) -> None:
+    review = valid_record(run_id, identity=identity)
+    review.manifest["benchmark"] = "fra-review"
+    review.run_metadata["review"] = {
+        "item": item,
         "findings_status": "valid",
         "findings_problem": None,
         "findings": [FINDING],
         "findings_digest": findings_digest([FINDING]),
     }
-    record = KarnRunRecord(manifest, review.scores)
-    write_record(tmp_path, record)
+    write_record(repo, review)
 
-    layout = Layout(tmp_path)
+
+JUDGES = Judges(
+    Judge("judge-a", "1" * 64, "model-a", "claude"),
+    Judge("judge-b", "2" * 64, "model-b", "gpt"),
+    Judge("judge-c", "3" * 64, "model-c", "claude"),
+)
+
+
+@pytest.fixture(scope="module")
+def results_repo_template(tmp_path_factory) -> Path:
+    """A Results Repo with one complete Review Item and one judged review of it."""
+    repo = tmp_path_factory.mktemp("review") / "repo"
+    repo.mkdir()
+    archived_source(repo, "run-1", benchmark="fra-hard-v2")
+    recorded_review(repo)
+    layout = Layout(repo)
     write_item(layout.item("r01"), ReviewItem("r01", "scored", SOURCE, "run-1", "claude"))
     write_test_results(layout.test_results("r01"), PytestResults(SHA, suite("pass"), suite("fail")))
-    found = {"kind": "finding", "run_id": "review-1", "finding": 0}
+    found = {"kind": "finding", "candidate_hash": SOURCE, "run_id": "review-1", "finding": 0}
     write_defects(
         layout.defects("r01"), defect_list(entry("d01"), entry("d02", "pending", origin=found))
     )
-    judge = Judge("judge-a", SOURCE, "model-a")
-    write_judges(layout.judges, Judges(judge, judge, judge))
+    write_judges(layout.judges, JUDGES)
     write_judgments(
-        layout.judgment(record.candidate.hash, "review-1"),
+        layout.judgment(SOURCE, "review-1"),
         judgments_from_document(
             judgment_document(
                 answer("defect", "d01", {"reported": True, "findings": [0]}),
-                candidate_hash=record.candidate.hash,
                 findings_digest=findings_digest([FINDING]),
             )
         ),
     )
-    return tmp_path
+    return repo
+
+
+@pytest.fixture
+def results_repo(results_repo_template, tmp_path) -> Path:
+    return shutil.copytree(results_repo_template, tmp_path / "repo")
 
 
 def check(repo: Path):
@@ -432,7 +501,7 @@ def edit(path: Path, change) -> None:
 
 
 def test_a_consistent_repository_passes(results_repo):
-    assert read_judges(Layout(results_repo).judges).decider.model == "model-a"
+    assert read_judges(Layout(results_repo).judges).decider.model == "model-c"
     result = check(results_repo)
     assert result.exit_code == 0, result.output
     assert "1 review items, 1 judged reviews, 0 problems" in result.output
@@ -450,6 +519,43 @@ def test_a_repository_without_the_benchmark_is_refused(tmp_path):
     assert result.exit_code == 1 and "no reviews/fra-review" in result.output
 
 
+def test_an_absent_directory_is_no_problem(results_repo):
+    shutil.rmtree(Layout(results_repo).items)
+    shutil.rmtree(Layout(results_repo).judgments)
+    assert check(results_repo).exit_code == 0
+
+
+def test_a_finding_is_looked_up_in_the_record_its_origin_names(results_repo):
+    recorded_review(results_repo, item="r09", identity=OTHER_IDENTITY)
+    assert check_reviews(results_repo).problems == []
+    shutil.rmtree(results_repo / "results" / SOURCE / "review-1")
+    problems = check_reviews(results_repo).problems
+    assert any("d02 comes from review-1, which is no recorded" in p.message for p in problems)
+
+
+def test_every_item_is_rebuilt_from_its_own_archive(results_repo):
+    _another_item(results_repo)
+    assert check_reviews(results_repo).problems == []
+    (_archive(results_repo, "run-2") / "workspace.patch").unlink()
+    assert [p.path for p in check_reviews(results_repo).problems] == [
+        "reviews/fra-review/items/r02/item.json"
+    ]
+
+
+def _archive(repo: Path, run_id: str = "run-1") -> Path:
+    return archive_dir(repo, SOURCE, run_id)
+
+
+def _another_item(repo: Path, **source) -> None:
+    archived_source(repo, "run-2", **{"benchmark": "fra-hard-v2", **source})
+    write_item(Layout(repo).item("r02"), ReviewItem("r02", "scored", SOURCE, "run-2", "gpt"))
+
+
+def _replaced_by_a_file(directory: Path) -> None:
+    shutil.rmtree(directory)
+    directory.write_text("")
+
+
 def _judgment(repo: Path) -> Path:
     return next(Layout(repo).judgments.glob("*/*.json"))
 
@@ -463,14 +569,61 @@ def _judgment(repo: Path) -> Path:
             "names r02",
         ),
         (
-            lambda r: (r / "workspaces" / SOURCE / "run-1" / "workspace.json").unlink(),
+            lambda r: (_archive(r) / "workspace.json").unlink(),
             "items/r01/item.json",
             "no readable Workspace Archive",
         ),
         (
-            lambda r: (r / "baselines" / f"{TREE}.bundle").unlink(),
+            lambda r: shutil.rmtree(r / "results" / SOURCE / "run-1"),
             "items/r01/item.json",
-            "baseline",
+            "no readable Run Record",
+        ),
+        (
+            lambda r: (_archive(r) / "workspace.patch").unlink(),
+            "items/r01/item.json",
+            "cannot be rebuilt",
+        ),
+        (
+            lambda r: (_archive(r) / "workspace.patch").write_bytes(b"damaged"),
+            "items/r01/item.json",
+            "cannot be rebuilt: workspace_patch_digest_mismatch",
+        ),
+        (
+            lambda r: next((r / "baselines").iterdir()).write_bytes(b"bundle"),
+            "items/r01/item.json",
+            "cannot be rebuilt",
+        ),
+        (
+            lambda r: edit(
+                _archive(r) / "workspace.json", lambda d: d["baseline"].update(content_digest=SHA)
+            ),
+            "items/r01/item.json",
+            "did not start from its archive's baseline",
+        ),
+        (
+            lambda r: _another_item(r, benchmark="hob-medium"),
+            "items/r02/item.json",
+            "not a fra-hard-v2 run",
+        ),
+        (
+            lambda r: _another_item(r, status="deadline"),
+            "items/r02/item.json",
+            "did not complete",
+        ),
+        (
+            lambda r: _another_item(r, base="other"),
+            "items/r02/item.json",
+            "not the other Review Items'",
+        ),
+        (
+            lambda r: _replaced_by_a_file(Layout(r).items),
+            "fra-review/items",
+            "must be a directory",
+        ),
+        (
+            lambda r: _replaced_by_a_file(Layout(r).judgments),
+            "fra-review/judgments",
+            "must be a directory",
         ),
         (
             lambda r: write_item(
@@ -503,7 +656,8 @@ def _judgment(repo: Path) -> Path:
         ),
         (
             lambda r: edit(
-                Layout(r).defects("r01"), lambda d: d["entries"][1]["origin"].update(run_id="gone")
+                Layout(r).defects("r01"),
+                lambda d: d["entries"][1]["origin"].update(candidate_hash=OTHER_HASH),
             ),
             "items/r01/defects.json",
             "no recorded review",

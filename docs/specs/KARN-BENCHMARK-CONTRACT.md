@@ -65,7 +65,8 @@ The bench does not create a production issue claim or acquire authority to publi
 
 ### Implementation-only runs
 
-A Benchmark Run in the new integration asks the candidate to implement the benchmark's problem set in its Workspace (grilling 2026-09-26).
+The code review benchmark is the one exception: its runs ask for a review of a finished implementation and never for code ([Code Review Benchmark](CODE-REVIEW-BENCHMARK.md)).
+Every other Benchmark Run in the new integration asks the candidate to implement the benchmark's problem set in its Workspace (grilling 2026-09-26).
 The candidate need not produce a PR title, PR description, Decisions Section, commit message, or structured Implementer proposal.
 Missing PR metadata is not a contract failure.
 The bench imposes no production test, documentation, or lint workflow gate before accepting the implementation for evaluation.

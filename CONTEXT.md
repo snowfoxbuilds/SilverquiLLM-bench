@@ -270,6 +270,7 @@ _Avoid_: "login schedule", "slot schedule", "reservations"
 **Defect List**
 
 The hidden record of what is wrong with one Review Item: its confirmed defects, neutral entries that neither earn nor cost, false claims, and claims still pending Adjudication (grilling 2026-12-22).
+A claim first made after release never joins it and stays pending with its review.
 It alone sets how many defects there are, one per root cause.
 
 _Avoid_: "answer key", "rubric", Known Defects (those belong to a benchmark's baseline, not to an implementation)

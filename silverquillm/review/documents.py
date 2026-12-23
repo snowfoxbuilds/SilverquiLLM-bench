@@ -139,10 +139,14 @@ def read_document(path: Path, required: Collection[str]) -> dict:
 
 
 def write_document(path: Path, document: dict) -> None:
-    """Write *document* atomically, one value a line, so a change to it reads as a diff."""
+    """Write *document* atomically, one value a line, so a change to it reads as a diff.
+
+    The file stays readable by its owner alone: these are the benchmark's hidden answers.
+    """
     canonical(document)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(document, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False)
-    _write_atomically(path, payload + "\n", prefix=".review-")
-    # The temporary file is private to its writer; a repository file is not.
-    path.chmod(0o644)
+    payload += "\n"
+    if len(payload.encode()) > MAX_FILE_BYTES:
+        refuse("", f"would be larger than {MAX_FILE_BYTES} bytes")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_atomically(path, payload, prefix=".review-")

@@ -5,14 +5,16 @@ The public repository's CI cannot see these files (ADR-027), so this is their on
 
 from __future__ import annotations
 
+import tempfile
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeVar
 
 from silverquillm.karn.definition import KarnError
 from silverquillm.karn.records import KarnRunRecord, read_record
-from silverquillm.karn.workspace_archive import archive_dir, baseline_path, read_metadata
+from silverquillm.karn.workspace_archive import archive_dir, materialize, read_metadata
 from silverquillm.results_repo import RESULTS_DIRNAME, InvalidRunRecordError
 
 from .defects import DefectList, read_defects
@@ -20,9 +22,18 @@ from .documents import CANDIDATE_HASH, ReviewFormatError
 from .findings import validate_review_block
 from .items import ReviewItem, read_item, read_test_results
 from .judgments import Judgments, read_judges, read_judgments
-from .layout import BENCHMARK_ID, DEFECTS, ITEM, ITEM_ID, TEST_RESULTS, Layout
+from .layout import (
+    BENCHMARK_ID,
+    DEFECTS,
+    ITEM,
+    ITEM_ID,
+    REVIEWED_BENCHMARK,
+    TEST_RESULTS,
+    Layout,
+)
 
 Read = TypeVar("Read")
+REBUILDS_AT_ONCE = 4
 
 
 @dataclass(frozen=True)
@@ -46,6 +57,8 @@ class _Check:
         self.layout = Layout(self.repo)
         self.report = CheckReport()
         self.lists: dict[str, DefectList] = {}
+        self.sources: dict[Path, KarnRunRecord] = {}
+        self.baseline: str | None = None
 
     def problem(self, path: Path, message: str) -> None:
         self.report.problems.append(Problem(str(path.relative_to(self.repo)), message))
@@ -63,6 +76,7 @@ class _Check:
         if self.layout.judges.exists():
             self.read(self.layout.judges, read_judges)
         self.check_items()
+        self.check_rebuilds()
         self.check_judgments()
         return self.report
 
@@ -71,8 +85,15 @@ class _Check:
             if path not in known:
                 self.problem(path, "unexpected file")
 
+    def has_directory(self, path: Path) -> bool:
+        if path.is_dir():
+            return True
+        if path.exists() or path.is_symlink():
+            self.problem(path, "must be a directory")
+        return False
+
     def check_items(self) -> None:
-        if not self.layout.items.is_dir():
+        if not self.has_directory(self.layout.items):
             return
         sources: dict[tuple[str, str], str] = {}
         for directory in sorted(self.layout.items.iterdir()):
@@ -100,20 +121,51 @@ class _Check:
             return None
         if item.id != item_id:
             self.problem(path, f"names {item.id} in the directory of {item_id}")
-        archive = archive_dir(self.repo, item.candidate_hash, item.run_id)
+        self.check_source(path, item)
+        return item
+
+    def check_source(self, path: Path, item: ReviewItem) -> None:
+        """The source must be a completed run of the reviewed benchmark, on the one baseline
+        every Review Item shares: which Workspace is locked is not known here."""
         try:
-            metadata = read_metadata(archive)
-            baseline = baseline_path(self.repo, metadata["baseline"]["tree"])
-            if (
-                metadata["run_id"] != item.run_id
-                or metadata["candidate_hash"] != item.candidate_hash
-            ):
-                self.problem(path, "the source's Workspace Archive names another run")
-            elif not baseline.is_file():
-                self.problem(path, "the source's baseline is not in this repository")
+            record = read_record(self.repo / RESULTS_DIRNAME / item.candidate_hash / item.run_id)
+        except InvalidRunRecordError:
+            self.problem(path, "the source has no readable Run Record")
+            return
+        if record.benchmark != REVIEWED_BENCHMARK:
+            self.problem(path, f"the source is not a {REVIEWED_BENCHMARK} run")
+        if record.run_metadata["execution"]["status"] != "completed":
+            self.problem(path, "the source did not complete")
+        try:
+            archive = archive_dir(self.repo, item.candidate_hash, item.run_id)
+            baseline = read_metadata(archive)["baseline"]
         except KarnError:
             self.problem(path, "the source has no readable Workspace Archive")
-        return item
+            return
+        staged = (record.run_metadata["benchmark_input"] or {}).get("workspace_digest")
+        if staged is None or staged != baseline.get("content_digest"):
+            self.problem(path, "the source did not start from its archive's baseline")
+        self.baseline = self.baseline or baseline["tree"]
+        if baseline["tree"] != self.baseline:
+            self.problem(path, "the source's baseline is not the other Review Items'")
+        self.sources[path] = record
+
+    def check_rebuilds(self) -> None:
+        """Rebuild each source, which verifies its patch, baseline and graded content."""
+
+        def refusal(record: KarnRunRecord) -> str | None:
+            with tempfile.TemporaryDirectory(prefix="sq-review-check-") as scratch:
+                try:
+                    materialize(self.repo, record, Path(scratch) / "workspace")
+                except (KarnError, OSError) as error:
+                    return str(error) if isinstance(error, KarnError) else type(error).__name__
+            return None
+
+        with ThreadPoolExecutor(REBUILDS_AT_ONCE) as pool:
+            refusals = pool.map(refusal, self.sources.values())
+            for path, reason in zip(self.sources, refusals, strict=True):
+                if reason is not None:
+                    self.problem(path, "the source cannot be rebuilt: " + reason)
 
     def check_test_results(self, item_id: str) -> None:
         path = self.layout.test_results(item_id)
@@ -141,9 +193,9 @@ class _Check:
                 self.check_origin(path, item_id, entry)
 
     def check_origin(self, path: Path, item_id: str, entry: dict) -> None:
-        run_id, index = entry["origin"]["run_id"], entry["origin"]["finding"]
-        found = sorted((self.repo / RESULTS_DIRNAME).glob(f"*/{run_id}"))
-        block = self.review_of(found[0]) if found else None
+        origin = entry["origin"]
+        run_id, index = origin["run_id"], origin["finding"]
+        block = self.review_of(self.repo / RESULTS_DIRNAME / origin["candidate_hash"] / run_id)
         if block is None:
             self.problem(path, f"{entry['id']} comes from {run_id}, which is no recorded review")
         elif block["item"] != item_id or index >= len(block["findings"] or ()):
@@ -160,7 +212,7 @@ class _Check:
             return None
 
     def check_judgments(self) -> None:
-        if not self.layout.judgments.is_dir():
+        if not self.has_directory(self.layout.judgments):
             return
         for candidate in sorted(self.layout.judgments.iterdir()):
             if not candidate.is_dir() or not CANDIDATE_HASH.fullmatch(candidate.name):
