@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -354,17 +355,35 @@ def test_a_crash_s_temporary_ledger_files_are_removed(tmp_path):
 
 
 @pytest.mark.parametrize("recorded", [True, False], ids=["ledger", "no_ledger"])
-def test_a_crash_s_temporary_state_file_is_no_batch_and_stops_nothing(tmp_path, recorded):
+def test_a_crash_s_temporary_state_file_is_no_batch_and_stops_nothing(
+    tmp_path, monkeypatch, recorded
+):
     directory = tmp_path / "batches"
     write_batch(directory, "a", ["a1"])
     write_state(directory, "a")
-    if recorded:
-        write_ledger(directory, ("a", True))
-    stale = directory / "state" / ".karn-state-abcd1234.json"
-    stale.write_text("")
+    replace, left = os.replace, []
+
+    def replace_leaving_the_temporary_file(source, target):
+        source = Path(source)
+        if source.parent.name == "state":
+            left.append(source.with_name(source.stem + "-left" + source.suffix))
+            left[-1].write_text("")  # what a scheduler killed before writing it leaves
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace_leaving_the_temporary_file)
     assert make_scheduler(tmp_path, directory, []).run_until_idle() == 1
+    assert left and all(path.exists() for path in left)
+    if not recorded:
+        (directory / LEDGER_FILENAME).unlink()
+    assert make_scheduler(tmp_path, directory, []).run_until_idle() == 0
     assert [entry["batch"] for entry in read_ledger(directory)] == ["a"]
-    assert stale.exists()
+
+
+def test_a_batch_named_like_a_temporary_file_keeps_its_state(tmp_path):
+    directory = tmp_path / "batches"
+    write_state(directory, ".karn-state-nightly")
+    make_scheduler(tmp_path, directory, []).run_until_idle()
+    assert [entry["batch"] for entry in read_ledger(directory)] == [".karn-state-nightly"]
 
 
 def test_a_replay_flag_for_a_new_batch_is_spent_by_its_automatic_start(tmp_path):

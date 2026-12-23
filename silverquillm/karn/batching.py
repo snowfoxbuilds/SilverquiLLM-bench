@@ -273,7 +273,6 @@ def read_state(path: Path, batch_id: str) -> dict | None:
 # The queue ledger: every Batch the scheduler has seen in this directory, in queue order. It is
 # not a ``*.json`` file in ``state/`` so that no Batch id can collide with it.
 LEDGER_FILENAME = "queue.json"
-STATE_TEMP_PREFIX = ".karn-state-"
 
 
 def read_ledger(directory: Path) -> list[dict] | None:
@@ -664,15 +663,13 @@ class KarnScheduler:
     def _save(self, path, state):
         mark_broken_launch_groups(state)
         path.parent.mkdir(parents=True, exist_ok=True)
+        # Every ``*.json`` in ``state/`` is a Batch's, so a file a crash leaves must not be one.
         _write_atomically(
-            path, json.dumps(state, sort_keys=True, indent=2) + "\n", prefix=STATE_TEMP_PREFIX
+            path,
+            json.dumps(state, sort_keys=True, indent=2) + "\n",
+            prefix=".karn-state-",
+            suffix=".tmp",
         )
-
-    def _state_paths(self) -> list[Path]:
-        """Every Batch's state file. A temporary one a crash left is no Batch's; it is left in
-        place, since it may hold what the crash kept from being saved."""
-        paths = (self.directory / "state").glob("*.json")
-        return sorted(path for path in paths if not path.name.startswith(STATE_TEMP_PREFIX))
 
     def _save_ledger(self, entries: list[dict]) -> None:
         _write_atomically(
@@ -685,7 +682,7 @@ class KarnScheduler:
         """Write a Batch's empty state, never replacing a state file that appeared meanwhile."""
         state = {"schema_version": 2, "batch": batch_id, "runs": []}
         state_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=STATE_TEMP_PREFIX, suffix=".tmp", dir=state_path.parent)
+        fd, tmp = tempfile.mkstemp(prefix=".karn-state-", suffix=".tmp", dir=state_path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(json.dumps(state, sort_keys=True, indent=2) + "\n")
@@ -719,7 +716,7 @@ class KarnScheduler:
         changed = entries is None
         if entries is None:
             names = {path.stem for path in self.directory.glob("*.toml")}
-            names |= {path.stem for path in self._state_paths()}
+            names |= {path.stem for path in state_dir.glob("*.json")}
             entries = [
                 {
                     "batch": name,
@@ -962,7 +959,7 @@ class KarnScheduler:
         from .recovery import LoginSettlementPendingError, RunNeverLaunchedError
 
         states = {}
-        for state_path in self._state_paths():
+        for state_path in sorted((self.directory / "state").glob("*.json")):
             try:
                 header = json.loads(state_path.read_text())
             except (OSError, ValueError):
@@ -1036,8 +1033,9 @@ class KarnScheduler:
         deferred_models = {}
         # The slot each member of a retried Launch Group is to take, by Batch, with the
         # ``group_key`` it was made for: an assignment under every member's own model's
-        # Cooldowns and queue order, so a group that can start does.
-        group_plans = {}
+        # Cooldowns and queue order, so a group that can start does. For a single entry, the
+        # slots its retry may take when queue order keeps others of its Batch's from it.
+        slot_plans = {}
         # The login slots each deferred entry's Batch is restricted to, when it names some.
         deferred_slots = {}
         # How many slots each deferred entry needs at once: k for a Launch Group of k runs.
@@ -1102,13 +1100,13 @@ class KarnScheduler:
             """Re-read each waiting entry's Batch: an edit applies to runs not yet started, so
             a deferral or slot assignment made for another cursor, other specs or other slots
             is dropped, and a deferred entry is reconsidered at its place in queue order."""
-            for name in {*deferred, *retrying, *group_plans}:
+            for name in {*deferred, *retrying, *slot_plans}:
                 if name in deferred and deferred[name] is None:
                     continue  # held or orphaned: retried on the timer whatever it reads
                 found = current_key(name)
                 if found is not None and found[0] == deferred_keys.get(name):
                     continue
-                group_plans.pop(name, None)
+                slot_plans.pop(name, None)
                 if name in deferred:
                     if found is not None:
                         deferred_slots[name] = slot_names(found[1])
@@ -1186,7 +1184,7 @@ class KarnScheduler:
                             places = remaining_places()
                         claimable = plan is not None and places >= len(models)
                         if claimable:
-                            group_plans[name] = (deferred_keys.get(name), plan)
+                            slot_plans[name] = (deferred_keys.get(name), plan)
                         elif len(enrolled(plugin, slots)) < len(models):
                             # Too few slots to ever start: dispatch it again to be refused.
                             claimable, plan = True, None
@@ -1194,10 +1192,17 @@ class KarnScheduler:
                         # Admission refuses a slot an entry queued earlier could take, so a
                         # Launch Group keeping one would have this entry tried on every poll.
                         # The other pools cannot: what frees them frees every waiting entry.
-                        claimable = any(
-                            not queued_first(name, plugin, f"{plugin}/{slot}")
-                            for slot in pool.claimable_slots(model=models, slots=slots)
-                        )
+                        free = pool.claimable_slots(model=models, slots=slots)
+                        left = [
+                            slot
+                            for slot in free
+                            if not queued_first(name, plugin, f"{plugin}/{slot}")
+                        ]
+                        claimable = bool(left)
+                        if claimable and left != free:
+                            # Its worker would take the lowest free slot, kept or not.
+                            plan = left
+                            slot_plans[name] = (deferred_keys.get(name), plan)
                 if not claimable:
                     continue
                 if at_idle:
@@ -1262,8 +1267,9 @@ class KarnScheduler:
                 "status": "running",
             }
 
-        def spawn(name, batch, state, state_path, index, key, group=None):
-            """Start the worker of entry ``index``; it probes for its login before launching."""
+        def spawn(name, batch, state, state_path, index, key, group=None, plan=None):
+            """Start the worker of entry ``index``; it probes for its login before launching.
+            ``plan`` narrows a single entry to those of its Batch's slots."""
             row = new_row(batch, index)
             spec = row["spec"]
             build = Path(spec["build_output"])
@@ -1283,6 +1289,8 @@ class KarnScheduler:
             if group is not None and group["plan"] is not None:
                 # The member's slot from the group's assignment, inside the Batch's slots.
                 arguments["login_slots"] = (group["plan"][len(group["jobs"])],)
+            elif plan is not None:
+                arguments["login_slots"] = tuple(plan)
             elif slots is not None:
                 # Only when set, so an executor that predates the key still runs.
                 arguments["login_slots"] = slots
@@ -1424,7 +1432,7 @@ class KarnScheduler:
                 group["state"]["runs"].append(row)
             save(group["state_path"], group["state"])
             deferred.pop(group["name"], None)
-            group_plans.pop(group["name"], None)
+            slot_plans.pop(group["name"], None)
 
         def refuse_for_good(group, error, message):
             """Record a group that can never start failed, warn, and fail ``--once``."""
@@ -1770,6 +1778,8 @@ class KarnScheduler:
                             spans_cursor(name, batch, index, members)
                             continue
                         key = group_key(batch, index, members)
+                        stored = slot_plans.pop(path.stem, None)
+                        plan = stored[1] if stored is not None and stored[0] == key else None
                         group = None
                         if len(members) > 1:
                             group = {
@@ -1780,17 +1790,9 @@ class KarnScheduler:
                                 "members": members,
                                 "jobs": [],
                                 "phase": "selecting",
-                                "plan": None,
+                                "plan": plan,
                                 "key": key,
                             }
-                            stored = group_plans.pop(path.stem, None)
-                            slots = slot_names(batch)
-                            if (
-                                stored is not None
-                                and stored[0] == key
-                                and all(slots is None or slot in slots for slot in stored[1])
-                            ):
-                                group["plan"] = stored[1]
                             if cap is not None and len(members) > cap:
                                 refuse_for_good(
                                     group,
@@ -1803,7 +1805,7 @@ class KarnScheduler:
                             if room is not None and len(members) > room:
                                 hold_for_room(path.stem, batch, members, key)
                                 continue
-                        spawn(path.stem, batch, state, state_path, index, key, group)
+                        spawn(path.stem, batch, state, state_path, index, key, group, plan)
                         return True
                     except KarnError as error:
                         self._warn(str(error))

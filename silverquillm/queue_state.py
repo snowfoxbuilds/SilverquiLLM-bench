@@ -27,8 +27,8 @@ def _stamp(moment):
     return moment.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def _write_atomically(path: Path, payload: str, *, prefix: str) -> None:
-    fd, tmp = tempfile.mkstemp(prefix=prefix, suffix=".json", dir=path.parent)
+def _write_atomically(path: Path, payload: str, *, prefix: str, suffix: str = ".json") -> None:
+    fd, tmp = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(payload)
