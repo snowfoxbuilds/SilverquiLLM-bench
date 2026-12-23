@@ -44,13 +44,15 @@ Several findings covering one listed defect count as that one defect, and one fi
 ### Review Items
 
 Each implementation under review is a Review Item.
-Ten are scored, together the Review Set, and two more are for practice: tuning the prompt and the judging, never counted in a score (grilling 2026-12-22).
+Ten are scored, together the Review Set (grilling 2026-12-22).
+Any other is for practice and never counted; an item's own file says which it is, whatever its id.
+An item may move between the two until the benchmark leaves Beta, and its reviews count with it if they were made with the prompt in force.
 All are completed fra-hard-v2 runs on its locked Workspace, picked by hand (grilling 2026-12-22):
 
 - their defects are natural, never planted;
-- seven of the scored ten have defects in their target cards and broke no existing card, chosen for breadth of root causes rather than of failing tests;
+- nine of the scored ten have defects in their target cards and, by the Audited Tests, broke no existing card, chosen for breadth of root causes rather than of failing tests;
 - one more broke existing cards, and may have target-card defects too;
-- the other two are clean, so a reviewer that invents problems is exposed;
+- none is there for being clean: passing every Audited Test does not show that an implementation is, and False Claims count on every item;
 - implementers are split evenly between the Claude and GPT families, since a reviewer may share blind spots with its own family;
 - none leaves most target cards unimplemented.
 
@@ -177,10 +179,11 @@ Excluded runs, failed or interrupted runs, and runs without valid Findings are l
 
 The pilot runs in this order (grilling 2026-12-22):
 
-1. Tune the prompt and the judges on the practice Review Items, choose the stronger model that settles judge differences, then freeze all three.
-2. Run Claude Opus 5.6 and GPT-6.3 Astra over the Review Set; these are ordinary Benchmark Runs.
-3. Adjudicate every claim they raise.
-4. Publish once neither has a pending claim.
+1. Settle the prompt on a first pair of Review Items.
+2. Have a wide set of reviewers, of both model families, review the whole Review Set, so that the Defect Lists do not rest on what one model sees; these are ordinary Benchmark Runs.
+3. Tune the judges on reviews already made, since judging can be repeated, and measure them on hand labels from more items than the ones they were tuned on.
+4. Adjudicate every claim raised.
+5. Publish once no published candidate has a pending claim.
 
 Until release, later candidates may be published as provisional while their new claims are pending.
 

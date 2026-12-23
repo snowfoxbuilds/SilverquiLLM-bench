@@ -90,6 +90,7 @@ The baseline tells a defect the change introduced from one it inherited, which t
 | Passes | Any | Passes | The scenario does not show the claim: still pending, unless it tests exactly what was claimed, which refutes it |
 | Any | Any | Fails or does not finish | The scenario or the oracle is wrong: still pending |
 
+- Before a claim is confirmed, someone who did not propose the ruling tries to refute it: the rule cited, what the test shows, whether the change caused it, and whether it is a defect of its own. A wrong entry charges every reviewer for not reporting something untrue, so the lists aim to hold no false entry and accept that they are never complete.
 - Confirmed: it becomes a listed defect, or a neutral one when it is an inherited defect that makes no target-card Audited Test fail.
 - Refuted: it becomes a known false claim.
   This takes a test showing the correct behaviour or a rule showing the claim is wrong.
