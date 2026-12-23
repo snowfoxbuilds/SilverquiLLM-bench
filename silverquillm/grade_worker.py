@@ -18,7 +18,13 @@ import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from silverquillm.evaluator import evaluate, evaluate_run
+from silverquillm.evaluator import (
+    evaluate,
+    evaluate_run,
+    resolve_eval_paths,
+    run_test_file,
+    run_workspace_tests,
+)
 
 
 @dataclass(frozen=True)
@@ -43,6 +49,18 @@ def _copy_regular_tree(source: Path, destination: Path) -> None:
 
 def grade(package_root: Path, grade_root: Path) -> dict:
     job = json.loads((grade_root / "job.json").read_text())
+    if job["kind"] == "workspace_tests":
+        return run_workspace_tests(grade_root / "workspace", timeout=job["timeout"])
+    if job["kind"] == "test_file":
+        paths = resolve_eval_paths(
+            package_root / "benchmarks" / job["benchmark"], job["target_set"]
+        )
+        return run_test_file(
+            grade_root / "tests.py",
+            grade_root / "workspace",
+            paths.test_interface,
+            timeout=job["timeout"],
+        )
     if job["kind"] == "karn":
         benchmark = _Benchmark(
             package_root / "benchmarks" / job["benchmark"], job["target_set"], list(job["cards"])

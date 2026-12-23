@@ -20,7 +20,7 @@ import subprocess
 import tempfile
 import threading
 import uuid
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,6 +37,8 @@ from silverquillm.evaluator import (
     FullEvalResult,
     _prepare_engine_work,
     failure_message_cost,
+    interface_support_missing,
+    interface_table,
     ran_functions,
     resolve_eval_paths,
 )
@@ -56,6 +58,8 @@ LEGACY_PYTHON = "3.13"
 DEFAULT_GRADING_TIMEOUT = 3600
 PROBE_TIMEOUT = 60
 SUITE_TIMEOUT = 60
+# A Workspace's own suite runs as one pytest session of well over a thousand tests.
+WORKSPACE_TESTS_TIMEOUT = 1800
 MAX_EVALUATION_BYTES = 1024 * 1024
 # Past this much stderr the container is killed; only the tail is kept either way.
 MAX_STDERR_BYTES = 64 * 1024 * 1024
@@ -119,6 +123,36 @@ class DockerRun:
     stderr_tail: str
     stdout: bytes = b""
     overflow: bool = False
+
+
+@dataclass(frozen=True)
+class NodeOutcome:
+    """One test of a suite that is shown or compared, never scored."""
+
+    test: str
+    outcome: str
+    message: str | None = None
+
+
+@dataclass(frozen=True)
+class SuiteOutcome:
+    """Every test of one pytest session that ran to its end."""
+
+    tests: tuple[NodeOutcome, ...]
+
+    @property
+    def summary(self) -> dict[str, int]:
+        counts = Counter(test.outcome for test in self.tests)
+        return {name: counts[outcome] for outcome, name in SUITE_OUTCOMES.items()}
+
+
+# A test's outcome, and the summary count it belongs to.
+SUITE_OUTCOMES = {"pass": "passed", "fail": "failed", "skip": "skipped", "error": "errors"}
+MAX_TEST_NODE = 1000
+# Why a session is no whole suite: it was cut off, ended or stopped early, or left tests out.
+INCOMPLETE_SUITES = frozenset(
+    {"timeout", "pytest_exited", "stopped_early", "tests_deselected", "tests_not_run"}
+)
 
 
 @dataclass(frozen=True)
@@ -476,6 +510,43 @@ class ContainerGrader:
         }
         return self._grade(job, mounts)
 
+    def run_workspace_tests(
+        self, workspace: Path, *, timeout: int = WORKSPACE_TESTS_TIMEOUT
+    ) -> SuiteOutcome:
+        """The Workspace's own whole pytest run; only the Workspace is mounted beside the bench."""
+        job = {"kind": "workspace_tests", "timeout": timeout}
+        return suite_from_json(
+            self._run_job(job, [(Path(workspace), GRADE_ROOT + "/workspace", True)])
+        )
+
+    def run_test_file(
+        self, benchmark, workspace: Path, test_file: Path, *, timeout: int = SUITE_TIMEOUT
+    ) -> SuiteOutcome:
+        """One host-supplied test file, written against the benchmark's Test Interface, run on
+        *workspace*: a candidate's, or the benchmark's Test Oracle Workspace."""
+        root = Path(benchmark.root).resolve()
+        interface = resolve_eval_paths(root, benchmark.target_set).test_interface
+        if interface is None or interface_support_missing(interface) is not None:
+            raise GraderError("test_interface_unavailable")
+        if not Path(test_file).is_file():
+            raise GraderError("test_file_unavailable")
+        container_root = f"{PACKAGE_ROOT}/benchmarks/{root.name}"
+        mounts = [
+            (path, f"{container_root}/{path.relative_to(root).as_posix()}", True)
+            for path in (interface, interface_table(interface))
+        ]
+        mounts += [
+            (Path(test_file), GRADE_ROOT + "/tests.py", True),
+            (Path(workspace), GRADE_ROOT + "/workspace", True),
+        ]
+        job = {
+            "kind": "test_file",
+            "benchmark": root.name,
+            "target_set": benchmark.target_set,
+            "timeout": timeout,
+        }
+        return suite_from_json(self._run_job(job, mounts))
+
     def evaluate_legacy(self, run_dir: Path, cards_dir: Path, engine_dir: Path) -> FullEvalResult:
         """The ``--image`` lineage's SOS evaluation; an engine patch is applied host-side as data."""
         run_dir, engine_dir = Path(run_dir), Path(engine_dir)
@@ -518,6 +589,10 @@ class ContainerGrader:
         return result
 
     def _grade(self, job: dict, mounts: list) -> FullEvalResult:
+        return evaluation_from_json(self._run_job(job, mounts))
+
+    def _run_job(self, job: dict, mounts: list) -> bytes:
+        """The payload of the worker's one framed line, still untrusted."""
         package = Path(silverquillm.__file__).resolve().parent
         with tempfile.TemporaryDirectory(prefix="sq-grade-") as scratch:
             job_file = Path(scratch) / "job.json"
@@ -538,7 +613,7 @@ class ContainerGrader:
             raise GraderError("timeout", result.stderr_tail)
         if result.code:
             raise GraderError(f"exit_{result.code}", result.stderr_tail)
-        return evaluation_from_json(_evaluation_payload(result.stdout))
+        return _evaluation_payload(result.stdout)
 
 
 def _replay_inputs(data_root: Path) -> list:
@@ -726,6 +801,54 @@ def evaluation_from_json(raw: bytes) -> FullEvalResult:
         raise GraderError("evaluation_invalid_failure_messages")
     result.compute_aggregates()
     return result
+
+
+def suite_from_json(raw: bytes) -> SuiteOutcome:
+    """Rebuild a suite's outcomes from grader output, accepting only the exact shape.
+
+    A session that did not run every test it collected, or that ran none, is an error and
+    never a result.
+    """
+    try:
+        value = strict_json(raw)
+    except KarnError:
+        raise GraderError("evaluation_not_json") from None
+    if not isinstance(value, dict) or set(value) != {"incomplete", "tests", "messages"}:
+        raise GraderError("evaluation_invalid_shape")
+    if value["incomplete"] is not None:
+        if not isinstance(value["incomplete"], str) or value["incomplete"] not in INCOMPLETE_SUITES:
+            raise GraderError("evaluation_invalid_shape")
+        raise GraderError("tests_incomplete:" + value["incomplete"])
+    tests, messages = value["tests"], value["messages"]
+    if not isinstance(tests, list) or not all(
+        isinstance(row, list)
+        and len(row) == 2
+        and isinstance(row[0], str)
+        and 0 < len(row[0]) <= MAX_TEST_NODE
+        and row[0].isprintable()
+        and isinstance(row[1], str)
+        and row[1] in SUITE_OUTCOMES
+        for row in tests
+    ):
+        raise GraderError("evaluation_invalid_test_nodes")
+    outcomes = dict(tests)
+    if len(outcomes) != len(tests):
+        raise GraderError("evaluation_invalid_test_nodes")
+    if (
+        not isinstance(messages, dict)
+        or not all(
+            outcomes.get(test) in ("fail", "error")
+            and isinstance(message, str)
+            and 0 < len(message) <= FAILURE_MESSAGE_LIMIT
+            and message.isprintable()
+            for test, message in messages.items()
+        )
+        or sum(failure_message_cost(*entry) for entry in messages.items()) > FAILURE_MESSAGE_BUDGET
+    ):
+        raise GraderError("evaluation_invalid_failure_messages")
+    if not tests:
+        raise GraderError("no_tests_reported")
+    return SuiteOutcome(tuple(NodeOutcome(*row, messages.get(row[0])) for row in tests))
 
 
 def evaluate_legacy(run_dir: Path, cards_dir: Path, engine_dir: Path) -> FullEvalResult:

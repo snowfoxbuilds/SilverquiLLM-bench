@@ -44,7 +44,8 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -800,6 +801,35 @@ def pytest_sessionfinish(session, exitstatus):
 '''
 
 
+# Appended to the reporter for a suite that must be whole. The Workspace's own configuration
+# may end a session early or thin it out while pytest still finishes in order, so the
+# reporter says so; scored suites keep the reporter, and so their results, unchanged.
+_WHOLE_SESSION_PLUGIN = '''
+_deselected = False
+_finish = pytest_sessionfinish
+
+def pytest_deselected(items):
+    global _deselected
+    _deselected = _deselected or bool(items)
+
+def pytest_sessionfinish(session, exitstatus):
+    """Say why the session was not whole, then record its end as every suite does."""
+    reason = None
+    if session.shouldfail or session.shouldstop:
+        reason = "stopped_early"
+    elif _interrupted:
+        pass
+    elif _deselected:
+        reason = "tests_deselected"
+    elif any(item.nodeid not in _seen_nodes for item in session.items):
+        reason = "tests_not_run"
+    if reason:
+        _write({"when": "session", "outcome": reason, "token": _SESSION_TOKEN})
+    _finish(session, exitstatus)
+'''
+_NOT_WHOLE = ("stopped_early", "tests_deselected", "tests_not_run")
+
+
 def _normalize_nodeid(nodeid: str) -> str:
     """Normalize a pytest node ID to the ``tests.py::test_x`` form.
 
@@ -848,6 +878,10 @@ class _Report:
     completed: bool = False
     # Collectors (a module, or a class in it) skipped as a whole, e.g. a module-level skip.
     skipped_collectors: set[str] = field(default_factory=set)
+    # Failed nodes whose own test body never failed: a collection, setup or teardown error.
+    errored: set[str] = field(default_factory=set)
+    # Why a session that had to be whole was not; only ``_WHOLE_SESSION_PLUGIN`` reports it.
+    not_whole: str | None = None
 
 
 def _read_report(
@@ -872,6 +906,8 @@ def _read_report(
             # Completion only counts with this run's token; it is never a node.
             if session_token and entry.get("outcome") == "complete" and entry.get("token") == session_token:
                 report.completed = True
+            elif entry.get("outcome") in _NOT_WHOLE:
+                report.not_whole = entry["outcome"]
             continue
 
         raw_nodeid = entry.get("nodeid", "")
@@ -907,6 +943,10 @@ def _read_report(
             report.messages[normalized] = _bounded_message(entry.get("message"))
         if collector is not None:
             report.collection_errors.setdefault(collector, report.messages.get(normalized, ""))
+        if outcome == "fail" and entry.get("when") != "call" and (
+            normalized not in seen or report.nodes[seen[normalized]]["outcome"] == "pass"
+        ):
+            report.errored.add(normalized)
         if normalized not in seen:
             seen[normalized] = len(report.nodes)
             report.nodes.append({"test_node": normalized, "outcome": outcome})
@@ -942,15 +982,20 @@ class _PytestRun:
 
 
 def _run_pytest(
-    test_path: Path,
+    test_path: Path | None,
     pythonpath_parts: list[str],
     timeout: int = 60,
     capture_test_nodes: bool = False,
     *,
     isolated_workspace: Path | None = None,
     suite_dir: str | None = None,
+    options: Iterable[str] = (),
+    whole_session: bool = False,
 ) -> _PytestRun:
     """Run pytest on *test_path* with a custom PYTHONPATH.
+
+    With no *test_path*, pytest chooses what to run as it does for a bare ``pytest`` in
+    *isolated_workspace*: the configured ``testpaths``, which any explicit target overrides.
 
     Node capture loads a generated reporter as its own pytest plugin
     (``-p <module>``) from a fresh temporary directory placed first on
@@ -975,10 +1020,11 @@ def _run_pytest(
         sys.executable,
         "-m",
         "pytest",
-        str(test_path),
+        *([] if test_path is None else [str(test_path)]),
         "--tb=short",
         "-q",
         "--no-header",
+        *options,
     ]
 
     if isolated_workspace is not None:
@@ -994,6 +1040,7 @@ def _run_pytest(
         plugin = f"_silverquillm_node_report_{uuid.uuid4().hex}"
         (report_dir / f"{plugin}.py").write_text(
             _generate_report_plugin(str(report_jsonl_path), session_token)
+            + (_WHOLE_SESSION_PLUGIN if whole_session else "")
         )
         parts = [str(report_dir), *parts]
         cmd.extend(["-p", plugin])
@@ -1364,16 +1411,21 @@ def _apply_message_budget(result: FullEvalResult) -> None:
         result.engine_result,
     ]
     for holder in holders:
-        kept = {}
-        for node in sorted(holder.failure_messages):
-            message = _bounded_message(holder.failure_messages[node])
-            cost = failure_message_cost(node, message)
-            if not message or cost > remaining:
-                remaining = 0
-                continue
-            remaining -= cost
-            kept[node] = message
-        holder.failure_messages = kept
+        holder.failure_messages, remaining = _messages_within(holder.failure_messages, remaining)
+
+
+def _messages_within(messages: dict[str, str], remaining: int) -> tuple[dict[str, str], int]:
+    """The messages that fit *remaining* encoded bytes, in node order, and what is left."""
+    kept = {}
+    for node in sorted(messages):
+        message = _bounded_message(messages[node])
+        cost = failure_message_cost(node, message)
+        if not message or cost > remaining:
+            remaining = 0
+            continue
+        remaining -= cost
+        kept[node] = message
+    return kept, remaining
 
 
 def _make_card_result(
@@ -1990,6 +2042,83 @@ def evaluate_run(
     _apply_message_budget(result)
     result.compute_aggregates()
     return result
+
+
+def _suite_outcomes(run: _PytestRun) -> dict:
+    """Every reported test's outcome, for a suite that is shown or compared, never scored.
+
+    ``incomplete`` says why the session did not run every test it collected to its end; its
+    tests are then left out, so a partial suite cannot be read as a whole one.
+    """
+    reason = (
+        "timeout" if run.timed_out
+        else run.report.not_whole or ("pytest_exited" if run.ended_early else None)
+    )
+    if reason is not None:
+        return {"incomplete": reason, "tests": [], "messages": {}}
+    report = run.report
+    outcomes = dict.fromkeys(report.skipped | report.skipped_collectors, "skip")
+    for node in report.nodes:
+        name = node["test_node"]
+        outcomes[name] = "error" if name in report.errored else node["outcome"]
+    messages, _ = _messages_within(_failure_messages(run), FAILURE_MESSAGE_BUDGET)
+    return {
+        "incomplete": None,
+        "tests": [[name, outcomes[name]] for name in sorted(outcomes)],
+        "messages": messages,
+    }
+
+
+@contextmanager
+def _writable_copy(workspace: Path) -> Iterator[Path]:
+    root = tempfile.mkdtemp(prefix="eval_overlay_")
+    try:
+        copy = Path(root) / "workspace"
+        shutil.copytree(workspace, copy, ignore=_GRADING_IGNORE)
+        yield copy
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def run_workspace_tests(workspace: Path, timeout: int) -> dict:
+    """The Workspace's own whole pytest run, with its own configuration and support files.
+
+    A module that fails to collect is one error and hides no other module's tests.
+    That configuration also decides what is collected, which no report can show: a module it
+    ignores, or one outside its ``testpaths``, is simply absent.
+    """
+    with _writable_copy(workspace) as copy:
+        return _suite_outcomes(_run_pytest(
+            None, [str(copy)], timeout=timeout, capture_test_nodes=True,
+            isolated_workspace=copy, suite_dir=".",
+            options=("--continue-on-collection-errors",), whole_session=True,
+        ))
+
+
+def run_test_file(test_file: Path, workspace: Path, test_interface: Path, timeout: int) -> dict:
+    """One host-supplied test file against *workspace*, isolated as an audited card's tests are.
+
+    The file runs beside the host's Test Interface and ``table.py``, which precede the
+    Workspace's own copies, and pytest reads its configuration and ``conftest.py`` only there.
+    Workspace code still shares the process once anything imports it, so it could forge an
+    outcome, as with every graded suite (KARN-BENCHMARK-CONTRACT.md, Grading isolation).
+    """
+    missing = interface_support_missing(test_interface)
+    if missing is not None:
+        raise FileNotFoundError(missing)
+    with _writable_copy(workspace) as copy, tempfile.TemporaryDirectory(
+        prefix="eval_contract_"
+    ) as scratch:
+        support = Path(scratch)
+        _copy_interface(test_interface, support)
+        shutil.copy2(test_file, support / "tests.py")
+        configuration = support / "pytest.ini"
+        configuration.write_text("[pytest]\n")
+        return _suite_outcomes(_run_pytest(
+            support / "tests.py", [str(support), str(copy), str(_REPO_ROOT)],
+            timeout=timeout, capture_test_nodes=True, whole_session=True,
+            options=("-c", str(configuration), "--confcutdir", str(support)),
+        ))
 
 
 def evaluate(
