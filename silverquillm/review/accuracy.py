@@ -136,6 +136,10 @@ def measure_accuracy(results_repo: Path, labels: list[dict], tier: str) -> dict:
         for index, label in labelled.items():
             truth[index] = _labelled_entries(label, defects)
             first, second = (current[Question("finding", index, judge)]["value"] for judge in BOTH)
+            if index in outcome.uncompared_findings:
+                findings.asked += 1
+                findings.uncompared += 1
+                continue
             # Only the naming is measured here, so where the entries themselves are in doubt
             # there is nothing to compare.
             named = {
@@ -150,10 +154,6 @@ def measure_accuracy(results_repo: Path, labels: list[dict], tier: str) -> dict:
                     says == (entry_id in named),
                     f"{run_id} finding {index} {entry_id}",
                 )
-            if index in outcome.uncompared_findings:
-                findings.asked += 1
-                findings.uncompared += 1
-                continue
             # Where they agree now, neither judge stated a separate claim: an entry that came
             # later, or a claim no entry covers, is one they missed.
             findings.count(
