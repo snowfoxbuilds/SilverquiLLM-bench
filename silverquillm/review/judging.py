@@ -123,13 +123,19 @@ def benchmark_tier(bench_root: Path) -> str:
 
 
 def _review_manifest(directory: Path) -> dict | None:
-    """The manifest of a record of this benchmark, told without validating every other one."""
+    """The manifest of a record of this benchmark, told without validating every other one.
+
+    One that does not tell its benchmark is refused: it may be a review, and passing over it
+    would lose its claims and change a score unnoticed."""
+    path = directory / "manifest.json"
     try:
-        manifest = json.loads((directory / "manifest.json").read_text())
-    except (OSError, ValueError):
-        return None
-    ours = isinstance(manifest, dict) and manifest.get("benchmark") == BENCHMARK_ID
-    return manifest if ours else None
+        manifest = json.loads(path.read_text())
+        benchmark = manifest["benchmark"]
+        if not isinstance(benchmark, str):
+            raise TypeError
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+        raise KarnError(f"manifest_unreadable:{path}: {type(error).__name__}") from None
+    return manifest if benchmark == BENCHMARK_ID else None
 
 
 def _staged_item(manifest: dict) -> str | None:

@@ -16,16 +16,20 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 
-from silverquillm.karn.definition import KarnError, canonical, digest
+from silverquillm.karn.definition import DIGEST, KarnError, canonical, digest
 
-from .defects import NEUTRAL_REASONS, DefectList, read_defects
-from .items import ReviewItem, read_item
+from .defects import NEUTRAL_REASONS, DefectList, read_item_defects
+from .items import ReviewItem, read_placed_item
 from .judging import Review, scan_reviews
 from .judgments import read_judges
 from .layout import Layout
 from .prompts import judging_version
 from .resolution import Incomplete, Resolution, resolve
 
+#: The scored Review Items a Net Review Score is over (CODE-REVIEW-BENCHMARK.md).
+REVIEW_SET_SIZE = 10
+#: What a run was given, as its record's ``benchmark_input`` names it.
+WORKSPACE, PROMPT = "workspace_digest", "prompt_digest"
 UNKNOWN_FAMILY = "unknown"
 FAMILY_PREFIXES = {"claude-": "claude", "gpt-": "gpt"}
 
@@ -137,23 +141,35 @@ def _rate(part: int, whole: int) -> float | None:
     return part / whole if whole else None
 
 
-def judge_health(judged: Iterable[tuple[Review, Resolution, DefectList]]) -> dict:
-    """How often the two judges differed, and how often the two directions contradict."""
+def judge_health(judged: Iterable[tuple[Review, Resolution]]) -> dict:
+    """How often the two judges differed, and how often the two directions contradict.
+
+    Each rate is over the cases that could have gone wrong: an entry that a review's own claim
+    became is not among them. Findings on which both judges stated separate claims are counted
+    apart, since nothing tells whether those claims are the same.
+    """
     totals: Counter = Counter()
-    for review, resolution, defects in judged:
-        totals["defects"] += len(defects.active()) if review.findings else 0
-        totals["disputed_defects"] += len(resolution.disputed_defects)
-        totals["findings"] += len(review.findings)
+    for review, resolution in judged:
+        disputed, uncompared = resolution.disputed_defects, resolution.uncompared_findings
+        totals["disputed_defects"] += len(disputed)
+        totals["defects"] += len(disputed) + resolution.compared
         totals["disputed_findings"] += len(resolution.disputed_findings)
+        totals["uncompared_findings"] += len(uncompared)
+        totals["findings"] += len(review.findings) - len(uncompared)
         totals["conflicts"] += len(resolution.conflicts)
-        totals["compared"] += resolution.compared
+        totals["agreed"] += resolution.compared
+
+    def part(name: str, count: str, whole: str) -> dict:
+        rate = _rate(totals[count], totals[whole])
+        return {name: totals[count], "compared": totals[whole], "rate": rate}
+
     return {
-        kind: {name: totals[part], of: totals[whole], "rate": _rate(totals[part], totals[whole])}
-        for kind, name, part, of, whole in (
-            ("defect_to_findings", "disputed", "disputed_defects", "asked", "defects"),
-            ("finding_to_list", "disputed", "disputed_findings", "asked", "findings"),
-            ("direction_conflicts", "conflicts", "conflicts", "compared", "compared"),
-        )
+        "defect_to_findings": part("disputed", "disputed_defects", "defects"),
+        "finding_to_list": {
+            **part("disputed", "disputed_findings", "findings"),
+            "uncompared": totals["uncompared_findings"],
+        },
+        "direction_conflicts": part("conflicts", "conflicts", "agreed"),
     }
 
 
@@ -162,8 +178,10 @@ def net_review_score(
     lists: Mapping[str, DefectList],
     reviews: Sequence[tuple[Review, Resolution | Incomplete | None]],
     family: str,
+    set_size: int | None = None,
 ) -> dict:
-    """One candidate's score over the scored *items*, or why there is none.
+    """One candidate's score over the scored *items*, or why there is none; *set_size* is how
+    many the Review Set must have.
 
     *reviews* are of one candidate at one budget. An outcome is None when the review's item
     has no Defect List. Practice items and their reviews are left out.
@@ -173,20 +191,32 @@ def net_review_score(
     for review, outcome in reviews:
         by_item[review.item].append((review, outcome))
 
-    prompts = _prompts(review for item in scored for review, _ in by_item[item.id])
+    prompts = _all_given((r for item in scored for r, _ in by_item[item.id]), PROMPT)
     problems = {
         "no_scored_items": [] if scored else ["none"],
+        "wrong_review_set_size": []
+        if set_size in (None, len(scored))
+        else [f"{len(scored)} instead of {set_size}"],
         "items_without_defect_list": [item.id for item in scored if item.id not in lists],
         "items_without_review": [item.id for item in scored if not by_item[item.id]],
         "items_with_several_workspaces": [
-            item.id for item in scored if len({_workspace(r) for r, _ in by_item[item.id]}) > 1
+            item.id
+            for item in scored
+            if len(_all_given((r for r, _ in by_item[item.id]), WORKSPACE)) > 1
         ],
         "several_prompts": prompts if len(prompts) > 1 else [],
         "reviews_not_fully_judged": [
-            review.run_id
+            f"{review.run_id}: {review.problem}" if review.problem else review.run_id
             for item in scored
             for review, outcome in by_item[item.id]
-            if isinstance(outcome, Incomplete)
+            if review.problem or isinstance(outcome, Incomplete)
+        ],
+        "reviews_without_digest": [
+            f"{review.run_id}: {name}"
+            for item in scored
+            for review, _ in by_item[item.id]
+            for name in (WORKSPACE, PROMPT)
+            if _given(review, name) is None
         ],
     }
     if not any(problems.values()) and not any(
@@ -204,7 +234,7 @@ def net_review_score(
         counts = [review_counts(outcome, defects) for _, outcome in by_item[item.id]]
         total.add(defects, counts)
         (own if item.implementer_family == family else other).add(defects, counts)
-        judged += [(review, outcome, defects) for review, outcome in by_item[item.id]]
+        judged += by_item[item.id]
     repeats = {item.id: len(by_item[item.id]) for item in scored}
     known = family != UNKNOWN_FAMILY
     return {
@@ -228,15 +258,16 @@ def net_review_score(
     }
 
 
-def _workspace(review: Review) -> str:
-    return str(review.record.run_metadata["benchmark_input"].get("workspace_digest"))
+def _given(review: Review, name: str) -> str | None:
+    """The digest the record holds under *name*; None for anything that is no digest."""
+    value = review.record.run_metadata["benchmark_input"].get(name)
+    return value if isinstance(value, str) and DIGEST.fullmatch(value) else None
 
 
-def _prompts(reviews: Iterable[Review]) -> list[str]:
-    """The digests of the prompts the reviews were given. One candidate has one prompt for
-    every Review Item: only its own findings path is filled in beside the baseline's cards."""
-    given = (review.record.run_metadata["benchmark_input"] for review in reviews)
-    return sorted({str(each.get("prompt_digest")) for each in given})
+def _all_given(reviews: Iterable[Review], name: str) -> list[str]:
+    """The different digests the reviews were given. A candidate has one prompt for every
+    Review Item: only its own findings path is filled in beside the baseline's cards."""
+    return sorted({value for review in reviews if (value := _given(review, name)) is not None})
 
 
 def _model(review: Review) -> str | None:
@@ -254,9 +285,17 @@ def _candidate(review: Review) -> dict:
 
 
 def _load(layout: Layout) -> tuple[dict[str, ReviewItem], dict[str, DefectList]]:
-    items = {item_id: read_item(layout.item(item_id)) for item_id in layout.item_ids()}
-    present = [item_id for item_id in items if layout.defects(item_id).exists()]
-    return items, {item_id: read_defects(layout.defects(item_id)) for item_id in present}
+    """Every Review Item and the Defect Lists present, each about the item it is kept for."""
+
+    def read(reader, path: Path, item_id: str):
+        try:
+            return reader(path, item_id)
+        except KarnError as error:
+            raise KarnError(f"{path}: {error}") from None
+
+    items = {i: read(read_placed_item, layout.item(i), i) for i in layout.item_ids()}
+    present = [i for i in items if layout.defects(i).exists()]
+    return items, {i: read(read_item_defects, layout.defects(i), i) for i in present}
 
 
 def _in_order(key: tuple[str, object]) -> tuple:
@@ -314,13 +353,15 @@ def score_reviews(
         about.update(_candidate(group[0][0]) if group else {})
         if each:
             rows += [_review_row(review, outcome, items, lists, about) for review, outcome in group]
-        staged = {i: sorted({_workspace(r) for r, _ in group if r.item == i}) for i in scored}
-        prompts = _prompts(review for review, _ in group if review.item in scored)
+        staged = {i: _all_given((r for r, _ in group if r.item == i), WORKSPACE) for i in scored}
+        prompts = _all_given((r for r, _ in group if r.item in scored), PROMPT)
         rows.append(
             {
                 "kind": "score",
                 **about,
-                **net_review_score(items, lists, group, about.get("family", UNKNOWN_FAMILY)),
+                **net_review_score(
+                    items, lists, group, about.get("family", UNKNOWN_FAMILY), REVIEW_SET_SIZE
+                ),
                 "comparable": {
                     **comparable,
                     "workspaces_digest": digest(canonical(staged)),
@@ -348,9 +389,10 @@ def _review_row(
     }
     if outcome is None:
         return {**row, "available": False, "reason": "item_without_defect_list"}
-    if isinstance(outcome, Incomplete):
-        missing = len(outcome.missing)
-        return {**row, "available": False, "reason": "not_fully_judged", "missing_answers": missing}
+    if review.problem or isinstance(outcome, Incomplete):
+        missing = len(outcome.missing) if isinstance(outcome, Incomplete) else 0
+        row.update(available=False, reason="not_fully_judged", missing_answers=missing)
+        return {**row, "problem": review.problem} if review.problem else row
     defects = lists[review.item]
     return {
         **row,

@@ -263,9 +263,12 @@ def net_review_score_command(candidates, runs, each, bench_root, results_repo):
 
     One line covers one candidate at one execution budget. The score is derived from the Run
     Records, the judges' answers and the current Defect Lists, never stored; a line without
-    one says why. Two scores compare only when their `comparable` blocks are equal, with one
-    exception: `prompt_digest` covers the prompt as each reviewer got it, which names its own
-    findings path, so it also differs between candidates whose output mounts differ.
+    one says why. A Review Item, Defect List or selected Run Record that cannot be read stops
+    the command and is named.
+
+    Two scores compare only when their `comparable` blocks are equal, with one exception:
+    `prompt_digest` covers the prompt as each reviewer got it, which names its own findings
+    path, so it also differs between candidates whose output mounts differ.
     """
     from .judging import benchmark_tier
     from .score import score_reviews

@@ -12,9 +12,10 @@ from silverquillm.cli import main
 from silverquillm.karn.definition import KarnError, canonical, digest
 from silverquillm.karn.exclusions import exclude
 from silverquillm.karn.records import KarnIdentity, write_record
+from silverquillm.review import score as score_module
 from silverquillm.review.defects import DefectList
 from silverquillm.review.items import ReviewItem, write_item
-from silverquillm.review.judging import Review, judge_reviews
+from silverquillm.review.judging import Review
 from silverquillm.review.resolution import Incomplete, Question, Resolution
 from silverquillm.review.score import (
     judge_health,
@@ -26,12 +27,16 @@ from silverquillm.review.score import (
 
 from .review_fixtures import as_review
 from .test_monitor import DEFINITION, IDENTITY, valid_record
-from .test_review_judging import Repo, TokenJudges, entry, finding
+from .test_review_judging import Repo, entry, finding
+
+
+def sha(text: str) -> str:
+    return digest(text.encode())
 
 
 class Record:
     def __init__(self, workspace, prompt):
-        given = {"workspace_digest": workspace, "prompt_digest": prompt}
+        given = {"workspace_digest": sha(workspace), "prompt_digest": sha(prompt)}
         self.run_metadata = {"benchmark_input": given}
 
 
@@ -191,7 +196,10 @@ def test_a_prompt_changed_between_two_items_leaves_no_score():
     items, lists = example()
     reviews = [reported("r01"), reported("r02", prompt="q"), reported("r03")]
     row = net_review_score(items, lists, reviews, "claude")
-    assert (row["reason"], row["problems"]) == ("several_prompts", {"several_prompts": ["p", "q"]})
+    assert (row["reason"], row["problems"]) == (
+        "several_prompts",
+        {"several_prompts": sorted([sha("p"), sha("q")])},
+    )
     # A practice review made while the prompt was still being tuned does not count.
     reviews = [reported(i) for i in ("r01", "r02", "r03")] + [reported("p01", prompt="q")]
     assert net_review_score(items, lists, reviews, "claude")["available"] is True
@@ -227,14 +235,25 @@ def test_counts_follow_the_current_ruling_and_skip_tombstones():
     }
 
 
-def test_judge_health_counts_only_what_was_asked():
-    _, lists = example()
-    disputed = reported("r01", "d01", disputed_defects=("d01",), conflicts=("d02",), compared=2)
+def test_judge_health_is_over_what_could_have_gone_wrong():
+    review = Review("run", "h", "r01", [finding("a"), finding("b"), finding("c")])
+    # Four entries looked at: the judges differed on one, and one of the other three
+    # contradicts the Findings. One Finding is disputed, one cannot be compared.
+    resolution = Resolution(
+        reported={"d01": (0,)},
+        disputed_defects=("d01",),
+        conflicts=("d02",),
+        compared=3,
+        disputed_findings=(0,),
+        uncompared_findings=(1,),
+    )
     silent = Review("run", "h", "r01", []), Resolution(reported={})
-    health = judge_health([(*disputed, lists["r01"]), (*silent, lists["r01"])])
-    assert health["defect_to_findings"] == {"disputed": 1, "asked": 3, "rate": 1 / 3}
-    assert health["finding_to_list"] == {"disputed": 0, "asked": 1, "rate": 0.0}
-    assert health["direction_conflicts"] == {"conflicts": 1, "compared": 2, "rate": 0.5}
+    assert judge_health([(review, resolution), silent]) == {
+        "defect_to_findings": {"disputed": 1, "compared": 4, "rate": 0.25},
+        "finding_to_list": {"disputed": 1, "compared": 2, "rate": 0.5, "uncompared": 1},
+        "direction_conflicts": {"conflicts": 1, "compared": 3, "rate": 1 / 3},
+    }
+    assert judge_health([silent])["direction_conflicts"]["rate"] is None
 
 
 # From the Results Repo's files
@@ -265,7 +284,7 @@ class ScoredRepo(Repo):
         record.run_metadata["candidate_definition"] = definition
         record.run_metadata["execution"]["status"] = status
         record.run_metadata["benchmark_input"].update(
-            workspace_digest=workspace + item_id, prompt_digest=prompt
+            workspace_digest=sha(workspace + item_id), prompt_digest=sha(prompt)
         )
         write_record(self.root, record)
         return record.candidate.hash
@@ -280,8 +299,24 @@ class ScoredRepo(Repo):
 
 
 @pytest.fixture
-def repo(tmp_path):
+def repo(tmp_path, monkeypatch):
+    """Two scored items, so that each case stays small enough to check by eye."""
+    monkeypatch.setattr(score_module, "REVIEW_SET_SIZE", 2)
     return ScoredRepo(tmp_path)
+
+
+@pytest.fixture
+def whole(tmp_path):
+    """The full Review Set: r01 lists one defect, r02 a false claim, the others nothing."""
+    made = ScoredRepo(tmp_path)
+    for number in range(3, 11):
+        write_item(made.layout.item(f"r{number:02d}"), item(f"r{number:02d}"))
+        made.write(item=f"r{number:02d}")
+    for number in range(1, 11):
+        found = [finding("a")] if number == 1 else []
+        made.record(f"one-r{number:02d}", f"r{number:02d}", *found)
+    made.judge()
+    return made
 
 
 def test_the_command_scores_each_candidate_at_each_budget_apart(repo):
@@ -321,7 +356,7 @@ def test_candidates_given_different_prompts_do_not_compare(repo):
             repo.record(f"{run}-{item_id}", item_id, model=model, prompt=prompt)
     one, two = (row["comparable"] for row in repo.score())
     assert {name for name in one if one[name] != two[name]} == {"prompt_digest"}
-    assert (one["prompt_digest"], two["prompt_digest"]) == ("p", "q")
+    assert (one["prompt_digest"], two["prompt_digest"]) == (sha("p"), sha("q"))
 
 
 def test_a_ruling_changes_the_score_and_what_it_compares_with_but_needs_no_judging(repo):
@@ -345,7 +380,7 @@ def test_a_ruling_changes_the_score_and_what_it_compares_with_but_needs_no_judgi
 def test_released_claims_stay_pending_and_leave_the_denominator(repo):
     repo.record("one-r01", "r01", finding("a"), finding("new"))
     repo.record("one-r02", "r02")
-    judge_reviews(repo.root, TokenJudges(), tier="Released")
+    repo.judge(tier="Released")
     for _ in range(2):
         row = score_reviews(repo.root, "Released")[0]
         assert (row["score"], row["listed_defects"], row["pending_claims"]) == (1.0, 1, 1.0)
@@ -400,3 +435,103 @@ def test_a_selection_that_matches_nothing_is_refused(repo):
     for arguments in ({"runs": ["zzz"]}, {"candidates": ["zzz"]}):
         with pytest.raises(KarnError, match="review_selection_matched_nothing:zzz"):
             score_reviews(repo.root, "Beta", **arguments)
+
+
+# What must be whole and in its place before anything is scored
+
+
+def test_a_score_needs_exactly_the_ten_scored_items(whole):
+    assert (whole.score()[0]["score"], whole.score()[0]["items"]) == (1.0, 10)
+    write_item(whole.layout.item("p02"), item("p02"))
+    assert whole.score()[0]["available"] is True
+
+    kept = whole.layout.item_dir("r10").rename(whole.root / "aside")
+    row = whole.score()[0]
+    assert (row["reason"], row["problems"]["wrong_review_set_size"]) == (
+        "wrong_review_set_size", ["9 instead of 10"],
+    )  # fmt: skip
+    kept.rename(whole.layout.item_dir("r10"))
+    write_item(whole.layout.item("r11"), item("r11"))
+    row = whole.score()[0]
+    assert row["problems"]["wrong_review_set_size"] == ["11 instead of 10"]
+
+
+@pytest.mark.parametrize("name", ["item.json", "defects.json"])
+@pytest.mark.parametrize("damage", ["misplaced", "damaged"])
+def test_a_misplaced_or_damaged_item_file_stops_with_its_path(whole, name, damage):
+    path = whole.layout.item_dir("r10") / name
+    source = whole.layout.item_dir("r01") / name
+    path.write_text("{" if damage == "damaged" else source.read_text())
+    with pytest.raises(KarnError, match=rf"items/r10/{name}: "):
+        score_reviews(whole.root, "Beta")
+
+
+def test_an_unreadable_manifest_stops_a_selection_that_includes_it(whole):
+    repeat = whole.record("again-r01", "r01")
+    whole.judge()
+    before = whole.score()
+    assert before[0]["score"] == 0.5
+    path = whole.root / "results" / repeat / "again-r01" / "manifest.json"
+    content = path.read_text()
+    for damaged in (content[:40], "[]", "{}", '{"benchmark": null}'):
+        path.write_text(damaged)
+        with pytest.raises(KarnError, match="manifest_unreadable:.*again-r01/manifest.json"):
+            score_reviews(whole.root, "Beta")
+        with pytest.raises(KarnError, match="manifest_unreadable"):
+            whole.judge()
+        assert score_reviews(whole.root, "Beta", runs=["one-"])[0]["score"] == 1.0
+    path.write_text(content)
+    # A readable record of another benchmark is none of this command's business.
+    write_record(whole.root, valid_record("elsewhere"))
+    assert whole.score() == before
+
+
+@pytest.mark.parametrize("name", ["workspace_digest", "prompt_digest"])
+@pytest.mark.parametrize("value", ["absent", None, "None", "sha256:short"])
+def test_a_counted_review_must_name_what_it_was_given(whole, name, value):
+    def spoil(run_id):
+        (path,) = (whole.root / "results").glob(f"*/{run_id}/manifest.json")
+        manifest = json.loads(path.read_text())
+        given = manifest["run_metadata"]["benchmark_input"]
+        given.pop(name) if value == "absent" else given.update({name: value})
+        path.write_text(json.dumps(manifest))
+
+    whole.record("one-p01", "p01")
+    spoil("one-p01")
+    assert whole.score()[0]["available"] is True
+    # A silent review, which needs no judging, must name them too.
+    spoil("one-r07")
+    row = whole.score()[0]
+    assert row["problems"] == {"reviews_without_digest": [f"one-r07: {name}"]}
+    assert "None" not in json.dumps(row["comparable"])
+
+
+def test_a_review_with_unusable_judgments_has_no_counts_even_without_findings(repo):
+    candidate = repo.record("one-r01", "r01", finding("a"))
+    repo.record("one-r02", "r02")
+    other = repo.record("two-r01", "r01", model="gpt-tester-2")
+    repo.record("two-r02", "r02", model="gpt-tester-2")
+    repo.judge()
+    # The review that found nothing needs no answer, so nothing else would show the damage.
+    path = repo.layout.judgment(candidate, "one-r02")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{")
+    rows = {row["candidate_hash"]: row for row in repo.score()}
+    (named,) = rows[candidate]["problems"]["reviews_not_fully_judged"]
+    assert named.startswith("one-r02: unusable judgments: ")
+    assert rows[other]["available"] is True
+    row = next(r for r in repo.score("--reviews") if r.get("run_id") == "one-r02")
+    assert (row["available"], row["reason"], row["missing_answers"]) == (
+        False, "not_fully_judged", 0,
+    )  # fmt: skip
+    assert row["problem"].startswith("unusable judgments: ")
+
+
+def test_a_damaged_record_stops_only_a_selection_that_includes_it(repo):
+    first = repo.record("one-r01", "r01")
+    repo.record("one-r02", "r02")
+    broken = repo.record("two-r01", "r01", model="gpt-tester-2")
+    (repo.root / "results" / broken / "two-r01" / "scores.json").write_text("{")
+    with pytest.raises(KarnError, match="review_unreadable:two-r01"):
+        score_reviews(repo.root, "Beta")
+    assert score_reviews(repo.root, "Beta", candidates=[first])[0]["available"] is True

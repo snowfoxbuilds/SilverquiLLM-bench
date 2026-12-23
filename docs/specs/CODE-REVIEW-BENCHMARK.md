@@ -216,7 +216,14 @@ A single review has only Review Counts, its defects found and missed, False Clai
 `silverquillm net-review-score` derives the score when asked, from the Run Records, the judges' answers and the current Defect Lists; it is never stored.
 Each line is one candidate at one time limit and names the versions it was made on; two scores compare only when those are the same.
 The prompt is compared as each reviewer got it, with its own findings path filled in, so candidates with different output mounts differ there even on the same public prompt.
-There is no score, and the line says why, while a scored Review Item has no review or no Defect List, a review is not fully judged, an item's reviews were given different Workspaces, or the candidate's reviews were given different prompts, because a number over part of the Review Set would read as one over all of it.
+There is no score, and the line says why, because a number over part of the Review Set would read as one over all of it, while:
+
+- the Results Repo does not hold exactly the ten scored Review Items, or one of them has no Defect List or no review;
+- a review is not fully judged, or its stored judgments cannot be used;
+- a review's record does not name the Workspace and prompt it was given;
+- an item's reviews were given different Workspaces, or the candidate's reviews were given different prompts.
+
+A Review Item or Defect List that cannot be read or names another item, or a selected Run Record that cannot be read, stops the command and is named: passing over it would change a score unnoticed.
 A candidate with unequal numbers of reviews per item is still scored, and flagged.
 Excluded runs, failed or interrupted runs, and runs without valid Findings are left out and listed.
 

@@ -83,6 +83,14 @@ def read_item(path: Path) -> ReviewItem:
     )
 
 
+def read_placed_item(path: Path, item_id: str) -> ReviewItem:
+    """The Review Item *item_id*, refused when the file says it is another one."""
+    item = read_item(path)
+    if item.id != item_id:
+        refuse("id", f"names {item.id} in the directory of {item_id}")
+    return item
+
+
 def write_item(path: Path, item: ReviewItem) -> None:
     document = item.to_document()
     item_from_document(document)
