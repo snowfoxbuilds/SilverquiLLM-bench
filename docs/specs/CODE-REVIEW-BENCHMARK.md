@@ -68,6 +68,8 @@ The results are the Workspace's whole `pytest` run before and after the change, 
 They are produced once per Review Item in the network-less grader and never change afterwards.
 Planning notes, progress logs and anything naming the implementer's model are stripped.
 It never sees Audited Tests, grades or the Test Oracle Workspace.
+Nothing it is given tells that this is a benchmark or that the review is scored: the prompt says neither, the commits have a neutral author, and the few comments in the reviewed Workspace that name the benchmark or its hidden tests are reworded in both commits, line for line (grilling 2026-12-23).
+Staging refuses a Workspace in which such a word is left.
 
 The implementation is a directory inside the reviewer's working directory, with the test results beside it, never the working directory itself.
 The implemented Workspace carries its own `AGENTS.md` and `instructions.md`, which tell an agent to implement the cards and run `pytest`, and an agent CLI loads such files from the directory it starts in.

@@ -37,6 +37,7 @@ from silverquillm.results_repo import RESULTS_DIRNAME, InvalidRunRecordError
 from .findings import FINDINGS_FILE
 from .items import ReviewItem, read_item, read_test_results
 from .layout import BENCHMARK_ID, Layout
+from .neutral_wording import reword
 from .results_page import render_test_results
 
 IMPLEMENTATION = "implementation"
@@ -44,6 +45,15 @@ TEST_RESULTS_PAGE = "test-results/results.md"
 BRANCH = "main"
 BEFORE_MESSAGE = "Workspace before the change"
 CHANGE_MESSAGE = "Implement the selected cards"
+# The archive's own identity names the benchmark and dates commits to 1970; git shows both.
+AUTHOR = {
+    "GIT_AUTHOR_NAME": "Developer",
+    "GIT_AUTHOR_EMAIL": "developer@example.invalid",
+    "GIT_AUTHOR_DATE": "2026-10-01T09:00:00+0000",
+    "GIT_COMMITTER_NAME": "Developer",
+    "GIT_COMMITTER_EMAIL": "developer@example.invalid",
+    "GIT_COMMITTER_DATE": "2026-10-01T09:00:00+0000",
+}
 CARDS_FIELD = "{{CARDS}}"
 FINDINGS_FIELD = "{{FINDINGS_PATH}}"
 
@@ -143,6 +153,7 @@ def _commit(change: Change, repository: Path) -> tuple[str, str]:
     """Write the change into *repository* as two commits; their ids."""
     with tempfile.TemporaryDirectory(prefix="sq-review-git-") as root:
         scratch = Scratch(Path(root))
+        scratch.environment.update(AUTHOR)
         before, after = scratch.tree(change.before), scratch.tree(change.after)
         if before == after:
             raise KarnError("review_item_changes_nothing:" + change.item.id)
@@ -221,6 +232,8 @@ def stage_review(
         except FileExistsError:
             raise KarnError("review_destination_exists") from None
         try:
+            reword(change.before)
+            reword(change.after)
             before, after = _commit(change, destination / IMPLEMENTATION)
             page = destination / TEST_RESULTS_PAGE
             page.parent.mkdir()

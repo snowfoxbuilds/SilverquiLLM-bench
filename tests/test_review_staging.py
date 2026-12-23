@@ -6,6 +6,7 @@ Every implementation here is invented (ADR-027).
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import threading
@@ -39,6 +40,7 @@ from silverquillm.review.items import (
     write_test_results,
 )
 from silverquillm.review.layout import Layout
+from silverquillm.review.neutral_wording import REWORDED, reword
 from silverquillm.review.results_page import render_test_results
 from silverquillm.review.staging import (
     findings_path,
@@ -491,3 +493,30 @@ def test_a_review_benchmark_is_loaded_only_with_an_item():
 def test_a_review_benchmark_has_no_net_card_score_and_is_no_broken_checkout():
     assert benchmark_scoring_targets(REPO, "fra-review")[1] == ()
     assert benchmark_scoring_data(REPO, "fra-review") is None
+
+
+def test_the_reviewed_workspace_does_not_tell_that_it_is_a_benchmark(tmp_path):
+    source = REPO / "benchmarks/fra-hard-v2/workspace"
+    tree = tmp_path / "tree"
+    shutil.copytree(source, tree)
+    reword(tree)
+    for path in REWORDED:
+        before, after = (root.joinpath(path).read_text().splitlines() for root in (source, tree))
+        changed = [number for number, line in enumerate(before) if line != after[number]]
+        assert len(after) == len(before) and len(changed) == len(REWORDED[path]), path
+
+
+def test_a_workspace_that_still_tells_is_not_staged(tmp_path):
+    (tmp_path / "notes.md").write_text("The hidden tests of this benchmark\n")
+    with pytest.raises(KarnError, match="review_workspace_tells_of_benchmark:notes.md"):
+        reword(tmp_path)
+
+
+def test_neither_the_prompt_nor_the_history_tells_that_a_review_is_scored(staged):
+    prompt, _ = staged.stage()
+    history = git(staged.path / "implementation", "log", "--format=fuller")
+    assert not re.search(
+        r"benchmark|silverqui|scor(e|ing)|grad(e|ing)|earns|points|evaluat|judge|candidate",
+        prompt + history,
+        re.IGNORECASE,
+    )
