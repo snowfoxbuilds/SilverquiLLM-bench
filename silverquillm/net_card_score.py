@@ -112,11 +112,16 @@ def load_scoring_data(benchmark_root: Path, targets: Iterable[str]) -> ScoringDa
 
 def benchmark_scoring_targets(bench_root: Path, benchmark_id: str) -> tuple[Path, tuple[str, ...]]:
     """A benchmark's root and its target card ids, as the audited tests' directories name
-    them; raises when the benchmark cannot be loaded from the bench checkout."""
+    them; raises when the benchmark cannot be loaded from the bench checkout. A benchmark
+    whose runs are reviews has none, and so no Net Card Score."""
     from silverquillm.benchmark_targets import target_cards
     from silverquillm.evaluator import _target_card_id
-    from silverquillm.karn.benchmark import load_benchmark
+    from silverquillm.karn.benchmark import is_benchmark_id, is_review_config, load_benchmark
 
+    if is_benchmark_id(benchmark_id):
+        root = Path(bench_root).resolve() / "benchmarks" / benchmark_id
+        if is_review_config(_read(root / "config.json")):
+            return root, ()
     benchmark = load_benchmark(bench_root, benchmark_id)
     audited = benchmark.root / "data/tests/audited"
     targets = tuple(

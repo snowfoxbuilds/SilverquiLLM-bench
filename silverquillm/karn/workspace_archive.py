@@ -351,11 +351,14 @@ def _rebuild(scratch: Scratch, bundle: Path, patch: Path, metadata: dict, destin
         raise ArchiveRefused("workspace_content_mismatch")
 
 
-def materialize(results_repo: Path, record, destination: Path) -> Path:
-    """Rebuild the record's graded workspace from the results repository into *destination*.
+def materialize(
+    results_repo: Path, record, destination: Path, *, baseline: Path | None = None
+) -> Path:
+    """Rebuild the record's graded workspace from the results repository into *destination*,
+    and the staged workspace it started from into *baseline* when given.
 
-    Refused unless the rebuilt tree is the archived tree and its content digest is the one
-    the record itself states grading used.
+    Refused unless each rebuilt tree is the archived tree and its content digest is the one
+    the record itself states: what grading used, and what was staged.
     """
     results_repo = Path(results_repo).absolute()
     directory = archive_dir(results_repo, record.candidate.hash, record.run_id)
@@ -369,7 +372,7 @@ def materialize(results_repo: Path, record, destination: Path) -> Path:
     ):
         raise ArchiveRefused("workspace_archive_does_not_match_record")
     destination = Path(destination).absolute()
-    if destination.exists():
+    if destination.exists() or (baseline is not None and Path(baseline).exists()):
         raise ArchiveRefused("materialize_destination_exists")
     with tempfile.TemporaryDirectory(prefix="sq-workspace-") as scratch_root:
         scratch = Scratch(Path(scratch_root))
@@ -380,6 +383,11 @@ def materialize(results_repo: Path, record, destination: Path) -> Path:
             metadata,
             destination,
         )
+        if baseline is not None:
+            scratch.write_tree(metadata["baseline"]["tree"], Path(baseline).absolute())
+            staged = record.run_metadata["benchmark_input"].get("workspace_digest")
+            if content_digest(baseline) != staged:
+                raise ArchiveRefused("baseline_content_mismatch")
     return destination
 
 

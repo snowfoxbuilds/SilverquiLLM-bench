@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "id": "fra-review",
+  "display_name": "Reality Fracture + The Hobbit — Code Review",
+  "kind": "review",
+  "reviews": "fra-hard-v2",
+  "tier": "Beta"
+}

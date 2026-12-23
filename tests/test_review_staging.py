@@ -1,0 +1,355 @@
+"""Staging a Review Item, its frozen test results, and reproductions of a claim.
+
+Every implementation here is invented (ADR-027).
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from click.testing import CliRunner
+
+from silverquillm.cli import main
+from silverquillm.karn.benchmark import load_benchmark
+from silverquillm.karn.definition import KarnError
+from silverquillm.karn.execution import run_benchmark
+from silverquillm.karn.grader import GraderError, NodeOutcome, SuiteOutcome
+from silverquillm.karn.workspace_archive import ArchiveRefused, content_digest
+from silverquillm.net_card_score import benchmark_scoring_data, benchmark_scoring_targets
+from silverquillm.review import staging
+from silverquillm.review.findings import validate_findings
+from silverquillm.review.items import (
+    PytestResults,
+    ReviewItem,
+    read_test_results,
+    write_item,
+    write_test_results,
+)
+from silverquillm.review.layout import Layout
+from silverquillm.review.results_page import render_test_results
+from silverquillm.review.staging import (
+    findings_path,
+    load_review_benchmark,
+    stage_review,
+)
+from silverquillm.review.suites import Reproduction, freeze_test_results, reproduce
+
+from .retained_runs import building, clone_tree
+from .test_karn_execution import FixtureHost, options
+
+REPO = Path(__file__).resolve().parents[1]
+FINDINGS = "/output/findings.json"
+INSTRUCTIONS = ("AGENTS.md", "CLAUDE.md", "instructions.md")
+
+
+class Implementer(FixtureHost):
+    def run(self, candidate, workspace, evidence_dir, prompt, **kwargs):
+        (workspace / "engine/card.py").write_text("value = 1  # changed\n")
+        (workspace / "engine/old.py").unlink()
+        (workspace / "AGENTS.md").write_text("Implement the cards. Edited by the author.\n")
+        # Either would alter or hide a file if git applied it while staging.
+        (workspace / ".gitattributes").write_text("* text eol=lf\n")
+        (workspace / ".gitignore").write_text("*.txt\n")
+        (workspace / "cards/fdn/fdn_1/windows.txt").write_bytes(b"one\r\ntwo\r\n")
+        notes = workspace / "tasks/plan.md"
+        notes.parent.mkdir()
+        notes.write_text("Plan of an invented model\n")
+        return super().run(candidate, workspace, evidence_dir, prompt, **kwargs)
+
+
+@pytest.fixture(scope="module")
+def template(tmp_path_factory):
+    """One archived implementation of a toy benchmark, and the review benchmark over it."""
+    root = tmp_path_factory.mktemp("reviewed")
+    opts = options(root, host=Implementer())
+    workspace = opts["bench_root"] / "benchmarks/example/workspace"
+    (workspace / "engine/old.py").write_text("value = 0\n")
+    (workspace / "AGENTS.md").write_text("Implement the cards.\n")
+    review = opts["bench_root"] / "benchmarks/fra-review"
+    shutil.copytree(REPO / "benchmarks/fra-review", review)
+    config = json.loads((review / "config.json").read_text())
+    (review / "config.json").write_text(json.dumps({**config, "reviews": "example"}))
+    with building():
+        record = run_benchmark(**opts, run_id="implemented")
+    yield SimpleNamespace(root=root, opts=opts, record=record)
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def test_run(*outcomes, prefix="t.py::test_"):
+    tests = [
+        {"test": prefix + name, "outcome": outcome, **({"message": why} if why else {})}
+        for name, outcome, why in outcomes
+    ]
+    names = {"pass": "passed", "fail": "failed", "skip": "skipped", "error": "errors"}
+    counts = {key: sum(t["outcome"] == o for t in tests) for o, key in names.items()}
+    return {"summary": counts, "tests": tests}
+
+
+test_run.__test__ = False
+RESULTS = PytestResults(
+    "sha256:" + "a" * 64, test_run(("old", "pass", None)), test_run(("old", "fail", "broke"))
+)
+
+
+@pytest.fixture
+def staged(template, tmp_path):
+    clone_tree(template.root / "records", tmp_path / "records")
+    record = template.record
+
+    def item(omitted=("tasks/plan.md",), item_id="r01"):
+        layout = Layout(tmp_path / "records")
+        source = record.candidate.hash, record.run_id
+        write_item(layout.item(item_id), ReviewItem(item_id, "scored", *source, "gpt", omitted))
+        return item_id
+
+    item()
+    write_test_results(Layout(tmp_path / "records").test_results("r01"), RESULTS)
+    bench = load_review_benchmark(template.opts["bench_root"])
+    return SimpleNamespace(
+        bench=bench,
+        bench_root=template.opts["bench_root"],
+        repo=tmp_path / "records",
+        item=item,
+        stage=lambda name="ws": stage_review(
+            bench, tmp_path / "records", "r01", tmp_path / name, FINDINGS
+        ),
+        path=tmp_path / "ws",
+    )
+
+
+def git(repository: Path, *arguments: str) -> str:
+    done = subprocess.run(
+        ["git", "-C", str(repository), *arguments], capture_output=True, text=True, check=True
+    )
+    return done.stdout
+
+
+def test_the_change_is_one_commit_on_the_code_it_started_from(staged):
+    _, facts = staged.stage()
+    code = staged.path / "implementation"
+    assert git(code, "log", "--format=%H").split() == [
+        facts["change_commit"],
+        facts["baseline_commit"],
+    ]
+    assert git(code, "diff", "--name-status", "HEAD~1", "HEAD").splitlines() == [
+        "A\t.gitattributes",
+        "A\t.gitignore",
+        "M\tAGENTS.md",
+        "A\tcards/fdn/fdn_1/windows.txt",
+        "M\tengine/card.py",
+        "D\tengine/old.py",
+    ]
+    blob = subprocess.run(
+        ["git", "-C", str(code), "cat-file", "blob", "HEAD:cards/fdn/fdn_1/windows.txt"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    assert blob == b"one\r\ntwo\r\n" == (code / "cards/fdn/fdn_1/windows.txt").read_bytes()
+    assert git(code, "show", "HEAD~1:engine/old.py") == "value = 0\n"
+
+
+def test_nothing_in_the_repository_names_the_author_or_the_archive(staged):
+    staged.stage()
+    code = staged.path / "implementation"
+    assert "tasks/plan.md" not in git(code, "log", "--all", "--name-only", "--format=")
+    assert git(code, "for-each-ref", "--format=%(refname)").split() == ["refs/heads/main"]
+    assert git(code, "fsck", "--unreachable", "--no-reflogs") == ""
+    left = b"".join(p.read_bytes() for p in (code / ".git").rglob("*") if p.is_file())
+    assert b"sq-review" not in left and b"/records" not in left
+
+
+@pytest.mark.parametrize("edited", [True, False])
+def test_the_authors_instructions_stay_below_the_reviewers_directory(staged, monkeypatch, edited):
+    if not edited:
+        original = staging._omit
+
+        def keep_the_instructions(before, after, omitted):
+            original(before, after, omitted)
+            shutil.copyfile(before / "AGENTS.md", after / "AGENTS.md")
+
+        monkeypatch.setattr(staging, "_omit", keep_the_instructions)
+    staged.stage()
+    assert sorted(p.name for p in staged.path.iterdir()) == ["implementation", "test-results"]
+    assert not any((staged.path / name).exists() for name in INSTRUCTIONS)
+    assert (staged.path / "implementation/AGENTS.md").is_file()
+    diff = git(staged.path / "implementation", "diff", "HEAD~1", "HEAD", "--", "AGENTS.md")
+    assert ("+Implement the cards. Edited by the author." in diff) is edited
+
+
+def test_staging_twice_gives_the_same_input(staged, tmp_path):
+    first, second = staged.stage(), staged.stage("again")
+    assert first == second
+    assert first[1]["workspace_digest"] == content_digest(tmp_path / "again")
+    assert first[1]["review_item"] == "r01" and first[1]["id"] == "fra-review"
+    assert first[1]["cards"] == ["1"] and first[1]["target_set"] == "fdn"
+
+
+def test_the_prompt_names_the_cards_and_where_the_findings_go(staged):
+    prompt, _ = staged.stage()
+    assert "- `cards/fdn/fdn_1`" in prompt and f"`{FINDINGS}`" in prompt and "{{" not in prompt
+
+
+def test_the_prompts_example_is_a_valid_findings_file():
+    prompt = (REPO / "benchmarks/fra-review/prompt.md").read_text()
+    example = prompt.split("```json\n")[1].split("```")[0]
+    assert len(validate_findings(json.loads(example))) == 1
+
+
+@pytest.mark.parametrize("omitted", ["engine/card.py", "tasks", "tasks/absent.md", "AGENTS.md"])
+def test_only_a_file_the_change_added_can_be_omitted(staged, omitted):
+    staged.item((omitted,))
+    with pytest.raises(KarnError, match="no_added_file"):
+        staged.stage()
+    assert not staged.path.exists()
+
+
+def test_an_item_without_test_results_is_refused(staged):
+    Layout(staged.repo).test_results("r01").unlink()
+    with pytest.raises(KarnError, match="review_item_has_no_test_results:r01"):
+        staged.stage()
+
+
+def test_an_altered_archive_is_refused(staged):
+    [patch] = staged.repo.glob("workspaces/*/*/workspace.patch")
+    patch.write_bytes(patch.read_bytes() + b"\n")
+    with pytest.raises(ArchiveRefused):
+        staged.stage()
+
+
+def test_the_findings_go_to_the_definitions_one_writable_output_mount():
+    def mount(purpose, target, access="read_write"):
+        return {"purpose": purpose, "target": target, "access": access}
+
+    workspace = mount("workspace", "/workspace")
+    assert findings_path({"mounts": [workspace, mount("output", "/out")]}) == "/out/findings.json"
+    for mounts in (
+        [workspace],
+        [mount("output", "/out", "read_only")],
+        [mount("output", "/a"), mount("output", "/b")],
+    ):
+        with pytest.raises(KarnError, match="review_needs_one_writable_output_mount"):
+            findings_path({"mounts": mounts})
+
+
+def test_the_results_page_separates_what_the_change_did_from_what_it_inherited():
+    before = test_run(
+        ("kept", "pass", None), ("broken", "pass", None), ("known", "fail", "old"),
+        ("fixed", "fail", "x"), ("gone", "pass", None),
+    )  # fmt: skip
+    after = test_run(
+        ("kept", "pass", None), ("broken", "fail", "now\n# broken"), ("known", "fail", "still"),
+        ("fixed", "pass", None), ("added", "pass", None), ("added_bad", "error", "boom"),
+    )  # fmt: skip
+    page = render_test_results(PytestResults("sha256:" + "a" * 64, before, after))
+    sections = {part.split("\n")[0]: part for part in page.split("\n## ")[1:]}
+    assert "test_broken" in sections["Existing tests that newly fail (1)"]
+    assert "- now # broken" in sections["Existing tests that newly fail (1)"]
+    assert "test_added_bad` (error)\n  - boom" in sections["Added tests that fail (1)"]
+    assert "still" in sections["Tests that fail before and after (1)"]
+    assert "test_fixed" in sections["Tests that no longer fail (1)"]
+    assert "test_gone" in sections["Tests that no longer exist (1)"]
+    assert "test_kept" not in page and "Tests the change added: 2." in page
+
+
+class Grader:
+    image_id = "sha256:" + "b" * 64
+
+    def __init__(self, unfinished=None):
+        """*unfinished*: tree name -> the reason its tests do not end."""
+        self.unfinished, self.seen = unfinished or {}, []
+
+    def _outcome(self, workspace):
+        changed = "changed" in (workspace / "engine/card.py").read_text()
+        self.seen.append((changed, (workspace / "tasks/plan.md").exists()))
+        row = ("fail", "wrong") if changed else ("pass",)
+        return SuiteOutcome((NodeOutcome("t.py::test_a", *row),))
+
+    def run_workspace_tests(self, workspace):
+        return self._outcome(workspace)
+
+    def run_test_file(self, benchmark, workspace, test_file):
+        if workspace.name in self.unfinished:
+            raise GraderError(self.unfinished[workspace.name])
+        return self._outcome(workspace)
+
+
+def test_the_frozen_results_come_from_the_trees_a_reviewer_sees_and_are_written_once(staged):
+    path = Layout(staged.repo).test_results("r01")
+    path.unlink()
+    grader = Grader()
+    freeze_test_results(staged.bench, staged.repo, "r01", lambda record: grader)
+    assert grader.seen == [(False, False), (True, False)], "before, then after, without the notes"
+    written = read_test_results(path)
+    assert written.before["summary"]["passed"] == 1 and written.after["summary"]["failed"] == 1
+    assert written.after["tests"][0]["message"] == "wrong"
+    with pytest.raises(KarnError, match="review_test_results_exist:r01"):
+        freeze_test_results(staged.bench, staged.repo, "r01", lambda record: grader)
+    assert read_test_results(path) == written
+
+
+@pytest.fixture
+def oracle(staged):
+    root = staged.bench_root / "benchmarks/example/data/test_oracle_workspace/engine"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "card.py").write_text("value = 1\n")
+
+
+def test_a_reproduction_shows_every_test_on_all_three_trees(staged, oracle, tmp_path):
+    shown = reproduce(staged.bench, staged.repo, "r01", tmp_path / "t.py", lambda record: Grader())
+    assert shown.lines() == [
+        "t.py::test_a: implementation fail, baseline pass, oracle pass",
+        "  implementation: wrong",
+    ]
+
+
+@pytest.mark.parametrize("reason", ["tests_incomplete:timeout", "timeout"])
+def test_a_tree_that_hangs_is_unfinished_and_never_a_failure(staged, oracle, tmp_path, reason):
+    grader = Grader({"after": reason})
+    shown = reproduce(staged.bench, staged.repo, "r01", tmp_path / "t.py", lambda record: grader)
+    assert shown.unfinished == {"implementation": "timeout"}
+    assert shown.lines()[0].startswith("implementation: did not finish (timeout)")
+    assert "implementation did not finish, baseline pass" in shown.lines()[1]
+
+
+def test_a_grader_that_failed_is_no_reproduction(staged, oracle, tmp_path):
+    grader = Grader({"before": "exit_1"})
+    with pytest.raises(GraderError, match="exit_1"):
+        reproduce(staged.bench, staged.repo, "r01", tmp_path / "t.py", lambda record: grader)
+
+
+def test_a_test_missing_on_one_tree_is_shown_as_not_run():
+    outcomes = {
+        "implementation": SuiteOutcome((NodeOutcome("t.py", "error", "no import"),)),
+        "baseline": SuiteOutcome((NodeOutcome("t.py::test_a", "pass"),)),
+        "oracle": SuiteOutcome((NodeOutcome("t.py::test_a", "pass"),)),
+    }
+    lines = Reproduction(outcomes, {}).lines()
+    assert "t.py::test_a: implementation not run, baseline pass, oracle pass" in lines
+
+
+def test_the_stage_command_prints_the_digest_a_campaign_needs(staged, tmp_path):
+    arguments = ["review", "stage", "r01", str(tmp_path / "out"), "--bench-root",
+                 str(staged.bench_root), "--results-repo", str(staged.repo)]  # fmt: skip
+    done = CliRunner().invoke(main, arguments)
+    assert done.exit_code == 0, done.output
+    assert json.loads(done.output)["workspace_digest"] == content_digest(tmp_path / "out")
+    again = CliRunner().invoke(main, arguments)
+    assert again.exit_code == 1 and "review_destination_exists" in again.output
+
+
+def test_a_review_benchmark_is_loaded_only_with_an_item():
+    with pytest.raises(KarnError, match="benchmark_needs_review_item:fra-review"):
+        load_benchmark(REPO, "fra-review")
+    assert load_review_benchmark(REPO).reviewed.id == "fra-hard-v2"
+    refused = CliRunner().invoke(main, ["grading-inputs", "fra-review", "--bench-root", str(REPO)])
+    assert refused.exit_code == 1 and "benchmark_needs_review_item" in refused.output
+
+
+def test_a_review_benchmark_has_no_net_card_score_and_is_no_broken_checkout():
+    assert benchmark_scoring_targets(REPO, "fra-review")[1] == ()
+    assert benchmark_scoring_data(REPO, "fra-review") is None
