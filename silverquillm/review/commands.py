@@ -28,16 +28,18 @@ def review():
 
 @review.command("check")
 @RESULTS_REPO_OPTION
-def check_command(results_repo):
+@BENCH_ROOT_OPTION
+def check_command(results_repo, bench_root):
     """Check the code review files in the results repo, alone and against what they name.
 
+    The bench checkout tells which Workspace the reviewed runs must have started from.
     Prints each problem with its file and exits 1 on any. A Review Item still without its
     test results or Defect List is reported and is no problem.
     """
     from .check import check_reviews
 
     try:
-        report = check_reviews(results_repo)
+        report = check_reviews(results_repo, bench_root)
     except KarnError as error:
         raise click.ClickException(str(error)) from None
     for problem in report.problems:

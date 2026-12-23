@@ -128,7 +128,19 @@ _TOOL_CALL_REASONS = _TRANSCRIPT_REASONS | {
     "native_state_belongs_to_other_run",
     "native_state_unavailable",
     "native_tool_identity_missing",
+    # A response without its id is skipped with the tool calls in it.
+    "native_response_identity_missing",
 }
+
+
+def _unmatchable_shell_result(event: dict) -> bool:
+    """A tool result that may be a shell's and names no call, so no transcript accounts for it."""
+    attrs = event["attributes"]
+    return (
+        event["kind"] == "claude_code.tool_result"
+        and not attrs.get("tool_use_id")
+        and attrs.get("tool_name") in (None, *CLAUDE_SHELL_TOOLS)
+    )
 
 
 def _shaped(value: Any, shape: str, problems: list[str]) -> str | None:
@@ -295,15 +307,15 @@ def normalize_transcript(lines: Iterable[str]) -> tuple[list[dict[str, Any]], li
                 if isinstance(block, dict) and block.get("type") == "tool_use":
                     call = _shaped(block.get("id"), "tool_use", problems)
                     if call:
-                        # Only which kinds of code the command runs, never the command.
+                        name = _shaped(block.get("name"), "tool_name", problems)
                         tools[call] = base(
                             "tool_call",
                             "tool:" + call,
                             timestamp,
                             call_id=call,
-                            tool_name=_shaped(block.get("name"), "tool_name", problems)
-                            or "tool_use",
-                            **claude_tool_fields(block.get("name"), block.get("input")),
+                            tool_name=name or "tool_use",
+                            # Only which kinds of code the command runs, never the command.
+                            **claude_tool_fields(name, block.get("input")),
                         )
                     else:
                         problems.append("native_tool_identity_missing")
@@ -644,10 +656,13 @@ def summarize_claude_events(
         ),
     }
     # Like the usage notes: a flag for analysis, outside ``coverage``.
+    unread = [reason for reason in reasons if reason in _TOOL_CALL_REASONS]
+    if any(_unmatchable_shell_result(event) for event in otel):
+        unread.append("otel_shell_result_without_call_id")
     measurements["executed_code"] = derive_executed_code(
         rows,
         CLAUDE_SHELL_TOOLS,
-        [reason for reason in reasons if reason in _TOOL_CALL_REASONS],
+        unread,
         present=bool(sessions),
     )
     return measurements

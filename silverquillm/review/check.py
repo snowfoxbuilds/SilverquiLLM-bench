@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeVar
 
+from silverquillm.karn.baseline import stage_baseline
+from silverquillm.karn.benchmark import load_benchmark
 from silverquillm.karn.definition import KarnError
 from silverquillm.karn.records import KarnRunRecord, read_record
 from silverquillm.karn.workspace_archive import archive_dir, materialize, read_metadata
@@ -52,14 +54,26 @@ class CheckReport:
     judgments: int = 0
 
 
+def locked_workspace_digest(bench_root: Path) -> str:
+    """The digest of the Workspace every reviewed run must have started from."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="sq-review-locked-") as scratch:
+            benchmark = load_benchmark(bench_root, REVIEWED_BENCHMARK)
+            return stage_baseline(benchmark, Path(scratch)).digest
+    except (KarnError, OSError) as error:
+        raise KarnError(
+            f"no usable {REVIEWED_BENCHMARK} Workspace in the bench checkout {bench_root}: {error}"
+        ) from None
+
+
 class _Check:
-    def __init__(self, results_repo: Path):
-        self.repo = Path(results_repo)
+    def __init__(self, results_repo: Path, bench_root: Path):
+        self.repo, self.bench_root = Path(results_repo), Path(bench_root)
         self.layout = Layout(self.repo)
         self.report = CheckReport()
         self.lists: dict[str, DefectList] = {}
         self.sources: dict[Path, KarnRunRecord] = {}
-        self.baseline: str | None = None
+        self.locked: str | None = None
 
     def problem(self, path: Path, message: str) -> None:
         self.report.problems.append(Problem(str(path.relative_to(self.repo)), message))
@@ -103,6 +117,8 @@ class _Check:
     def check_items(self) -> None:
         if not self.has_directory(self.layout.items):
             return
+        if self.layout.item_ids():
+            self.locked = locked_workspace_digest(self.bench_root)
         sources: dict[tuple[str, str], str] = {}
         for directory in sorted(self.layout.items.iterdir()):
             if not directory.is_dir() or not ITEM_ID.fullmatch(directory.name):
@@ -133,8 +149,7 @@ class _Check:
         return item
 
     def check_source(self, path: Path, item: ReviewItem) -> None:
-        """The source must be a completed run of the reviewed benchmark, on the one baseline
-        every Review Item shares: which Workspace is locked is not known here."""
+        """The source must be a completed run of the reviewed benchmark on its locked Workspace."""
         try:
             record = read_record(self.repo / RESULTS_DIRNAME / item.candidate_hash / item.run_id)
         except InvalidRunRecordError:
@@ -144,18 +159,21 @@ class _Check:
             self.problem(path, f"the source is not a {REVIEWED_BENCHMARK} run")
         if record.run_metadata["execution"]["status"] != "completed":
             self.problem(path, "the source did not complete")
+        staged = record.run_metadata["benchmark_input"]
+        if not isinstance(staged, dict):
+            self.problem(path, "the source's Run Record has no readable benchmark_input")
+        elif staged.get("workspace_digest") != self.locked:
+            self.problem(path, "the source did not start from the locked Workspace")
         try:
             archive = archive_dir(self.repo, item.candidate_hash, item.run_id)
             baseline = read_metadata(archive)["baseline"]
         except KarnError:
             self.problem(path, "the source has no readable Workspace Archive")
             return
-        staged = (record.run_metadata["benchmark_input"] or {}).get("workspace_digest")
-        if staged is None or staged != baseline.get("content_digest"):
-            self.problem(path, "the source did not start from its archive's baseline")
-        self.baseline = self.baseline or baseline["tree"]
-        if baseline["tree"] != self.baseline:
-            self.problem(path, "the source's baseline is not the other Review Items'")
+        if baseline.get("content_digest") != self.locked:
+            self.problem(
+                path, "the source's archive has a baseline other than the locked Workspace"
+            )
         self.sources[path] = record
 
     def check_rebuilds(self) -> None:
@@ -256,8 +274,9 @@ class _Check:
             self.problem(path, "names entries the Defect List lacks: " + ", ".join(unknown))
 
 
-def check_reviews(results_repo: Path) -> CheckReport:
-    """Every problem under ``reviews/fra-review/``; refused when the repository has none."""
+def check_reviews(results_repo: Path, bench_root: Path) -> CheckReport:
+    """Every problem under ``reviews/fra-review/``; refused when the repository has none, or
+    when *bench_root* cannot tell which Workspace its Review Items must have started from."""
     if not Layout(results_repo).root.is_dir():
         raise KarnError(f"no reviews/{BENCHMARK_ID} in {results_repo}")
-    return _Check(results_repo).run()
+    return _Check(results_repo, bench_root).run()

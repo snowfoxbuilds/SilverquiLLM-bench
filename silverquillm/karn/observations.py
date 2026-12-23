@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 
 from .executed_code import (
     CODEX_SCRIPT_TOOL,
+    CODEX_STDIN_TOOL,
     CODEX_TOOLS,
     codex_tool_fields,
     executed_code_value,
@@ -278,14 +279,15 @@ def normalize_rollout(lines: Iterable[str]) -> tuple[list[dict[str, Any]], list[
                     )
                     or thread_id
                 )
-                # Only which kinds of code the command runs, never the command.
+                name = _label(payload.get("name"))
                 emit(
                     "tool_call",
                     "tool:" + (origin or "unknown") + ":" + call,
                     timestamp,
                     call_id=call,
-                    tool_name=_label(payload.get("name")) or payload["type"],
-                    **codex_tool_fields(payload),
+                    tool_name=name or payload["type"],
+                    # Only which kinds of code the command runs, never the command.
+                    **codex_tool_fields(name, payload),
                 )
             else:
                 problems.append("native_tool_identity_missing")
@@ -500,21 +502,29 @@ def _unjournaled_tool_calls(rows: list[dict[str, Any]]) -> list[str]:
     """Why the journals miss a tool call the telemetry saw. A code-mode script's nested calls
     are never journaled, only the script; Codex reports them as ``exec-<uuid>``.
 
-    A nested shell call is accounted for by a script of its thread that makes one. How many
-    there are proves nothing: a call written once in a loop runs, and is reported, many
-    times, so an excess over the script's own calls is no gap."""
+    A nested command is accounted for only by a script of its thread that launches one, and
+    input to a running command only by one that sends some. How many there are proves
+    nothing: a call written once in a loop runs, and is reported, many times, so an excess
+    over the script's own calls is no gap."""
     native = [e for e in rows if e["kind"] == "tool_call"]
     calls = {e["call_id"] for e in native}
     scripts = [e for e in native if e.get("tool_name") == CODEX_SCRIPT_TOOL]
     scripted = {e["thread_id"] for e in scripts}
-    calling_shell = {e["thread_id"] for e in scripts if e.get("nested_shell")}
+    nested = {(e["thread_id"], tool) for e in scripts for tool in e.get("nested_tools", ())}
+    sending = {thread for thread, tool in nested if tool == CODEX_STDIN_TOOL}
+    launching = {thread for thread, tool in nested if tool != CODEX_STDIN_TOOL}
     for event in rows:
         if event["kind"] not in ("codex.tool_decision", "codex.tool_result"):
             continue
         call, tool = (event["attributes"].get(key) for key in ("call_id", "tool_name"))
-        shell = tool is None or tool in CODEX_TOOLS
-        accounted = event.get("thread_id") in (calling_shell if shell else scripted)
-        if call and call not in calls and not (call.startswith("exec-") and accounted):
+        if tool is None or tool in CODEX_TOOLS:
+            accounting = sending if tool == CODEX_STDIN_TOOL else launching
+        elif call is None:
+            continue  # a tool that runs no commands
+        else:
+            accounting = scripted
+        accounted = event.get("thread_id") in accounting and str(call).startswith("exec-")
+        if call not in calls and not accounted:
             return ["otel_tool_call_without_transcript"]
     return []
 
