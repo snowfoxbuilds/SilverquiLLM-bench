@@ -1,11 +1,15 @@
 """Review Counts and the Net Review Score, derived when read and never stored.
 
-    Net Review Score = (Defects Found - False Claims) / listed defects
+    Net Review Score = (Defects Found + Root Causes Named - False Claims)
+                       / (listed defects + root causes)
 
 One review has counts only. The score is a candidate's over the whole Review Set: each scored
-Review Item's counts are averaged over the candidate's reviews of it, then summed. Whatever
-keeps an item from being counted makes the score unavailable, with the reason: a number over
-part of the Review Set would read like one over all of it.
+Review Item's counts are averaged over the candidate's reviews of it, then summed. A root
+cause may lie behind defects of several items and is one point all the same: the share of an
+item's reviews that name it is averaged over the items that have it, so that neither their
+number nor uneven repeats change its weight. Whatever keeps an item from being counted makes
+the score unavailable, with the reason: a number over part of the Review Set would read like
+one over all of it.
 """
 
 from __future__ import annotations
@@ -46,10 +50,12 @@ def model_family(model: str | None) -> str:
 
 @dataclass(frozen=True)
 class ReviewCounts:
-    """What one review came to. Every id is a distinct Defect List entry."""
+    """What one review came to. Every id is a distinct Defect List entry, or root cause."""
 
     found: tuple[str, ...]
     missed: tuple[str, ...]
+    causes_named: tuple[str, ...]
+    """The root causes, of found defects only, that the review names."""
     false: tuple[str, ...]
     pending: tuple[str, ...]
     unlisted: int
@@ -62,6 +68,7 @@ class ReviewCounts:
         return {
             "defects_found": list(self.found),
             "defects_missed": list(self.missed),
+            "root_causes_named": list(self.causes_named),
             "false_claims": list(self.false),
             "pending_claims": list(self.pending),
             "pending_claims_unlisted": self.unlisted,
@@ -81,6 +88,7 @@ def review_counts(resolution: Resolution, defects: DefectList) -> ReviewCounts:
     return ReviewCounts(
         found=ids(found),
         missed=ids(e for e in defects.active("confirmed") if e["id"] not in resolution.reported),
+        causes_named=tuple(e["root_cause"] for e in found if e["id"] in resolution.causes_named),
         false=ids(reported("false")),
         pending=ids(reported("pending")),
         unlisted=len(resolution.unlisted),
@@ -104,6 +112,8 @@ class _Sum:
     pending: Fraction = Fraction(0)
     in_test_results: Fraction = Fraction(0)
     neutral: Counter = field(default_factory=Counter)
+    causes: dict[str, list[Fraction]] = field(default_factory=lambda: defaultdict(list))
+    """For each root cause, the share of reviews that name it in each item that has it."""
 
     def add(self, defects: DefectList, reviews: Sequence[ReviewCounts]) -> None:
         def mean(count) -> Fraction:
@@ -119,10 +129,19 @@ class _Sum:
         self.in_test_results += mean(lambda r: len(r.in_test_results))
         for reason in NEUTRAL_REASONS:
             self.neutral[reason] += mean(lambda r, reason=reason: len(r.neutral[reason]))
+        for cause in {entry["root_cause"] for entry in confirmed}:
+            self.causes[cause].append(mean(lambda r, cause=cause: cause in r.causes_named))
+
+    @property
+    def causes_named(self) -> Fraction:
+        return sum((sum(shares) / len(shares) for shares in self.causes.values()), Fraction(0))
 
     @property
     def score(self) -> float | None:
-        return float((self.found - self.false) / self.listed) if self.listed else None
+        if not self.listed:
+            return None
+        earned = self.found + self.causes_named - self.false
+        return float(earned / (self.listed + len(self.causes)))
 
     def to_dict(self) -> dict:
         claimed = self.found + self.false
@@ -131,9 +150,14 @@ class _Sum:
             "items": self.items,
             "listed_defects": self.listed,
             "defects_found": float(self.found),
+            "listed_root_causes": len(self.causes),
+            "root_causes_named": float(self.causes_named),
             "false_claims": float(self.false),
             "recall": float(self.found / self.listed) if self.listed else None,
             "precision": float(self.found / claimed) if claimed else None,
+            "root_cause_recall": float(self.causes_named / len(self.causes))
+            if self.causes
+            else None,
         }
 
 
@@ -146,7 +170,8 @@ def judge_health(judged: Iterable[tuple[Review, Resolution, DefectList]]) -> dic
 
     Each rate is over the cases that could have gone wrong: an entry that stands for a review's
     own claim is not among them. Findings on which both judges stated separate claims are
-    counted apart, since nothing tells whether those claims are the same.
+    counted apart, since nothing tells whether those claims are the same. Disputes about
+    root causes are apart too, over the Findings whose entries they agreed on.
     """
     totals: Counter = Counter()
     for review, resolution, defects in judged:
@@ -157,6 +182,8 @@ def judge_health(judged: Iterable[tuple[Review, Resolution, DefectList]]) -> dic
         totals["disputed_findings"] += len(resolution.disputed_findings)
         totals["uncompared_findings"] += len(uncompared)
         totals["findings"] += len(review.findings) - len(uncompared)
+        totals["disputed_causes"] += len(resolution.disputed_causes)
+        totals["causes"] += resolution.compared_causes
         totals["conflicts"] += len(resolution.conflicts)
         totals["agreed"] += resolution.compared
 
@@ -170,6 +197,7 @@ def judge_health(judged: Iterable[tuple[Review, Resolution, DefectList]]) -> dic
             **part("disputed", "disputed_findings", "findings"),
             "uncompared": totals["uncompared_findings"],
         },
+        "root_causes_named": part("disputed", "disputed_causes", "causes"),
         "direction_conflicts": part("conflicts", "conflicts", "agreed"),
     }
 

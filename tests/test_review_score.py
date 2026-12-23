@@ -15,7 +15,7 @@ from silverquillm.karn.records import KarnIdentity, write_record
 from silverquillm.review import score as score_module
 from silverquillm.review.defects import DefectList
 from silverquillm.review.items import ReviewItem, write_item
-from silverquillm.review.judging import Review
+from silverquillm.review.judging import Review, select_reviews
 from silverquillm.review.resolution import Incomplete, Question, Resolution
 from silverquillm.review.score import (
     judge_health,
@@ -27,7 +27,7 @@ from silverquillm.review.score import (
 
 from .review_fixtures import as_review
 from .test_monitor import DEFINITION, IDENTITY, valid_record
-from .test_review_judging import Repo, entry, finding, merge
+from .test_review_judging import Repo, TokenJudges, entry, finding, merge, saying
 
 
 def sha(text: str) -> str:
@@ -46,15 +46,18 @@ def item(item_id: str, family: str = "claude") -> ReviewItem:
 
 
 def reported(
-    item_id: str, *entries: str, run="run", workspace="w", prompt="p", unlisted=(), **more
+    item_id: str, *entries: str, run="run", workspace="w", prompt="p", unlisted=(), roots=(), **more
 ):
+    """A review of *entries* that names the root cause of those in *roots*."""
     review = Review(run, "h", item_id, [finding("a")], record=Record(workspace, prompt))
     names = {entry_id: (0,) for entry_id in entries}
-    return review, Resolution(reported=names, unlisted=tuple(unlisted), **more)
+    named = {entry_id: (0,) for entry_id in roots}
+    return review, Resolution(names, named, unlisted=tuple(unlisted), **more)
 
 
 def example():
-    """Two defective items and a clean one, three listed defects in all."""
+    """Two defective items and a clean one: three listed defects, of the root causes c01, in
+    both items, and c02."""
     items = {i.id: i for i in (item("r01"), item("r02", "gpt"), item("r03", "gpt"), item("p01"))}
     lists = {
         "r01": DefectList("r01", [
@@ -73,9 +76,10 @@ def test_a_hand_worked_score():
     items, lists = example()
     reviews = [
         # r01, two reviews: 2 found, 0 false; then 1 found, 1 false. Means 1.5 and 0.5.
-        reported("r01", "d01", "d02"),
-        reported("r01", "d01", "d03"),
-        # r02, two reviews: 1 found; then none, with a neutral report. Mean 0.5.
+        # Both name c01 and one names c02: shares 1 and 1/2.
+        reported("r01", "d01", "d02", roots=("d01", "d02")),
+        reported("r01", "d01", "d03", roots=("d01",)),
+        # r02, two reviews: 1 found; then none, with a neutral report. Mean 0.5, c01 unnamed.
         reported("r02", "d01"),
         reported("r02", "d02"),
         # r03 is clean: one false claim, then silence. Mean 0.5 false.
@@ -87,35 +91,110 @@ def test_a_hand_worked_score():
     row = net_review_score(items, lists, reviews, "claude")
     assert row["available"] is True
     assert (row["defects_found"], row["false_claims"], row["listed_defects"]) == (2.0, 1.0, 3)
-    assert row["score"] == pytest.approx((2 - 1) / 3)
+    # c01 is (1 + 0) / 2 and c02 is 1/2.
+    assert (row["root_causes_named"], row["listed_root_causes"]) == (1.0, 2)
+    assert row["score"] == pytest.approx((2 + 1 - 1) / (3 + 2))
     assert row["recall"] == pytest.approx(2 / 3)
     assert row["precision"] == pytest.approx(2 / 3)
+    assert row["root_cause_recall"] == 0.5
     assert row["neutral"] == {"inherited": 0.5, "out_of_scope": 0.0}
     assert row["in_test_results"] == {"listed_defects": 1, "defects_found": 0.5}
     assert (row["items"], row["reviews"], row["uneven_repeats"]) == (3, 6, False)
     assert (row["pending_claims"], row["provisional"]) == (0.0, False)
-    # Own family: r01, (1.5 - 0.5) / 2. The other: r02 and r03, (0.5 - 0.5) / 1.
-    families = row["implementations"]
-    assert (families["own_family"]["score"], families["own_family"]["listed_defects"]) == (0.5, 2)
-    assert (families["other_family"]["score"], families["other_family"]["items"]) == (0.0, 2)
+    # Own family: r01, (1.5 + 1.5 - 0.5) / (2 + 2). The other: r02 and r03, (0.5 - 0.5) / 2.
+    own, other = (row["implementations"][name] for name in ("own_family", "other_family"))
+    assert (own["score"], own["listed_defects"], own["listed_root_causes"]) == (0.625, 2, 2)
+    assert (other["score"], other["items"], other["listed_root_causes"]) == (0.0, 2, 1)
 
 
 @pytest.mark.parametrize(
-    ("each", "score", "precision"),
+    ("each", "roots", "score", "precision"),
     [
-        ({"r01": (), "r02": (), "r03": ()}, 0.0, None),
-        ({"r01": ("d01", "d02"), "r02": ("d01",), "r03": ()}, 1.0, 1.0),
+        ({"r01": (), "r02": (), "r03": ()}, (), 0.0, None),
+        ({"r01": ("d01", "d02"), "r02": ("d01",), "r03": ()}, ("d01", "d02"), 1.0, 1.0),
+        # Every misbehaviour and no root cause.
+        ({"r01": ("d01", "d02"), "r02": ("d01",), "r03": ()}, (), 3 / 5, 1.0),
         # Worse than silence: nothing found, and every known false claim made.
-        ({"r01": ("d03",), "r02": (), "r03": ("d01",)}, -2 / 3, 0.0),
+        ({"r01": ("d03",), "r02": (), "r03": ("d01",)}, (), -2 / 5, 0.0),
     ],
-    ids=["silent", "perfect", "worse-than-silence"],
+    ids=["silent", "perfect", "symptoms-only", "worse-than-silence"],
 )
-def test_the_scale_has_silence_at_0_perfection_at_1_and_no_floor(each, score, precision):
+def test_the_scale_has_silence_at_0_perfection_at_1_and_no_floor(each, roots, score, precision):
     items, lists = example()
-    reviews = [reported(item_id, *entries) for item_id, entries in each.items()]
+    reviews = [
+        reported(item_id, *entries, roots=[e for e in entries if e in roots])
+        for item_id, entries in each.items()
+    ]
     row = net_review_score(items, lists, reviews, "gpt")
     assert row["score"] == pytest.approx(score)
     assert row["precision"] == precision
+
+
+# Root causes
+
+
+def sharing(*item_ids: str):
+    """Items of alternating families that each list one defect, all of one root cause."""
+    items = {i: item(i, ("claude", "gpt")[n % 2]) for n, i in enumerate(item_ids)}
+    return items, {i: DefectList(i, [entry("d01", "a", root_cause="c07")]) for i in item_ids}
+
+
+@pytest.mark.parametrize("repeats", [(1, 1), (5, 5), (4, 1), (1, 3)])
+@pytest.mark.parametrize(("naming", "score"), [(("r01", "r02"), 1.0), (("r01",), 5 / 6)])
+def test_the_specs_two_worked_results(naming, score, repeats):
+    items, lists = sharing("r01", "r02")
+    reviews = [
+        reported(item_id, "d01", roots=("d01",) if item_id in naming else ())
+        for item_id, count in zip(("r01", "r02"), repeats, strict=True)
+        for _ in range(count)
+    ]
+    row = net_review_score(items, lists, reviews, "claude")
+    assert (row["listed_defects"], row["listed_root_causes"]) == (2, 1)
+    assert row["score"] == pytest.approx(score)
+
+
+def test_a_root_cause_is_averaged_over_items_whatever_their_repeats():
+    items, lists = sharing("r01", "r02", "r03")
+    named, unnamed = {"roots": ("d01",)}, {}
+    ways = {"r01": [named, unnamed, unnamed], "r02": [named], "r03": [named, unnamed]}
+    reviews = [reported(i, "d01", **way) for i, each in ways.items() for way in each]
+    row = net_review_score(items, lists, reviews, "claude")
+    # Shares 1/3, 1 and 1/2, so 11/18; pooled over the six reviews it would be 1/2.
+    assert row["root_causes_named"] == pytest.approx(11 / 18)
+    assert row["root_cause_recall"] == pytest.approx(11 / 18)
+    assert row["score"] == pytest.approx((3 + 11 / 18) / 4)
+    # Within each family the cause is averaged over that family's items alone.
+    own, other = (row["implementations"][name] for name in ("own_family", "other_family"))
+    assert own["root_causes_named"] == pytest.approx((1 / 3 + 1 / 2) / 2)
+    assert own["score"] == pytest.approx((2 + 5 / 12) / 3)
+    assert (other["root_causes_named"], other["listed_root_causes"], other["score"]) == (
+        1.0,
+        1,
+        1.0,
+    )
+
+
+def test_only_the_cause_of_a_confirmed_defect_earns_anything():
+    items, lists = example()
+    lists["r02"] = DefectList("r02", [*lists["r02"].entries, entry("d03", "c", "pending")])
+    unearned = [
+        reported("r01", "d03", roots=("d03",)),
+        reported("r02", "d02", "d03", roots=("d02", "d03")),
+        reported("r03", "d01", roots=("d01",)),
+    ]
+    row = net_review_score(items, lists, unearned, "claude")
+    assert (row["root_causes_named"], row["listed_root_causes"]) == (0.0, 2)
+    assert row["score"] == pytest.approx(-2 / 5)
+
+
+def test_practice_items_leave_their_root_causes_out():
+    items, lists = example()
+    lists["p01"] = DefectList("p01", [entry("d01", "a"), entry("d02", "b", root_cause="c09")])
+    scored = [reported("r01", "d01"), reported("r02"), reported("r03")]
+    practice = reported("p01", "d01", "d02", roots=("d01", "d02"))
+    row = net_review_score(items, lists, [*scored, practice], "claude")
+    assert (row["root_causes_named"], row["listed_root_causes"]) == (0.0, 2)
+    assert row["score"] == pytest.approx(1 / 5)
 
 
 def test_uneven_repeats_are_averaged_per_item_and_flagged():
@@ -147,7 +226,7 @@ def test_a_pending_or_unlisted_claim_makes_the_score_provisional():
     ]
     row = net_review_score(items, lists, reviews, "claude")
     assert (row["pending_claims"], row["provisional"], row["final"]) == (3.0, True, False)
-    assert row["score"] == pytest.approx(1 / 3)
+    assert row["score"] == pytest.approx(1 / 5)
     # The same reviews once the lists are locked: the score stands, and says what it leaves out.
     final = net_review_score(items, lists, reviews, "claude", final=True)
     changed = {"final": True, "provisional": False, "claims_never_ruled_on": 3.0}
@@ -220,7 +299,7 @@ def test_nothing_to_score_is_unavailable():
 
 def test_counts_follow_the_current_ruling_and_skip_tombstones():
     defects = DefectList("r01", [
-        entry("d01", "a"),
+        entry("d01", "a", root_cause="c07"),
         entry("d02", "b", "merged", into=["d01"], names_root_cause=True),
         entry("d03", "c", "neutral", neutral_reason="out_of_scope"),
         entry("d04", "e", "false"),
@@ -228,11 +307,14 @@ def test_counts_follow_the_current_ruling_and_skip_tombstones():
         entry("d06", "g"),
     ])  # fmt: skip
     resolution = Resolution(
-        reported={e: (0,) for e in ("d01", "d03", "d04", "d05")}, unlisted=((0, "new"),)
+        reported={e: (0,) for e in ("d01", "d03", "d04", "d05")},
+        causes_named={e: (0,) for e in ("d01", "d03", "d04", "d05")},
+        unlisted=((0, "new"),),
     )
     assert review_counts(resolution, defects).to_dict() == {
         "defects_found": ["d01"],
         "defects_missed": ["d06"],
+        "root_causes_named": ["c07"],
         "false_claims": ["d04"],
         "pending_claims": ["d05"],
         "pending_claims_unlisted": 1,
@@ -241,11 +323,30 @@ def test_counts_follow_the_current_ruling_and_skip_tombstones():
     }
 
 
+@pytest.mark.parametrize("other", [[], ["d01"]], ids=["same causes", "other causes"])
+def test_judge_health_leaves_out_root_causes_of_findings_both_judges_claim_apart(tmp_path, other):
+    repo = Repo(tmp_path)
+
+    def health(run_id, first, second):
+        repo.review(run_id, finding("a", "b"))
+        repo.judge(TokenJudges(first_finding=first, second_finding=second))
+        (review,) = [r for r in select_reviews(repo.root) if r.run_id == run_id]
+        return review, repo.outcome(run_id), repo.list()
+
+    apart = health("one", saying(["d01"], "fault-c"), saying(["d01"], "fault-x", causes=other))
+    nothing = {"disputed": 0, "compared": 0, "rate": None}
+    assert judge_health([apart])["root_causes_named"] == nothing
+    differ = health("two", saying(["d01"]), saying(["d01"], causes=["d01"]))
+    both = judge_health([apart, differ])["root_causes_named"]
+    assert both == {"disputed": 1, "compared": 1, "rate": 1.0}
+
+
 def test_judge_health_is_over_what_could_have_gone_wrong():
     review = Review("run", "h", "r01", [finding("a"), finding("b"), finding("c")])
     # Five entries, one of them the review's own claim. Of the other four the judges differed
     # on one, and one of the three they agreed on is contradicted by the other direction. One
-    # Finding is disputed, one cannot be compared.
+    # Finding is disputed, one cannot be compared. The judges matched two Findings alike, and
+    # named different root causes in one of those.
     defects = DefectList("r01", [entry(f"d0{n}", "abcde"[n - 1]) for n in range(1, 6)])
     resolution = Resolution(
         reported={"d01": (0,), "d05": (1,)},
@@ -255,17 +356,25 @@ def test_judge_health_is_over_what_could_have_gone_wrong():
         compared=3,
         disputed_findings=(0,),
         uncompared_findings=(1,),
+        disputed_causes=(2,),
+        compared_causes=2,
     )
     silent = Review("run", "h", "r01", []), Resolution(reported={}), defects
     assert judge_health([(review, resolution, defects), silent]) == {
         "defect_to_findings": {"disputed": 1, "compared": 4, "rate": 0.25},
         "finding_to_list": {"disputed": 1, "compared": 2, "rate": 0.5, "uncompared": 1},
+        "root_causes_named": {"disputed": 1, "compared": 2, "rate": 0.5},
         "direction_conflicts": {"conflicts": 1, "compared": 3, "rate": 1 / 3},
     }
     assert judge_health([silent])["direction_conflicts"]["rate"] is None
 
 
 # From the Results Repo's files
+
+
+def rooted(fault: str) -> dict:
+    """A Finding that names the root cause of what it reports."""
+    return finding(fault, roots=(fault,))
 
 
 class ScoredRepo(Repo):
@@ -325,14 +434,14 @@ def whole(tmp_path):
         write_item(made.layout.item(f"r{number:02d}"), item(f"r{number:02d}"))
         made.write(item=f"r{number:02d}")
     for number in range(1, 11):
-        found = [finding("a")] if number == 1 else []
+        found = [rooted("a")] if number == 1 else []
         made.record(f"one-r{number:02d}", f"r{number:02d}", *found)
     made.judge()
     return made
 
 
 def test_the_command_scores_each_candidate_at_each_budget_apart(repo):
-    first = repo.record("one-r01", "r01", finding("a"))
+    first = repo.record("one-r01", "r01", rooted("a"))
     repo.record("one-r02", "r02", finding("b"))
     repo.record("one-p01", "p01", finding("a"))
     second = repo.record("two-r01", "r01", model="gpt-tester-2")
@@ -345,8 +454,9 @@ def test_the_command_scores_each_candidate_at_each_budget_apart(repo):
     rows = {(row["candidate_hash"], row["budget_seconds"]): row for row in repo.score()}
     assert set(rows) == {(first, 600), (second, 600), (first, 1200)}
     one, two = rows[first, 600], rows[second, 600]
-    # One listed defect, found, and one false claim on the clean item.
-    assert (one["score"], one["recall"], one["precision"], one["reviews"]) == (0.0, 1.0, 0.5, 2)
+    # One listed defect, found with its root cause, and one false claim on the clean item.
+    assert (one["score"], one["recall"], one["precision"], one["reviews"]) == (0.5, 1.0, 0.5, 2)
+    assert (one["root_causes_named"], one["listed_root_causes"]) == (1.0, 1)
     assert (one["family"], one["model"]) == ("claude", "claude-tester-1")
     assert one["implementations"]["own_family"]["score"] == 1.0
     # The other family's item lists no defect, so it has counts and no score of its own.
@@ -357,9 +467,12 @@ def test_the_command_scores_each_candidate_at_each_budget_apart(repo):
     assert rows[first, 1200]["problems"] == {"items_without_review": ["r02"]}
 
     each = [row for row in repo.score("--reviews", "--run", "one-") if row["kind"] == "review"]
-    assert {(row["item"], row["role"], len(row["defects_found"])) for row in each} == {
-        ("r01", "scored", 1), ("r02", "scored", 0), ("p01", "practice", 1),
-    }  # fmt: skip
+    counts = [(row["defects_found"], row["root_causes_named"]) for row in each]
+    assert {(row["item"], row["role"]): count for row, count in zip(each, counts, strict=True)} == {
+        ("r01", "scored"): (["d01"], ["c01"]),
+        ("r02", "scored"): ([], []),
+        ("p01", "practice"): (["d01"], []),
+    }
 
 
 def test_candidates_given_different_prompts_do_not_compare(repo):
@@ -372,7 +485,7 @@ def test_candidates_given_different_prompts_do_not_compare(repo):
 
 
 def test_a_ruling_changes_the_score_and_what_it_compares_with_but_needs_no_judging(repo):
-    repo.record("one-r01", "r01", finding("a"), finding("new"))
+    repo.record("one-r01", "r01", rooted("a"), finding("new"))
     repo.record("one-r02", "r02")
     repo.judge()
     pending = repo.score()[0]
@@ -395,7 +508,7 @@ def standing(row):
 
 
 def test_a_released_claim_without_an_entry_leaves_a_final_score_that_counts_it(repo):
-    repo.record("one-r01", "r01", finding("a"), finding("new"))
+    repo.record("one-r01", "r01", rooted("a"), finding("new"))
     repo.record("one-r02", "r02")
     repo.tier("Released")
     repo.judge(tier="Released")
@@ -437,7 +550,7 @@ def test_an_unknown_tier_is_refused_even_with_nothing_to_score(repo):
 
 def test_merging_two_entries_counts_their_defect_once(repo):
     repo.write(entry("d01", "a"), entry("d02", "b"))
-    repo.record("one-r01", "r01", finding("a"), finding("b"))
+    repo.record("one-r01", "r01", rooted("a"), finding("b"))
     repo.record("one-r02", "r02")
     repo.judge()
     assert repo.score()[0]["listed_defects"] == 2
@@ -465,8 +578,21 @@ def test_a_claim_merged_into_a_confirmed_defect_is_found_once(repo):
     assert row["judging"]["defect_to_findings"]["compared"] == 0
 
 
+@pytest.mark.parametrize(("names", "score"), [(True, 1.0), (False, 0.5)])
+def test_a_merged_claim_earns_the_root_cause_only_when_the_merge_says_so(repo, names, score):
+    repo.record("one-r01", "r01", finding("new"))
+    repo.record("one-r02", "r02")
+    repo.judge()
+    assert repo.score()[0]["score"] == 0.0
+    repo.edit(lambda e: merge(e, "d02", "d01", names_root_cause=names))
+    repo.judge()
+    row = repo.score()[0]
+    assert (row["defects_found"], row["root_causes_named"]) == (1.0, float(names))
+    assert (row["listed_defects"], row["listed_root_causes"], row["score"]) == (1, 1, score)
+
+
 def test_runs_left_out_are_named_with_the_reason(repo):
-    repo.record("one-r01", "r01", finding("a"))
+    repo.record("one-r01", "r01", rooted("a"))
     repo.record("one-r02", "r02")
     repo.record("pilot", "r02", finding("b"))
     repo.record("cut", "r02", finding("b"), status="interrupted")
@@ -594,9 +720,9 @@ def test_a_review_left_out_still_needs_a_budget_to_be_listed_under(repo, budget)
 
 @pytest.mark.parametrize("question", ["defect", "finding"])
 def test_judgments_naming_a_finding_the_review_lacks_cost_only_that_candidate(repo, question):
-    candidate = repo.record("one-r01", "r01", finding("a"))
+    candidate = repo.record("one-r01", "r01", rooted("a"))
     repo.record("one-r02", "r02")
-    other = repo.record("two-r01", "r01", finding("a"), model="gpt-tester-2")
+    other = repo.record("two-r01", "r01", rooted("a"), model="gpt-tester-2")
     repo.record("two-r02", "r02", model="gpt-tester-2")
     repo.judge()
     before = repo.score()
