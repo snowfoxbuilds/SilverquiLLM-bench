@@ -15,7 +15,7 @@ from silverquillm.karn.records import KarnIdentity, write_record
 from silverquillm.review import score as score_module
 from silverquillm.review.defects import DefectList
 from silverquillm.review.items import ReviewItem, write_item
-from silverquillm.review.judging import Review
+from silverquillm.review.judging import Review, select_reviews
 from silverquillm.review.resolution import Incomplete, Question, Resolution
 from silverquillm.review.score import (
     judge_health,
@@ -27,7 +27,7 @@ from silverquillm.review.score import (
 
 from .review_fixtures import as_review
 from .test_monitor import DEFINITION, IDENTITY, valid_record
-from .test_review_judging import Repo, entry, finding, merge
+from .test_review_judging import Repo, TokenJudges, entry, finding, merge, saying
 
 
 def sha(text: str) -> str:
@@ -321,6 +321,24 @@ def test_counts_follow_the_current_ruling_and_skip_tombstones():
         "neutral": {"inherited": [], "out_of_scope": ["d03"]},
         "found_in_test_results": [],
     }
+
+
+@pytest.mark.parametrize("other", [[], ["d01"]], ids=["same causes", "other causes"])
+def test_judge_health_leaves_out_root_causes_of_findings_both_judges_claim_apart(tmp_path, other):
+    repo = Repo(tmp_path)
+
+    def health(run_id, first, second):
+        repo.review(run_id, finding("a", "b"))
+        repo.judge(TokenJudges(first_finding=first, second_finding=second))
+        (review,) = [r for r in select_reviews(repo.root) if r.run_id == run_id]
+        return review, repo.outcome(run_id), repo.list()
+
+    apart = health("one", saying(["d01"], "fault-c"), saying(["d01"], "fault-x", causes=other))
+    nothing = {"disputed": 0, "compared": 0, "rate": None}
+    assert judge_health([apart])["root_causes_named"] == nothing
+    differ = health("two", saying(["d01"]), saying(["d01"], causes=["d01"]))
+    both = judge_health([apart, differ])["root_causes_named"]
+    assert both == {"disputed": 1, "compared": 1, "rate": 1.0}
 
 
 def test_judge_health_is_over_what_could_have_gone_wrong():
