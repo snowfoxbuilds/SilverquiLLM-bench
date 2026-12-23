@@ -279,7 +279,9 @@ def net_review_score_command(candidates, runs, each, bench_root, results_repo):
     On a Released benchmark no claim can be ruled on any more, so `final` is true, the score
     is never provisional, and the line has `claims_never_ruled_on` in place of
     `pending_claims`: claims without an entry and entries still pending, neither found nor
-    false in the score. With --reviews, a review's pending claims are then never ruled on.
+    false in the score. Both fields sum each item's average over its reviews, so a claim that
+    one of five reviews makes counts 0.2. With --reviews, a review's pending claims are
+    then never ruled on.
 
     Two scores compare only when their `comparable` blocks are equal, with one exception:
     `prompt_digest` covers the prompt as each reviewer got it, which names its own findings

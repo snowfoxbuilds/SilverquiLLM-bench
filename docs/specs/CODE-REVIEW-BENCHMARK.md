@@ -162,7 +162,7 @@ An entry is reported when the answer that stands for some Finding matches it.
 About a Finding, the stronger model is asked when:
 
 - the judges match it to different entries or find a different number of separate claims in it;
-- they match it to the same entries but differ on which root causes it names, which is counted apart from differences about entries;
+- they match it to the same entries but differ on whose root cause it names; its answer may then deny the root cause and keep the match, and the difference is counted apart from those about entries;
 - both find a separate claim, though nothing shows that they differ: the claims are texts of their own wording, and code cannot tell whether two of them mean the same, so the disagreement statistics leave these Findings out;
 - the judges asked about a defect both say that this Finding reports it, or both that it does not, and the judges asked about the Finding say otherwise, which is a contradiction of the two directions;
 - only one of the judges asked about a defect names this Finding, and they agree on no other that reports it.
@@ -184,7 +184,7 @@ Their answers are kept beside the Run Record as Regrades are, and the Findings i
 
 About 100 hand-labelled Findings from the pilot check the judges, which must be at least 95% accurate where they agree; otherwise stronger judges replace them.
 A label names every entry the Finding reports and those whose root cause it names, and says whether it also claims something no entry covers, so a claim that both judges leave out counts against them.
-Naming root causes is the finer call, so its accuracy is measured apart, against the same 95%, over the entries that both judges matched and the label confirms.
+Naming root causes is the finer call, so its accuracy is measured apart, against the same 95%, over the entries that both judges matched and the label confirms, where they agree on the naming.
 Findings in which both state a separate claim are counted apart and are no part of the accuracy, since nothing shows whether the two mean the same claim; with no other labelled Finding there is no result.
 After an entry is split, only a person can say which part a Finding reports, so a label naming it must be made again.
 
@@ -240,8 +240,9 @@ Net Review Score = (Defects Found + Root Causes Named − False Claims) / (liste
 ```
 
 The score is the aggregate over the Review Set (grilling 2026-12-22).
-Each Review Item's counts are averaged over the candidate's reviews of it, then summed over the ten.
-A single review has only Review Counts, its defects found and missed, False Claims and pending claims, because a clean Review Item has no defects to divide by.
+Defects Found and False Claims are averaged over the candidate's reviews of each Review Item, then summed over the ten.
+Root Causes Named is averaged for each distinct cause instead: the share of the item's reviews that name it, averaged over the scored items that have it, then summed over the causes (grilling 2026-12-23).
+A single review has only Review Counts, its defects found and missed, root causes named, False Claims and pending claims, because a clean Review Item has no defects to divide by.
 
 | Count | Meaning |
 | --- | --- |
@@ -251,7 +252,7 @@ A single review has only Review Counts, its defects found and missed, False Clai
 
 - Reporting nothing scores 0, a perfect review scores 1, and there is no floor.
 - All defects weigh the same, and each distinct root cause behind them adds one point, so a cause behind defects of n Review Items is worth n + 1 (grilling 2026-12-23).
-- The point for a root cause is earned in proportion: the share of a candidate's reviews that name it, averaged over the Review Items that have it.
+  With one cause behind defects of two items, both always found and no False Claims, naming the cause in every review scores (2 + 1) / 3 = 1, and only in the reviews of one item (2 + ½) / 3 = 5/6, however many reviews each item has.
 - Recall and precision are shown beside it; a candidate that made no judged claim has no precision.
 - Pending claims are left out but counted, and make a score provisional until the benchmark is Released; then none can be adjudicated any more, so the score is final and shows their number (grilling 2026-12-23).
 - Results also show each reviewer on implementations from its own model family and from the other.
@@ -279,7 +280,7 @@ The pilot runs in this order (grilling 2026-12-22):
 3. Adjudicate every claim they raise.
 4. Publish once neither has a pending claim.
 
-Later candidates may be published as provisional while their new claims are pending.
+Until release, later candidates may be published as provisional while their new claims are pending.
 
 ### Benchmark Tiers
 
