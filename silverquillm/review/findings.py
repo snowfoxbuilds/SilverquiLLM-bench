@@ -87,7 +87,7 @@ class HarvestedFindings:
         }
 
 
-def _strings(value: object) -> Iterator[bytes]:
+def strings_in(value: object) -> Iterator[bytes]:
     """Every string in parsed JSON, keys included, as the bytes a secret is known by."""
     pending = [value]
     while pending:
@@ -133,7 +133,7 @@ def read_findings(
         return HarvestedFindings("malformed", WITHHELD)
     try:
         value = strict_json(raw)
-        if any(map(quotes_secret, _strings(value))):
+        if any(map(quotes_secret, strings_in(value))):
             return HarvestedFindings("malformed", WITHHELD)
         return HarvestedFindings("valid", None, validate_findings(value))
     except KarnError as error:

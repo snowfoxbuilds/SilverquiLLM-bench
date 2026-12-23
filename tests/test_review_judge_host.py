@@ -51,9 +51,43 @@ def test_one_bad_line_never_spoils_the_others(tmp_path):
         {"id": "q6", "ok": False, "error": "timeout"},
         '{"id": "q4", "ok": true, "te',
     )
-    replies, problems = read_answers(directory, {f"q{n}" for n in range(1, 7)})
+    replies, problems = read_answers(directory, {f"q{n}" for n in range(1, 7)}, quotes)
     assert replies == {"q1": "yes", "q2": "yes"}
     assert problems[-1] == "7 unusable lines and 2 repeated ids refused"
+
+
+SECRET = b"sk-invented-secret"
+
+
+def quotes(data: bytes) -> bool:
+    return SECRET in data
+
+
+def hidden(text: str) -> str:
+    """*text* as JSON with its first letter behind an escape."""
+    return json.dumps(text).replace("s", "\\u0073", 1)
+
+
+def test_a_line_that_quotes_a_login_secret_gives_no_answer_and_is_not_repeated(tmp_path):
+    secret = SECRET.decode()
+    claim = json.dumps({"entries": ["d01"], "uncovered": [f"it prints {secret}"]})
+    # Behind the escapes of the answer's own JSON, which the line's decoding leaves in place.
+    twice = '{"entries": [], "uncovered": [' + hidden(secret) + "]}"
+    directory = answers(
+        tmp_path / "out",
+        ok("q1"),
+        ok("q2", claim),
+        '{"id": "q3", "ok": true, "text": ' + hidden(secret) + "}",
+        ok("q4", twice),
+        ok("q5", f"```json\n{twice}\n```"),
+        {"id": "q6", "ok": False, "error": f"rejected {secret}"},
+        "no JSON " + secret,
+        {"id": "q7", "ok": False, "error": "timeout"},
+    )
+    replies, problems = read_answers(directory, {f"q{n}" for n in range(1, 8)}, quotes)
+    assert replies == {"q1": "yes"}
+    assert "6 lines withheld: they quote a login secret" in problems
+    assert "1 questions failed: 'timeout'" in problems and secret not in str(problems)
 
 
 def test_an_answers_file_that_is_no_plain_file_gives_no_answers(tmp_path, monkeypatch):
@@ -62,9 +96,9 @@ def test_an_answers_file_that_is_no_plain_file_gives_no_answers(tmp_path, monkey
     linked.mkdir()
     (linked / "answers.jsonl").symlink_to(real / "answers.jsonl")
     for directory in (linked, tmp_path / "absent"):
-        assert read_answers(directory, {"q1"}) == ({}, ["no readable answers.jsonl"])
+        assert read_answers(directory, {"q1"}, quotes) == ({}, ["no readable answers.jsonl"])
     monkeypatch.setattr(judge_host, "MAX_ANSWERS_BYTES", 10)
-    assert read_answers(real, {"q1"})[0] == {}
+    assert read_answers(real, {"q1"}, quotes)[0] == {}
 
 
 def test_only_the_judges_in_use_may_judge(tmp_path, monkeypatch):
@@ -87,7 +121,10 @@ def test_only_the_judges_in_use_may_judge(tmp_path, monkeypatch):
 class Host:
     """A host whose container writes *lines*, then ends as told."""
 
-    def __init__(self, *lines, status="completed", document=None, during=None):
+    def __init__(
+        self, *lines, status="completed", document=None, during=None, knows=quotes, stopped=True
+    ):
+        self.knows, self.confirmed = knows, stopped
         self.lines, self.status, self.document = lines, status, document
         self.during, self.ran, self.stopped = during, [], []
         self.docker = SimpleNamespace(
@@ -108,6 +145,8 @@ class Host:
             error=None,
             output_path=str(output),
             result_document=self.document,
+            quotes_secret=self.knows,
+            workspace_stopped=self.confirmed,
         )
 
 
@@ -154,6 +193,41 @@ def test_a_spent_budget_keeps_the_answers_and_a_crash_stops_the_judge(tmp_path):
     assert "the container reached its budget" in late.problems
     crashed = containers(tmp_path, Host(status="failed")).ask("first", [("q1", "?")])
     assert crashed.stopped == "container failed, exit 1"
+
+
+@pytest.mark.parametrize(
+    ("facts", "why"),
+    [
+        ({"knows": None}, "the login's secrets are not all known"),
+        ({"stopped": False}, "the container is not known to have stopped"),
+    ],
+)
+def test_nothing_is_used_of_a_judge_whose_secrets_or_end_are_unknown(
+    tmp_path, monkeypatch, facts, why
+):
+    class Pool:
+        plugin_id = "karn-claude-login"
+
+        def acquire(self, held, **options):
+            return SimpleNamespace(directory=tmp_path, name="slot-1")
+
+        def ref(self, profile):
+            return "karn-claude-login/slot-1"
+
+    monkeypatch.setattr(judge_host, "_login_pool", lambda root, candidate: Pool())
+    monkeypatch.setattr(judge_host, "check_quietly", lambda *a, **k: None)
+    candidate = SimpleNamespace(plugins=(SimpleNamespace(row={"artifact": "x"}),), model="m")
+    document = {"failure_code": SECRET.decode()}
+    host = Host(ok("q1"), status="failed", document=document, **facts)
+    asked = containers(tmp_path, host, candidate).ask("first", [("q1", "?")])
+    assert asked.replies == {} and asked.stopped == "answers withheld: " + why
+    assert SECRET.decode() not in str(asked)
+
+
+def test_a_failure_code_no_judge_gives_is_not_repeated(tmp_path):
+    host = Host(ok("q1"), status="failed", document={"failure_code": SECRET.decode()})
+    asked = containers(tmp_path, host).ask("first", [("q1", "?")])
+    assert asked.stopped == "an unknown failure" and asked.replies == {"q1": "yes"}
 
 
 def test_stopping_ends_the_running_container_and_keeps_its_answers(tmp_path):

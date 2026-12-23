@@ -24,10 +24,10 @@ from silverquillm.karn.exclusions import load_exclusions
 from silverquillm.karn.records import KarnRunRecord, read_record
 from silverquillm.results_repo import InvalidRunRecordError, iter_run_dirs
 
-from .defects import TOMBSTONES, DefectList, read_defects, write_defects
+from .defects import TOMBSTONES, DefectList, read_item_defects, write_defects
 from .documents import ReviewFormatError
 from .findings import findings_digest, validate_review_block
-from .judgments import Judgments, read_judges, read_judgments, write_judgments
+from .judgments import Judges, Judgments, read_review_judgments, write_judgments
 from .layout import BENCHMARK_ID, Layout
 from .prompts import judging_version
 from .resolution import (
@@ -82,6 +82,8 @@ class Review:
     findings: list[dict]
     judgments: Judgments | None = None
     record: KarnRunRecord | None = field(default=None, repr=False)
+    problem: str | None = None
+    """Why its stored judgments cannot be used: they are damaged, or another review's."""
 
     @property
     def key(self) -> tuple[str, str]:
@@ -137,6 +139,16 @@ def _staged_item(manifest: dict) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _with_judgments(layout: Layout, review: Review) -> Review:
+    path = layout.judgment(review.candidate_hash, review.run_id)
+    if path.exists() or path.is_symlink():
+        try:
+            review.judgments = read_review_judgments(path, *review.key, review.item)
+        except (KarnError, OSError) as error:
+            review.problem = "unusable judgments: " + _reason(error)
+    return review
+
+
 def scan_reviews(
     results_repo: Path, *, runs=(), items=(), candidates=()
 ) -> tuple[list[Review], list[LeftOut]]:
@@ -171,14 +183,15 @@ def scan_reviews(
                     if block["findings_status"] != "valid":
                         reason = "findings_" + block["findings_status"]
                     else:
-                        path = layout.judgment(record.candidate.hash, record.run_id)
-                        review = Review(
-                            record.run_id,
-                            record.candidate.hash,
-                            block["item"],
-                            block["findings"],
-                            read_judgments(path) if path.exists() else None,
-                            record,
+                        review = _with_judgments(
+                            layout,
+                            Review(
+                                record.run_id,
+                                record.candidate.hash,
+                                block["item"],
+                                block["findings"],
+                                record=record,
+                            ),
                         )
             except (InvalidRunRecordError, KarnError) as error:
                 # Leaving a damaged review out would leave its claims out of the lists unnoticed.
@@ -251,12 +264,12 @@ def open_entries(
 
     The list must be written first. A run stopped before the answers were leaves entries that
     name this Finding and came after its answer: those are linked, not repeated. Once one of
-    them was merged or split, the Finding is asked about again instead, on the list as it is.
+    them was reworded, merged or split, the Finding is asked about again, on the list as it is.
     """
     entries, new = list(defects.entries), []
     linked: dict[int, dict | None] = {}
     for index, answer in unopened_claims(review.findings, defects, review.judgments, version):
-        value = answer["value"]
+        value, opened = answer["value"], []
         origin = {
             "kind": "finding",
             "candidate_hash": review.candidate_hash,
@@ -264,30 +277,25 @@ def open_entries(
             "finding": index,
         }
         there = review.judgments.lists[answer["list_version"]]
-        taken = {claim["entry"] for claim in value["uncovered"]}
         orphans = [
             entry
             for entry in defects.entries
-            if entry["origin"] == origin and entry["id"] not in there and entry["id"] not in taken
+            if entry["origin"] == origin and entry["id"] not in there
         ]
-        if any(entry["status"] in TOMBSTONES for entry in orphans):
-            linked[index] = None
-            continue
         claims = []
         for position, claim in enumerate(value["uncovered"]):
             if claim["entry"] is None:
                 made = claim_of(review.findings, index, value, position)
-                # The operator may have reworded an orphan meanwhile, so its place is enough.
-                orphan = next((e for e in orphans if e["claim"] == made), None) or next(
-                    iter(orphans), None
+                orphan = next(
+                    (e for e in orphans if e["claim"] == made and e["status"] not in TOMBSTONES),
+                    None,
                 )
                 if orphan is not None:
                     orphans.remove(orphan)
                     claim = {**claim, "entry": orphan["id"]}
-                else:
-                    entry_id = DefectList(defects.item, entries).next_id()
-                    new.append(entry_id)
-                    entries.append(
+                elif not orphans:
+                    entry_id = DefectList(defects.item, entries + opened).next_id()
+                    opened.append(
                         {
                             "id": entry_id,
                             "status": "pending",
@@ -299,6 +307,11 @@ def open_entries(
                     )
                     claim = {**claim, "entry": entry_id}
             claims.append(claim)
+        if orphans:
+            linked[index] = None
+            continue
+        entries += opened
+        new += [entry["id"] for entry in opened]
         linked[index] = {**answer, "value": {**value, "uncovered": claims}}
     answers = []
     for answer in review.judgments.answers:
@@ -345,10 +358,14 @@ class _Run:
         self.stopped: set[str] = set()
         self.closed: set[str] = set()
         """Items whose list took no entry, which is not tried again in this run."""
-        self.unsaved: set[tuple] = set()
-        """Reviews whose answers could not be stored, which are not asked for again."""
-        self.unreadable: dict[str, str] = {}
         self.report = JudgingReport()
+        self.unsaved: set[tuple] = set()
+        """Reviews whose answers cannot be read or stored, so none are asked for."""
+        for review in reviews:
+            if review.problem is not None:
+                self.unsaved.add(review.key)
+                self.report.problems.append(f"{review.run_id}: {review.problem}")
+        self.unreadable: dict[str, str] = {}
 
     def lists(self) -> dict[str, DefectList]:
         """The items' readable lists, read afresh each round: the operator may rule on entries
@@ -356,7 +373,7 @@ class _Run:
         found, self.unreadable = {}, {}
         for item in self.items():
             try:
-                found[item] = read_defects(self.layout.defects(item))
+                found[item] = read_item_defects(self.layout.defects(item), item)
             except (KarnError, OSError) as error:
                 self.unreadable[item] = _reason(error)
         return found
@@ -401,7 +418,7 @@ class _Run:
         try:
             if new:
                 # The version covers rulings too, so a ruling just saved is not written over.
-                if read_defects(path).version != defects.version:
+                if read_item_defects(path, review.item).version != defects.version:
                     return True
                 write_defects(path, changed)
                 self.report.opened[review.item] += new
@@ -515,7 +532,9 @@ class _Run:
             self.report.problems.append(f"{item}: unreadable Defect List: {reason}")
         for review in self.reviews:
             outcome = (
-                self.outcome(review, lists[review.item]) if review.item in lists else Incomplete(())
+                self.outcome(review, lists[review.item])
+                if review.item in lists and review.problem is None
+                else Incomplete(())
             )
             if isinstance(outcome, Incomplete):
                 self.report.incomplete[review.run_id] = outcome
@@ -528,6 +547,7 @@ def judge_reviews(
     results_repo: Path,
     judging: Judging,
     *,
+    in_use: Judges,
     tier: str,
     runs=(),
     items=(),
@@ -535,6 +555,8 @@ def judge_reviews(
 ) -> JudgingReport:
     """Ask the judges in use everything the selected reviews still need.
 
+    *in_use* names the judges that *judging* asks. The caller verified their builds against it,
+    so it is not read again: answers must carry the judges that gave them.
     Defect Lists gain pending entries unless *tier* locks them. An interruption is raised
     again once the answers already given are stored.
     """
@@ -543,7 +565,7 @@ def judge_reviews(
     if not layout.root.is_dir():
         raise KarnError(f"no reviews/{BENCHMARK_ID} in {results_repo}")
     with _exclusive(layout.root):
-        version = judging_version(read_judges(layout.judges))
+        version = judging_version(in_use)
         reviews, left_out = scan_reviews(results_repo, runs=runs, items=items)
         _refuse_unjudged(runs, reviews, left_out)
         judged = _Run(layout, reviews, judging, version, tier, report).run()

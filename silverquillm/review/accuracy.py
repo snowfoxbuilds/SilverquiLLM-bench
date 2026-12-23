@@ -1,8 +1,12 @@
 """How often the judges are right where they agree, against Findings labelled by hand.
 
 ``labels.json`` names, for each labelled Finding, every Defect List entry it reports, those
-its own claims became included. A label may name an entry since merged or split; it then
-stands for what replaced it.
+its own claims became included, and says whether it also claims something no entry covers. A
+label that names an entry since merged stands for the one it was merged into. After a split
+only a person can say which part the Finding reports, so the label is refused.
+
+The two judges are measured by what they answered themselves, each on the list it was shown,
+never by what the decider made of it.
 """
 
 from __future__ import annotations
@@ -13,23 +17,34 @@ from pathlib import Path
 
 from silverquillm.karn.definition import KarnError
 
-from .defects import read_defects
-from .documents import RUN_ID, fields, integer, matching, read_document, refuse, rows, sorted_unique
+from .defects import DefectList, read_item_defects
+from .documents import (
+    RUN_ID,
+    boolean,
+    fields,
+    integer,
+    matching,
+    read_document,
+    refuse,
+    rows,
+    sorted_unique,
+)
 from .judging import select_reviews
 from .judgments import ENTRY_ID, read_judges
 from .layout import Layout
 from .prompts import judging_version
-from .resolution import BOTH, Incomplete, Question, current_answers, resolve
+from .resolution import BOTH, Incomplete, Question, current_answers, resolve, same_answer
 
 THRESHOLD = 0.95
 
 
 def _label(value: object, where: str) -> dict:
-    label = fields(value, where, {"run_id", "finding", "entries"})
+    label = fields(value, where, {"run_id", "finding", "entries", "unlisted"})
     matching(label["run_id"], where + ".run_id", RUN_ID)
     integer(label["finding"], where + ".finding")
     named = rows(label["entries"], where + ".entries", lambda v, at: matching(v, at, ENTRY_ID))
     sorted_unique(named, where + ".entries")
+    boolean(label["unlisted"], where + ".unlisted")
     return label
 
 
@@ -66,15 +81,39 @@ class Direction:
         }
 
 
+def _labelled_entries(label: dict, defects: DefectList) -> set[str]:
+    """The active entries a label stands for."""
+    found = set()
+    for entry_id in label["entries"]:
+        about = f"{label['run_id']}:{label['finding']}:{entry_id}"
+        entry = defects.entry(entry_id)
+        if entry is None:
+            raise KarnError("label_names_no_entry:" + about)
+        while entry["status"] == "merged":
+            entry = defects.entry(entry["into"][0])
+        if entry["status"] == "split":
+            raise KarnError("label_names_split_entry:" + about)
+        found.add(entry["id"])
+    return found
+
+
+def _right(answer: dict, there: dict[str, str], entries: set[str], unlisted: bool) -> bool:
+    """Whether a judge's answer is the label's, on the list it was shown: an entry that came
+    later was then a claim no entry covered."""
+    return set(answer["entries"]) == entries & there.keys() and bool(answer["uncovered"]) == (
+        unlisted or bool(entries - there.keys())
+    )
+
+
 def measure_accuracy(results_repo: Path, labels: list[dict], tier: str) -> dict:
     """Both directions' accuracy where the first two judges agree, and how often the directions
     contradict each other. A defect's answer is checked only in a review labelled whole, since
     only then is it known which defects no Finding reports."""
     layout = Layout(results_repo)
     version = judging_version(read_judges(layout.judges))
-    by_run: dict[str, dict[int, list[str]]] = defaultdict(dict)
+    by_run: dict[str, dict[int, dict]] = defaultdict(dict)
     for label in labels:
-        by_run[label["run_id"]][label["finding"]] = label["entries"]
+        by_run[label["run_id"]][label["finding"]] = label
     findings, defects_asked = Direction(), Direction()
     conflicts = compared = 0
     reviews = defaultdict(list)
@@ -86,22 +125,29 @@ def measure_accuracy(results_repo: Path, labels: list[dict], tier: str) -> dict:
         review = next(iter(reviews[run_id]), None)
         if review is None or max(labelled) >= len(review.findings):
             raise KarnError("label_names_no_judged_finding:" + run_id)
-        defects = read_defects(layout.defects(review.item))
+        if review.problem is not None:
+            raise KarnError(f"labelled_review_unusable:{run_id}: {review.problem}")
+        defects = read_item_defects(layout.defects(review.item), review.item)
         outcome = resolve(review.findings, defects, review.judgments, version, tier)
         if isinstance(outcome, Incomplete):
             raise KarnError("labelled_review_not_fully_judged:" + run_id)
         conflicts, compared = conflicts + len(outcome.conflicts), compared + outcome.compared
         current = current_answers(review.findings, defects, review.judgments, version)
         truth = {}
-        for index, entries in labelled.items():
-            if any(defects.entry(entry_id) is None for entry_id in entries):
-                raise KarnError(f"label_names_no_entry:{run_id}:{index}")
-            truth[index] = {active for e in entries for active in defects.replacements(e)}
-            first, second = (current[Question("finding", index, judge)]["value"] for judge in BOTH)
+        for index, label in labelled.items():
+            truth[index] = _labelled_entries(label, defects)
+            first, second = (current[Question("finding", index, judge)] for judge in BOTH)
             findings.count(
-                first["entries"] == second["entries"]
-                and len(first["uncovered"]) == len(second["uncovered"]),
-                {*first["entries"], *outcome.opened.get(index, ())} == truth[index],
+                same_answer(first["value"], second["value"]),
+                all(
+                    _right(
+                        answer["value"],
+                        review.judgments.lists[answer["list_version"]],
+                        truth[index],
+                        label["unlisted"],
+                    )
+                    for answer in (first, second)
+                ),
                 f"{run_id} finding {index}",
             )
         if len(labelled) == len(review.findings):

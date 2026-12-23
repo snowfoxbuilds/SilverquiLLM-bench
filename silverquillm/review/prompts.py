@@ -120,15 +120,19 @@ def judging_version(judges: Judges) -> str:
 _FENCED = re.compile(r"```(?:json)?[ \t]*\n(.*)\n[ \t]*```", re.DOTALL)
 
 
-def _answer(reply: str, names: set[str]) -> dict:
-    """The reply's one JSON object. A code fence around the whole of it is dropped, since
-    models add one unasked; any other text beside the object makes the answer invalid."""
+def reply_value(reply: str) -> object:
+    """The JSON value a reply gives. A code fence around the whole of it is dropped, since
+    models add one unasked; any other text beside the value makes it no JSON."""
     stripped = reply.strip()
     fenced = _FENCED.fullmatch(stripped)
     try:
-        value = strict_json((fenced.group(1) if fenced else stripped).encode())
+        return strict_json((fenced.group(1) if fenced else stripped).encode())
     except (KarnError, UnicodeEncodeError, RecursionError):
         raise ReviewFormatError("the answer is not one JSON object") from None
+
+
+def _answer(reply: str, names: set[str]) -> dict:
+    value = reply_value(reply)
     answer = dict(fields(value, "answer", names, {REASONING}))
     answer.pop(REASONING, None)
     return answer

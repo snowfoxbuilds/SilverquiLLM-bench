@@ -241,6 +241,14 @@ def read_defects(path: Path) -> DefectList:
     return defects_from_document(read_document(path, {"item", "entries"}))
 
 
+def read_item_defects(path: Path, item: str) -> DefectList:
+    """*item*'s Defect List, refused when the file says it is another item's."""
+    defects = read_defects(path)
+    if defects.item != item:
+        refuse("item", f"names {defects.item} in the directory of {item}")
+    return defects
+
+
 def write_defects(path: Path, defects: DefectList) -> None:
     document = defects.to_document()
     defects_from_document(document)
