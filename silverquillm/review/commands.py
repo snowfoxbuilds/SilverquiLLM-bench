@@ -182,6 +182,8 @@ def judge_command(
     pending entry, unless the benchmark is Released. Exits 1 while a review still lacks an
     answer; run it again to ask what is left.
 
+    Do not edit a Defect List while this runs: an edit saved as it writes the list is lost.
+
     Only reviews that count in a score are judged: executed (completed or deadline), not
     excluded, with valid Findings. The others are counted by reason, and naming one with
     --run is refused.

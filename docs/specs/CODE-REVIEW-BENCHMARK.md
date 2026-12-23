@@ -136,15 +136,16 @@ Whenever both find a separate claim, the stronger model answers for that Finding
 Its answer then stands for the whole Finding, so a pending entry is in its words, and the disagreement statistics leave these Findings out.
 The two directions contradict each other when the judges agree on a defect and the answers that stand for the Findings say otherwise.
 Only a review that counts in a score is judged: it executed, no exclusion names it, and its Findings are valid.
-A Finding that was judged before an entry existed is asked about again only when a judge says it reports that entry, or when an entry it covered was merged, split or reworded.
+A Finding that was judged before an entry existed is asked about again only when a judge says it reports that entry and none of its own claims has become an entry, or when an entry it covered was merged away, split or reworded.
 The same holds for an entry its own claim became: once that entry no longer describes the claim, the claim would otherwise be lost with the old wording.
+Merging that entry into another settles the claim instead: the Finding then reports the entry it was merged into and is not asked again, so judges who keep calling the claim a separate one cannot open the duplicate anew.
 A judge is shown what was claimed and nothing else: no entry's status, ruling or evidence, and nothing about the review's author.
 Each question is asked in a session of its own, with every tool its CLI can turn off turned off, and an answer that breaks the format, names something the judge was not shown or quotes a secret of its login is refused and asked for again.
 The judges run on the same subscription logins as other runs (grilling 2026-12-22).
 Their answers are kept beside the Run Record as Regrades are, and the Findings in the record never change.
 
 About 100 hand-labelled Findings from the pilot check the judges, which must be at least 95% accurate where they agree; otherwise stronger judges replace them.
-A label names every entry the Finding reports and says whether it also claims something no entry covers, so a claim the judges invent counts against them.
+A label names every entry the Finding reports and says whether it also claims something no entry covers, so a claim the judges invent counts against them, and so does one they leave out.
 After an entry is split, only a person can say which part a Finding reports, so a label naming it must be made again.
 
 ### Adjudication
