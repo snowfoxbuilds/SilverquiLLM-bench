@@ -238,7 +238,7 @@ def test_counts_follow_the_current_ruling_and_skip_tombstones():
 def test_judge_health_is_over_what_could_have_gone_wrong():
     review = Review("run", "h", "r01", [finding("a"), finding("b"), finding("c")])
     # Five entries, one of them the review's own claim. Of the other four the judges differed
-    # on one, and one of the two that both directions were asked about is contradicted. One
+    # on one, and one of the three they agreed on is contradicted by the other direction. One
     # Finding is disputed, one cannot be compared.
     defects = DefectList("r01", [entry(f"d0{n}", "abcde"[n - 1]) for n in range(1, 6)])
     resolution = Resolution(
@@ -246,7 +246,7 @@ def test_judge_health_is_over_what_could_have_gone_wrong():
         opened={1: ("d05",)},
         disputed_defects=("d01",),
         conflicts=("d02",),
-        compared=2,
+        compared=3,
         disputed_findings=(0,),
         uncompared_findings=(1,),
     )
@@ -254,7 +254,7 @@ def test_judge_health_is_over_what_could_have_gone_wrong():
     assert judge_health([(review, resolution, defects), silent]) == {
         "defect_to_findings": {"disputed": 1, "compared": 4, "rate": 0.25},
         "finding_to_list": {"disputed": 1, "compared": 2, "rate": 0.5, "uncompared": 1},
-        "direction_conflicts": {"conflicts": 1, "compared": 2, "rate": 0.5},
+        "direction_conflicts": {"conflicts": 1, "compared": 3, "rate": 1 / 3},
     }
     assert judge_health([silent])["direction_conflicts"]["rate"] is None
 

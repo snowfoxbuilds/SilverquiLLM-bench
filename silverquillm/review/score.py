@@ -146,8 +146,7 @@ def judge_health(judged: Iterable[tuple[Review, Resolution, DefectList]]) -> dic
 
     Each rate is over the cases that could have gone wrong: an entry that stands for a review's
     own claim is not among them. Findings on which both judges stated separate claims are
-    counted apart, since nothing tells whether those claims are the same, and the directions
-    are compared only where a Finding was asked about an entry as it reads now.
+    counted apart, since nothing tells whether those claims are the same.
     """
     totals: Counter = Counter()
     for review, resolution, defects in judged:
