@@ -80,17 +80,21 @@ After an entry is split, only a person can say which part a Finding reports, so 
 A claim that no entry covers becomes a pending entry, so the same claim from a later review matches it and is adjudicated once (grilling 2026-12-22).
 A strong agent writes a reproduction, the grader runs it against the reviewed Workspace, its baseline and the Test Oracle Workspace, and the operator approves the ruling before it enters the Defect List.
 The three outcomes are kept as the entry's evidence.
-The baseline tells a defect the change introduced from one it inherited, which the other two cannot:
+The baseline tells a defect the change introduced from an older one, which the other two cannot, and that matters only where the fault lies in another card's own code or shows on no target card:
 
 | Reviewed Workspace | Baseline | Oracle | Ruling |
 | --- | --- | --- | --- |
 | Fails | Passes | Passes | Confirmed: the change introduced it |
-| Fails | Fails | Passes | Inherited: confirmed when a target-card Audited Test fails because of it, otherwise neutral |
-| Fails | Cannot tell: the scenario needs something the change added, such as a target card that is a stub in the baseline, or does not finish | Passes | Confirmed when the code shows that the change introduced it, or when it is inherited and a target-card Audited Test fails because of it; still pending while its origin is unknown |
+| Fails | Fails | Passes | Older than the change: confirmed when a target card misbehaves and the fix lies in a target card or the engine, otherwise neutral |
+| Fails | Cannot tell: the scenario needs something the change added, such as a target card that is a stub in the baseline, or does not finish | Passes | Confirmed when a target card misbehaves and the fix lies in a target card or the engine; otherwise it depends on the fault's origin, and stays pending while that is unknown |
 | Passes | Any | Passes | The scenario does not show the claim: still pending, unless it tests exactly what was claimed, which refutes it |
 | Any | Any | Fails or does not finish | The scenario or the oracle is wrong: still pending |
 
-- Confirmed: it becomes a listed defect, or a neutral one when it is an inherited defect that makes no target-card Audited Test fail.
+- Before a claim is confirmed or ruled neutral, someone who did not propose the ruling tries to refute it: the rule cited, what the test shows, where the fix lies, whether the change caused it where that matters, and whether it is a defect of its own. A wrong confirmed entry charges every reviewer for not reporting something untrue, so the lists aim to hold no false entry and accept that they are never complete.
+- Confirmed: it becomes a listed defect when it counts, and a neutral entry when it is unrelated to the implementation task ([What is reviewed](CODE-REVIEW-BENCHMARK.md#what-is-reviewed)).
+- Pending: a claim not shown to be true, and one whose origin decides whether it counts while that origin is unknown. Neutral is for what is known to be unrelated.
+  For example, another card fails in the reviewed Workspace and passes in the oracle, the baseline does not finish, and the code does not tell: the claim stays pending. Once its origin is shown, it is confirmed if the change broke the card and neutral if the card was already wrong.
+  When a target card misbehaves and the fix lies in a target card or the engine, the origin does not matter and the claim is confirmed.
 - Refuted: it becomes a known false claim.
   This takes a test showing the correct behaviour or a rule showing the claim is wrong.
 - Out of scope: a claim about style, missing tests, multiplayer or hypothetical cards becomes a neutral entry, since it breaks the prompt's rules without being false; it is counted and shown.

@@ -24,7 +24,7 @@ from .documents import (
     write_document,
     write_new_document,
 )
-from .layout import ITEM_ID, ROLES, item_role
+from .layout import ITEM_ID, ROLES
 
 FAMILIES = ("claude", "gpt")
 #: Each outcome of a test and the summary count that totals it.
@@ -59,9 +59,8 @@ class ReviewItem:
 
 def item_from_document(document: dict) -> ReviewItem:
     item_id = matching(document["id"], "id", ITEM_ID)
-    role = one_of(document["role"], "role", ROLES.values())
-    if role != item_role(item_id):
-        refuse("role", f"{item_id} must be {item_role(item_id)}")
+    # The id keeps its letter when an item changes role, since records name the item by it.
+    role = one_of(document["role"], "role", ROLES)
     source = fields(document["source"], "source", {"candidate_hash", "run_id"})
     return ReviewItem(
         id=item_id,
