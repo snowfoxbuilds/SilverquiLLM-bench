@@ -96,6 +96,28 @@ The Review Items never change, so the lists converge.
 
 The Defect Lists and the choice of Review Items live in the private Results Repo, which checks them itself; the code, prompt and Finding format are public (grilling 2026-12-22).
 
+### Files
+
+Everything private is under `reviews/fra-review/` in the Results Repo:
+
+| File | What it is for |
+| --- | --- |
+| `items/<item>/item.json` | Which Workspace Archive the Review Item is, whether it is scored or for practice, and what is stripped from it |
+| `items/<item>/test-results.json` | The frozen `pytest` results before and after its change |
+| `items/<item>/defects.json` | Its Defect List |
+| `judgments/<candidate-hash>/<run-id>.json` | The judges' answers about one review |
+| `judges.json` | The three judges in use |
+
+- A Review Item's id is opaque (`r01`, `p01`), so it says nothing about the implementation in a queue or a Run Record.
+- A Defect List entry keeps its id for good: one that is merged or split stays, naming what replaced it.
+- A judge's answer is tied to an entry's claim and not to its ruling, so a ruling never needs new judging.
+- Only answers are stored; Review Counts and scores are derived from them and the current Defect List.
+- The Findings themselves are in the Run Record.
+
+`silverquillm review check` validates these files, alone and against the archives and Run Records they name.
+It takes the locked fra-hard-v2 Workspace from the bench checkout, and refuses to run when Review Items exist but that Workspace cannot be read.
+It does not compare them with their earlier versions, so it does not enforce the Benchmark Tier.
+
 ### Judging
 
 Two inexpensive judges from different model families, Claude Haiku and GPT Luna, match Findings with the Defect List, neither knowing which candidate wrote them (grilling 2026-12-22).
