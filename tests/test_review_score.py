@@ -146,8 +146,12 @@ def test_a_pending_or_unlisted_claim_makes_the_score_provisional():
         reported("r03"),
     ]
     row = net_review_score(items, lists, reviews, "claude")
-    assert (row["pending_claims"], row["provisional"]) == (3.0, True)
+    assert (row["pending_claims"], row["provisional"], row["final"]) == (3.0, True, False)
     assert row["score"] == pytest.approx(1 / 3)
+    # The same reviews once the lists are locked: the score stands, and says what it leaves out.
+    final = net_review_score(items, lists, reviews, "claude", final=True)
+    changed = {"final": True, "provisional": False, "claims_never_ruled_on": 3.0}
+    assert final == {**{k: v for k, v in row.items() if k != "pending_claims"}, **changed}
 
 
 # A score over part of the Review Set is refused
@@ -269,9 +273,12 @@ class ScoredRepo(Repo):
             write_item(self.layout.item(item_id), item(item_id, family))
         self.write(entry("d01", "b", "false"), item="r02")
         self.write(entry("d01", "a"), item="p01")
-        config = root / "bench/benchmarks/fra-review/config.json"
-        config.parent.mkdir(parents=True)
-        config.write_text('{"tier": "Beta"}')
+        self.config = root / "bench/benchmarks/fra-review/config.json"
+        self.config.parent.mkdir(parents=True)
+        self.tier("Beta")
+
+    def tier(self, tier):
+        self.config.write_text(json.dumps({"tier": tier}))
 
     def record(self, run_id, item_id, *findings, model="claude-tester-1", budget=600, workspace="w", prompt="p",
                status="completed"):  # fmt: skip
@@ -380,14 +387,50 @@ def test_a_ruling_changes_the_score_and_what_it_compares_with_but_needs_no_judgi
     assert ruled["comparable"] != pending["comparable"]
 
 
-def test_released_claims_stay_pending_and_leave_the_denominator(repo):
+def standing(row):
+    names = ("final", "provisional", "pending_claims", "claims_never_ruled_on")
+    return {name: row[name] for name in names if name in row}
+
+
+def test_a_released_claim_without_an_entry_leaves_a_final_score_that_counts_it(repo):
     repo.record("one-r01", "r01", finding("a"), finding("new"))
     repo.record("one-r02", "r02")
+    repo.tier("Released")
     repo.judge(tier="Released")
+    assert len(repo.list().entries) == 1
     for _ in range(2):
-        row = score_reviews(repo.root, "Released")[0]
-        assert (row["score"], row["listed_defects"], row["pending_claims"]) == (1.0, 1, 1.0)
-        assert row["provisional"] is True
+        row = repo.score()[0]
+        assert (row["score"], row["listed_defects"]) == (1.0, 1)
+        assert standing(row) == {"final": True, "provisional": False, "claims_never_ruled_on": 1.0}
+    # Reopened, the claim can have its entry and be ruled on.
+    repo.tier("Benchmarking")
+    repo.judge(tier="Benchmarking")
+    assert standing(repo.score()[0]) == {"final": False, "provisional": True, "pending_claims": 1.0}
+
+
+@pytest.mark.parametrize("claims", [("new",), ()], ids=["a pending entry", "no unruled claim"])
+def test_release_ends_a_provisional_score_and_changes_no_other_figure(repo, claims):
+    repo.record("one-r01", "r01", finding("a"), *map(finding, claims))
+    repo.record("one-r02", "r02")
+    repo.judge()
+    unruled = float(len(claims))
+    rows = {}
+    for tier in ("Beta", "Benchmarking", "Released"):
+        repo.tier(tier)
+        rows[tier] = repo.score()[0]
+    for tier in ("Beta", "Benchmarking"):
+        assert standing(rows[tier]) == {
+            "final": False, "provisional": bool(claims), "pending_claims": unruled,
+        }  # fmt: skip
+    assert standing(rows["Released"]) == {
+        "final": True, "provisional": False, "claims_never_ruled_on": unruled,
+    }  # fmt: skip
+    assert len({(row["score"], row["listed_defects"], row["false_claims"]) for row in rows.values()}) == 1  # fmt: skip
+
+
+def test_an_unknown_tier_is_refused_even_with_nothing_to_score(repo):
+    with pytest.raises(KarnError, match="review_tier_unknown"):
+        score_reviews(repo.root, "released")
 
 
 def test_merging_two_entries_counts_their_defect_once(repo):

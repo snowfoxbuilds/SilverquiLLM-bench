@@ -270,6 +270,12 @@ def net_review_score_command(candidates, runs, each, bench_root, results_repo):
     one says why. A Review Item or Defect List that cannot be read, or a selected run
     without a readable record, stops the command and is named.
 
+    `provisional` is true while a claim still waits for a ruling; `pending_claims` counts them.
+    On a Released benchmark no claim can be ruled on any more, so `final` is true, the score
+    is never provisional, and the line has `claims_never_ruled_on` in place of
+    `pending_claims`: claims without an entry and entries still pending, neither found nor
+    false in the score. With --reviews, a review's pending claims are then never ruled on.
+
     Two scores compare only when their `comparable` blocks are equal, with one exception:
     `prompt_digest` covers the prompt as each reviewer got it, which names its own findings
     path, so it also differs between candidates whose output mounts differ.

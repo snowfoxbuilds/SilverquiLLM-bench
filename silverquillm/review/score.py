@@ -24,7 +24,7 @@ from .judging import Review, scan_reviews
 from .judgments import read_judges
 from .layout import Layout
 from .prompts import judging_version
-from .resolution import Incomplete, Resolution, resolve
+from .resolution import Incomplete, Resolution, lists_locked, resolve
 
 #: The scored Review Items a Net Review Score is over (CODE-REVIEW-BENCHMARK.md).
 REVIEW_SET_SIZE = 10
@@ -180,9 +180,13 @@ def net_review_score(
     reviews: Sequence[tuple[Review, Resolution | Incomplete | None]],
     family: str,
     set_size: int | None = None,
+    final: bool = False,
 ) -> dict:
     """One candidate's score over the scored *items*, or why there is none; *set_size* is how
-    many the Review Set must have.
+    many the Review Set must have, and *final* whether the Defect Lists are locked.
+
+    A final score names its unruled claims differently: none of them can be ruled on any more,
+    so they neither make it provisional nor may read as still open.
 
     *reviews* are of one candidate at one budget. An outcome is None when the review's item
     has no Defect List. Practice items and their reviews are left out.
@@ -241,8 +245,9 @@ def net_review_score(
     return {
         "available": True,
         **total.to_dict(),
-        "pending_claims": float(total.pending),
-        "provisional": total.pending > 0,
+        "final": final,
+        "provisional": total.pending > 0 and not final,
+        "claims_never_ruled_on" if final else "pending_claims": float(total.pending),
         "neutral": {reason: float(count) for reason, count in total.neutral.items()},
         "in_test_results": {
             "listed_defects": total.listed_in_test_results,
@@ -311,6 +316,7 @@ def score_reviews(
 ) -> list[dict]:
     """One row per candidate and budget with a recorded review, after its reviews' own rows
     when *each* is set. Runs left out are named in their candidate's row, with the reason."""
+    final = lists_locked(tier)
     layout = Layout(results_repo)
     items, lists = _load(layout)
     version = judging_version(read_judges(layout.judges))
@@ -355,7 +361,7 @@ def score_reviews(
                 "kind": "score",
                 **about,
                 **net_review_score(
-                    items, lists, group, about.get("family", UNKNOWN_FAMILY), REVIEW_SET_SIZE
+                    items, lists, group, about.get("family", UNKNOWN_FAMILY), REVIEW_SET_SIZE, final
                 ),
                 "comparable": {
                     **comparable,
