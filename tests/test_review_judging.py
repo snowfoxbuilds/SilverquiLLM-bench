@@ -48,7 +48,13 @@ from .test_monitor import valid_record
 
 RULING = {"by": "operator", "date": "2026-12-22", "note": "Settled."}
 FAULT = re.compile(r"fault-\w+")
-OWN = {"confirmed": {"in_test_results": False}, "neutral": {"neutral_reason": "inherited"}}
+
+
+def own(entry_id: str, status: str) -> dict:
+    """The keys only an entry of *status* has."""
+    if status == "confirmed":
+        return {"in_test_results": False, "root_cause": "c" + entry_id[1:]}
+    return {"neutral_reason": "inherited"} if status == "neutral" else {}
 
 
 def finding(*faults: str) -> dict:
@@ -79,7 +85,7 @@ def entry(entry_id: str, fault: str, status: str = "confirmed", **changes) -> di
         "evidence": [{"kind": "reproduction", "value": "SECRET evidence"}],
         "origin": {"kind": "audited_tests"},
         "ruling": None if status == "pending" else dict(RULING),
-        **OWN.get(status, {}),
+        **own(entry_id, status),
         **changes,
     }
 
@@ -609,7 +615,7 @@ def test_stopping_between_the_list_and_the_answers_opens_no_second_entry(
 
 
 def merge(entries: dict, entry_id: str, into: str) -> None:
-    for key in ("in_test_results", "neutral_reason"):
+    for key in ("in_test_results", "root_cause", "neutral_reason"):
         entries[entry_id].pop(key, None)
     entries[entry_id].update(status="merged", into=[into], ruling=dict(RULING))
 
@@ -873,7 +879,9 @@ def test_a_split_asks_every_review_about_the_new_entries(repo, status):
     repo.review("two", finding("else"))
     repo.judge(TokenJudges(first_finding=_no_more, second_finding=_no_more))
     before = {e["id"]: e for e in repo.list().entries}
-    tombstone = {k: v for k, v in before["d01"].items() if k not in ("in_test_results",)}
+    tombstone = {
+        k: v for k, v in before["d01"].items() if k not in ("in_test_results", "root_cause")
+    }
     tombstone.pop("neutral_reason", None)
     tombstone.update(status="split", into=["d08", "d09"], ruling=dict(RULING))
     others = [e for e in before.values() if e["id"] != "d01"]
@@ -902,7 +910,7 @@ def test_a_merge_asks_every_review_about_the_entry_that_now_stands_for_both(repo
     assert repo.outcome("two").reported == {"d02": (0,)}
 
     def merge(entries):
-        for key in ("in_test_results", "neutral_reason"):
+        for key in ("in_test_results", "root_cause", "neutral_reason"):
             entries["d02"].pop(key, None)
         entries["d02"].update(status="merged", into=["d01"], ruling=dict(RULING))
 
@@ -1043,7 +1051,7 @@ def test_ruling_on_the_entry_a_finding_opened_asks_nothing(judged, status):
             status=status,
             ruling=dict(RULING),
             evidence=[{"kind": "rule", "value": "x"}],
-            **OWN.get(status, {}),
+            **own("d02", status),
         )
     )
     assert not judged.judge()[1].asked
@@ -1330,7 +1338,7 @@ def test_a_label_follows_a_merge_and_is_refused_after_a_split(repo):
     assert measure_accuracy(repo.root, row, "Beta")["finding_to_list"]["accuracy"] == 1
 
     def split(entries):
-        entries["d01"].pop("in_test_results")
+        del entries["d01"]["in_test_results"], entries["d01"]["root_cause"]
         entries["d01"].update(status="split", into=["d03", "d04"], ruling=dict(RULING))
         entries.update(d03=entry("d03", "a"), d04=entry("d04", "b"))
 
