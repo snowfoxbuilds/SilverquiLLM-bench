@@ -19,17 +19,17 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
-from silverquillm.karn.definition import KarnError, read_regular, strict_json
+from silverquillm.karn.definition import KarnError, canonical, read_regular, strict_json
 from silverquillm.karn.exclusions import load_exclusions
 from silverquillm.karn.records import KarnRunRecord, read_record
 from silverquillm.results_repo import InvalidRunRecordError, iter_run_dirs
 
-from .defects import TOMBSTONES, DefectList, read_item_defects, write_defects
+from .defects import DefectList, read_item_defects, write_defects
 from .documents import ReviewFormatError
 from .findings import findings_digest, validate_review_block
 from .judgments import Judges, Judgments, read_review_judgments, write_judgments
 from .layout import BENCHMARK_ID, Layout
-from .prompts import judging_version
+from .prompts import MAX_UNCOVERED, judging_version
 from .resolution import (
     Incomplete,
     Question,
@@ -41,6 +41,7 @@ from .resolution import (
     read_reply,
     resolve,
     shown,
+    still_carries,
     subject_digest,
     unopened_claims,
 )
@@ -261,6 +262,24 @@ def with_answers(
     )
 
 
+def _claims_again(
+    defects: DefectList, own: list[dict], matched: list[str], made: list[dict]
+) -> list[dict]:
+    """The separate claims *made* of a Finding as they are stored, each with the entry it
+    already has among the Finding's *own*, or none.
+
+    A Finding asked again may state its claims in other words. As many as it has unmatched
+    entries are taken for those entries' claims, or judges who never match an entry they were
+    shown would open another each time. A Finding never has more entries than one answer may
+    state claims, so asking ends whatever the judges say.
+    """
+    spare = [e for e in own if defects.standing(e["id"])["id"] not in matched]
+    if len(made) <= len(spare) or (own and len(own) + len(made) > MAX_UNCOVERED):
+        return [{"claim": e["claim"]["scenario"], "entry": e["id"]} for e in spare or own]
+    known = {canonical(entry["claim"]): entry["id"] for entry in own}
+    return [{"claim": c["scenario"], "entry": known.get(canonical(c))} for c in made]
+
+
 def open_entries(
     review: Review, defects: DefectList, version: str
 ) -> tuple[DefectList, Judgments, list[str]]:
@@ -268,13 +287,12 @@ def open_entries(
     linked to them, and the ids that are new.
 
     The list must be written first. A run stopped before the answers were leaves entries that
-    name this Finding and came after its answer: those are linked, not repeated. Once one of
-    them was reworded, merged or split, the Finding is asked about again, on the list as it is.
+    name this Finding: those are linked, not repeated, unless one was reworded or split since,
+    when the Finding is asked about again on the list as it is.
     """
     entries, new = list(defects.entries), []
     linked: dict[int, dict | None] = {}
     for index, answer in unopened_claims(review.findings, defects, review.judgments, version):
-        value, opened = answer["value"], []
         origin = {
             "kind": "finding",
             "candidate_hash": review.candidate_hash,
@@ -282,41 +300,37 @@ def open_entries(
             "finding": index,
         }
         there = review.judgments.lists[answer["list_version"]]
-        orphans = [
-            entry
-            for entry in defects.entries
-            if entry["origin"] == origin and entry["id"] not in there
-        ]
-        claims = []
-        for position, claim in enumerate(value["uncovered"]):
-            if claim["entry"] is None:
-                made = claim_of(review.findings, index, value, position)
-                orphan = next(
-                    (e for e in orphans if e["claim"] == made and e["status"] not in TOMBSTONES),
-                    None,
-                )
-                if orphan is not None:
-                    orphans.remove(orphan)
-                    claim = {**claim, "entry": orphan["id"]}
-                elif not orphans:
-                    entry_id = DefectList(defects.item, entries + opened).next_id()
-                    opened.append(
-                        {
-                            "id": entry_id,
-                            "status": "pending",
-                            "claim": made,
-                            "evidence": [],
-                            "origin": origin,
-                            "ruling": None,
-                        }
-                    )
-                    claim = {**claim, "entry": entry_id}
-            claims.append(claim)
-        if orphans:
+        own, changed = [], False
+        for entry in defects.entries:
+            if entry["origin"] == origin:
+                stated = entry["claim"]["scenario"]
+                if still_carries(defects, entry["id"], review.findings[index], stated):
+                    own.append(entry)
+                else:
+                    changed = changed or entry["id"] not in there
+        if changed:
             linked[index] = None
             continue
-        entries += opened
-        new += [entry["id"] for entry in opened]
+        value = answer["value"]
+        made = [
+            claim_of(review.findings[index], value, position)
+            for position in range(len(value["uncovered"]))
+        ]
+        claims = _claims_again(defects, own, value["entries"], made)
+        for claim, wording in zip(claims, made, strict=False):
+            if claim["entry"] is None:
+                claim["entry"] = DefectList(defects.item, entries).next_id()
+                entries.append(
+                    {
+                        "id": claim["entry"],
+                        "status": "pending",
+                        "claim": wording,
+                        "evidence": [],
+                        "origin": origin,
+                        "ruling": None,
+                    }
+                )
+                new.append(claim["entry"])
         linked[index] = {**answer, "value": {**value, "uncovered": claims}}
     answers = []
     for answer in review.judgments.answers:

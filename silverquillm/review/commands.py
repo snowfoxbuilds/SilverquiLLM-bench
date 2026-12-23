@@ -251,6 +251,7 @@ def judge_accuracy_command(bench_root, results_repo):
     """Compare the judges with the hand-labelled Findings in labels.json, as JSON.
 
     Accuracy counts only the answers on which the first two judges agree, in each direction.
+    Findings in which both state a separate claim are counted as uncompared, and in no accuracy.
     """
     from .accuracy import measure_accuracy, read_labels
     from .judging import benchmark_tier

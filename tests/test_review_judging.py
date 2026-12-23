@@ -6,7 +6,9 @@ tokens, so the prompts, the parsing and the loop are tested together. No model i
 
 from __future__ import annotations
 
+import contextlib
 import json
+import random
 import re
 from collections import Counter
 from pathlib import Path
@@ -273,15 +275,171 @@ def test_judges_who_differ_on_a_defect_are_settled_by_the_decider(repo):
     _, judges = repo.judge(TokenJudges(first_defect=no))
     outcome = repo.outcome("one")
     assert outcome.reported == {"d01": (0,)} and outcome.disputed_defects == ("d01",)
-    assert Counter(judges.asked)["decider", "defect"] == 1
+    assert outcome.conflicts == () and outcome.compared == 0
+    assert [kind for role, kind in judges.asked if role == "decider"] == ["finding"]
 
 
-def test_directions_that_contradict_are_settled_by_the_decider_and_counted(repo):
-    repo.review("one", finding("a"))
-    no = lambda prompt, reply: {"reported": False, "findings": []}
-    repo.judge(TokenJudges(first_defect=no, second_defect=no, decider_defect=no))
+def test_an_entry_the_review_opened_is_in_no_statistic(repo):
+    repo.review("one", finding("new"))
+    denied = lambda prompt, reply: {"reported": False, "findings": []}
+    _, judges = repo.judge(TokenJudges(first_defect=denied))
     outcome = repo.outcome("one")
-    assert outcome.reported == {} and outcome.conflicts == ("d01",) and outcome.compared == 1
+    assert outcome.reported == {"d02": (0,)} and outcome.compared == 1  # d01 alone
+    assert outcome.disputed_defects == () == outcome.conflicts
+    assert Counter(judges.asked)["decider", "finding"] == 1
+
+
+def test_judges_who_name_different_findings_are_settled_by_the_decider(repo):
+    repo.review("one", finding("b"), finding("b"))
+    repo.write(entry("d01", "a"), entry("d02", "b"))
+    says = lambda *named: lambda prompt, reply: {"reported": True, "findings": list(named)}
+    report, judges = repo.judge(TokenJudges(first_defect=says(0), second_defect=says(1)))
+    assert repo.outcome("one").reported == {"d02": (0, 1)} and not report.opened
+    assert Counter(judges.asked)["decider", "finding"] == 2
+
+
+def _wrong_match() -> dict:
+    """Both judges match every Finding to d01 alone; asked about d01, they say none reports it."""
+    says = saying(["d01"])
+    denied = lambda prompt, reply: {"reported": False, "findings": []}
+    return {
+        "first_finding": says,
+        "second_finding": says,
+        "first_defect": denied,
+        "second_defect": denied,
+    }
+
+
+@pytest.mark.parametrize("tier", TIERS)
+@pytest.mark.parametrize("stopped", [False, True])
+def test_a_finding_whose_only_match_is_rejected_keeps_its_claim(repo, monkeypatch, tier, stopped):
+    repo.review("one", finding("b"))
+    wrong = _wrong_match()
+    if stopped:
+        report, _ = repo.judge(TokenJudges(**wrong, decider_finding=lambda *a: None), tier)
+        lacking = [(q.kind, q.judge) for q in report.incomplete["one"].missing]
+        assert lacking == [("finding", "decider")]
+    repo.judge(TokenJudges(**wrong), tier)
+    outcome = repo.outcome("one", tier)
+    assert outcome.conflicts == ("d01",) and outcome.compared == 1
+    if tier == "Released":
+        assert outcome.reported == {} and outcome.unlisted == ((0, "fault-b"),)
+    else:
+        assert outcome.reported == {"d02": (0,)} and outcome.opened == {0: ("d02",)}
+        assert repo.list().entry("d02")["status"] == "pending"
+    assert not repo.judge(TokenJudges(**wrong), tier)[1].asked
+
+
+@pytest.mark.parametrize("tier", TIERS)
+def test_a_match_the_finding_direction_missed_is_not_a_second_claim(repo, tier):
+    """The judges call the fault separate, though asked about d01 they recognize it."""
+    repo.review("one", finding("a"))
+    says = saying([], "fault-a, said otherwise")
+    repo.judge(TokenJudges(first_finding=says, second_finding=says), tier)
+    outcome = repo.outcome("one", tier)
+    assert outcome.reported == {"d01": (0,)} and outcome.unlisted == () == outcome.conflicts
+
+
+@pytest.mark.parametrize("tier", TIERS)
+def test_the_deciders_one_answer_counts_a_fault_once_even_when_it_is_wrong(repo, tier):
+    repo.review("one", finding("a"))
+    says = saying([], "fault-a, said otherwise")
+    kinds = ("first_finding", "second_finding", "decider_finding")
+    repo.judge(TokenJudges(**dict.fromkeys(kinds, says)), tier)
+    outcome = repo.outcome("one", tier)
+    assert outcome.conflicts == ("d01",)
+    assert len(outcome.reported) + len(outcome.unlisted) == 1 and "d01" not in outcome.reported
+
+
+class RandomJudges(TokenJudges):
+    """Judges whose every answer is valid and random, or missing."""
+
+    def __init__(self, rng: random.Random, silent: float):
+        super().__init__()
+        self.rng, self.silent, self.calls = rng, silent, 0
+
+    def ask(self, role, questions):
+        self.calls += 1
+        assert self.calls < 2000, "asking never ends"
+        return super().ask(role, questions)
+
+    def honest(self, prompt):
+        rng = self.rng
+        some = lambda values: [value for value in values if rng.random() < 0.4]
+        if "<defect>" in prompt:
+            kind, named = "defect", some([f["index"] for f in block(prompt, "findings")])
+            reply = {"reported": bool(named), "findings": named}
+        else:
+            kind, covered = "finding", some([row["id"] for row in block(prompt, "list")])
+            claims = [f"claim {rng.random()}" for _ in range(rng.choice([0, 0, 1, 2]))]
+            reply = {"entries": covered, "uncovered": claims or ([] if covered else ["it"])}
+        return kind, "no answer" if rng.random() < self.silent else reply
+
+
+def _operator(repo: Repo, rng: random.Random) -> None:
+    entries = {e["id"]: e for e in repo.list().entries}
+    one, *others = rng.sample(repo.list().active(), len(repo.list().active()))
+    if others and rng.random() < 0.6:
+        merge(entries, one["id"], others[0]["id"])
+    else:
+        merge(entries, one["id"], one["id"])
+        parts = [f"d{len(entries) + n:02d}" for n in (1, 2)]
+        entries[one["id"]].update(status="split", into=parts)
+        entries.update({part: entry(part, part, "pending") for part in parts})
+    repo.write(*entries.values())
+
+
+def _answers_that_stand(repo: Repo, tier: str) -> None:
+    """Each Finding reports and claims exactly what one stored answer about it says."""
+    review = select_reviews(repo.root)[0]
+    outcome, defects = repo.outcome("one", tier), repo.list()
+    for index in range(len(review.findings)):
+        matched = {e for e, named in outcome.reported.items() if index in named}
+        claims = [claim for i, claim in outcome.unlisted if i == index]
+        assert matched or claims
+        assert (matched, claims) in [
+            (
+                {*value["entries"]}
+                | {defects.standing(c["entry"])["id"] for c in value["uncovered"] if c["entry"]},
+                [c["claim"] for c in value["uncovered"] if c["entry"] is None],
+            )
+            for value in (
+                a["value"]
+                for a in review.judgments.answers
+                if (a["question"], a["subject"]) == ("finding", index)
+            )
+        ]
+
+
+@pytest.mark.parametrize("tier", ["Beta", "Released"])
+@pytest.mark.parametrize("seed", range(25))
+def test_every_finding_ends_with_a_match_or_a_claim_from_one_answer(repo, monkeypatch, tier, seed):
+    rng = random.Random(seed)
+    repo.write(entry("d01", "a"), entry("d02", "b"))
+    repo.review("one", *(finding("a", "b") for _ in range(rng.randint(1, 3))))
+    real = judging_module.write_defects, judging_module.write_judgments
+
+    def dying(write):
+        def write_or_die(*args):
+            if rng.random() < 0.1:
+                raise KeyboardInterrupt
+            write(*args)
+            if rng.random() < 0.1:
+                raise KeyboardInterrupt
+
+        return write_or_die
+
+    for turn in range(6):
+        with monkeypatch.context() as patch:
+            patch.setattr(judging_module, "write_defects", dying(real[0]))
+            patch.setattr(judging_module, "write_judgments", dying(real[1]))
+            with contextlib.suppress(KeyboardInterrupt):
+                repo.judge(RandomJudges(rng, silent=0.2), tier)
+        assert not repo.judge(RandomJudges(rng, silent=0), tier)[0].incomplete
+        _answers_that_stand(repo, tier)
+        assert not repo.judge(tier=tier)[1].asked
+        if turn < 5:
+            _operator(repo, rng)
 
 
 def test_judges_who_count_uncovered_claims_differently_are_settled_by_the_decider(repo):
@@ -788,7 +946,8 @@ def test_merging_a_duplicate_ends_it_even_when_the_judges_would_repeat_it(
     repo.review("one", finding(*claimed))
     report, _ = repo.judge(_stubborn())
     assert report.opened == {"r01": ["d02"]}
-    assert repo.outcome("one").reported == {"d01": (0,), "d02": (0,)}
+    matched = {"d01": (0,)} if "b" in claimed else {}
+    assert repo.outcome("one").reported == {**matched, "d02": (0,)}
 
     def operator(entries):
         merge(entries, gone, kept)
@@ -811,7 +970,7 @@ def test_merging_a_duplicate_ends_it_even_when_the_judges_would_repeat_it(
 @pytest.mark.parametrize("claimed", [("a",), ("a", "b")])
 @pytest.mark.parametrize("apart", [False, True])
 def test_judges_who_repeat_themselves_open_one_duplicate_for_each_finding(repo, claimed, apart):
-    """Each duplicate is reported by the other Finding too, which must not ask it again."""
+    """Each duplicate is reported by the other Finding too, which must not go on for ever."""
     if apart:
         repo.review("one", finding(*claimed))
         repo.review("two", finding(*claimed))
@@ -827,9 +986,8 @@ def test_judges_who_repeat_themselves_open_one_duplicate_for_each_finding(repo, 
 
     judges.ask = ask
     assert repo.judge(judges)[0].opened == {"r01": ["d02", "d03"]}
-    outcome = repo.outcome("one")
-    # The first Finding was never shown d03, so nothing contradicts the judges about it.
-    assert outcome.reported.keys() == {"d01", "d02", "d03"} and "d03" not in outcome.conflicts
+    matched = {"d01"} if "b" in claimed else set()
+    assert repo.outcome("one").reported.keys() == matched | ({"d02"} if apart else {"d02", "d03"})
 
     def operator(entries):
         merge(entries, "d02", "d01")
@@ -1088,7 +1246,9 @@ def test_accuracy_counts_only_what_the_judges_agree_on(judged):
     )
     measured = measure_accuracy(judged.root, labelled, "Beta")
     by_finding, by_defect = measured["finding_to_list"], measured["defect_to_findings"]
-    assert (by_finding["asked"], by_finding["agreed"], by_finding["accurate"]) == (4, 4, 3)
+    # Both called the new fault a separate claim, in words nothing can compare.
+    assert (by_finding["asked"], by_finding["uncompared"]) == (4, 1)
+    assert (by_finding["agreed"], by_finding["accurate"]) == (3, 2)
     assert by_finding["wrong"] == ["two finding 0"] and by_finding["meets_threshold"] is False
     # The judges differ on d01 in the third review, so that answer is not counted.
     assert (by_defect["asked"], by_defect["agreed"], by_defect["accurate"]) == (6, 5, 4)
@@ -1111,85 +1271,73 @@ def test_labels_must_name_judged_findings_and_entries(judged):
             measure_accuracy(judged.root, labels(judged, row), "Beta")
 
 
-def released(repo: Repo, *claims: str, says_more: bool) -> dict:
-    """The accuracy on a Released list of judges who all give *claims* beside d01."""
-    repo.review("one", finding("a"))
-    says = saying(["d01"], *claims)
+def _uncomparable(repo: Repo) -> list[tuple]:
+    """A Finding of which both judges match d01 and invent the rest, each its own way."""
+    repo.review("one", finding("a", "b"))
     repo.judge(
-        TokenJudges(first_finding=says, second_finding=says, decider_finding=says), "Released"
+        TokenJudges(
+            first_finding=saying(["d01"], "fault-c"), second_finding=saying(["d01"], "fault-x")
+        )
     )
-    row = ("one", 0, ["d01"], *([True] if says_more else []))
-    return measure_accuracy(repo.root, labels(repo, row), "Released")["finding_to_list"]
+    assert repo.outcome("one").reported == {"d01": (0,), "d02": (0,)}
+    return [("one", 0, ["d01", "d02"])]
 
 
-def test_a_claim_the_judges_invented_is_an_error(repo):
-    measured = released(repo, "fault-invented", says_more=False)
-    assert (measured["agreed"], measured["accurate"]) == (1, 0)
+def test_separate_claims_no_one_can_compare_are_no_measure_of_the_judges(repo):
+    measured = measure_accuracy(repo.root, labels(repo, *_uncomparable(repo)), "Beta")
+    assert measured["finding_to_list"] == {
+        "asked": 1,
+        "uncompared": 1,
+        "agreed": 0,
+        "accurate": 0,
+        "accuracy": None,
+        "meets_threshold": None,
+        "wrong": [],
+    }
 
 
-def test_a_claim_off_the_list_that_the_label_expects_is_right(repo):
-    measured = released(repo, "fault-real", says_more=True)
-    assert (measured["agreed"], measured["accurate"]) == (1, 1)
+def test_uncompared_findings_leave_the_others_accuracy_as_it_is(repo):
+    rows = _uncomparable(repo)
+    repo.review("two", finding("a"), finding("b"))
+    repo.judge()
+    rows += [("two", 0, ["d01"]), ("two", 1, ["d01"])]
+    measured = measure_accuracy(repo.root, labels(repo, *rows), "Beta")["finding_to_list"]
+    assert (measured["asked"], measured["uncompared"]) == (3, 1)
+    assert (measured["agreed"], measured["accurate"], measured["accuracy"]) == (2, 1, 0.5)
 
 
-def test_a_claim_off_the_list_that_the_judges_missed_is_an_error(repo):
-    measured = released(repo, says_more=True)
-    assert (measured["agreed"], measured["accurate"]) == (1, 0)
-
-
-def test_the_judges_are_measured_by_their_own_answers_and_not_the_deciders(repo):
-    repo.review("one", finding("a"))
-    says = saying(["d01"], "fault-invented")
-    repo.judge(TokenJudges(first_finding=says, second_finding=says), "Released")
-    # The decider dropped the claim, but both judges had made it.
-    assert repo.outcome("one", "Released").unlisted == ()
-    row = labels(repo, ("one", 0, ["d01"]))
-    assert measure_accuracy(repo.root, row, "Released")["finding_to_list"]["accuracy"] == 0
-
-
-@pytest.mark.parametrize(
-    "stated, more, right",
-    [
-        (("fault-x",), False, False),
-        (("fault-x", "fault-y"), False, True),
-        (("fault-x", "fault-y", "fault-z"), False, False),
-        (("fault-x", "fault-y"), True, False),
-        (("fault-x", "fault-y", "fault-z"), True, True),
-    ],
-)
-def test_a_judge_must_state_each_claim_the_list_did_not_have(repo, stated, more, right):
-    repo.review("one", finding("a", "x", "y"))
-    says = saying(["d01"], *stated)
+@pytest.mark.parametrize("named, more", [(["d01"], True), (["d01", "d02"], False)])
+def test_a_claim_both_judges_left_out_is_an_error(repo, named, more):
+    repo.write(entry("d01", "a"))
+    repo.review("one", finding("a", "b"))
+    says = saying(["d01"])
     repo.judge(TokenJudges(first_finding=says, second_finding=says))
-    row = labels(repo, ("one", 0, ["d01", "d02", "d03"], *([True] if more else [])))
+    repo.write(entry("d01", "a"), entry("d02", "elsewhere"))
+    repo.judge()
+    row = labels(repo, ("one", 0, named, *([True] if more else [])))
     measured = measure_accuracy(repo.root, row, "Beta")["finding_to_list"]
-    assert (measured["agreed"], measured["accurate"]) == (1, int(right))
+    assert (measured["agreed"], measured["accurate"]) == (1, 0)
 
 
 def test_a_label_follows_a_merge_and_is_refused_after_a_split(repo):
-    repo.review("one", finding("a"), finding("new"), finding("new"))
+    repo.write(entry("d01", "a"), entry("d02", "b"))
+    repo.review("one", finding("b"))
     repo.judge()
-    row = labels(repo, ("one", 2, ["d03"]))
-    repo.edit(lambda e: merge(e, "d03", "d02"))
+    row = labels(repo, ("one", 0, ["d02"]))
+    repo.edit(lambda e: merge(e, "d02", "d01"))
     repo.judge()
     assert measure_accuracy(repo.root, row, "Beta")["finding_to_list"]["accuracy"] == 1
 
     def split(entries):
-        entries["d02"].update(status="split", into=["d04", "d05"], ruling=dict(RULING))
-        entries.update(d04=entry("d04", "other"), d05=entry("d05", "new"))
+        entries["d01"].pop("in_test_results")
+        entries["d01"].update(status="split", into=["d03", "d04"], ruling=dict(RULING))
+        entries.update(d03=entry("d03", "a"), d04=entry("d04", "b"))
 
     repo.edit(split)
     repo.judge()
     # Which of the two the Finding reports, only a person can say.
-    with pytest.raises(KarnError, match="label_names_split_entry:one:2:d03"):
+    with pytest.raises(KarnError, match="label_names_split_entry:one:0:d02"):
         measure_accuracy(repo.root, row, "Beta")
-
-
-def test_a_claim_merged_into_an_entry_the_judges_were_shown_was_a_miss(judged):
-    row = labels(judged, ("one", 1, ["d02"]))
-    judged.edit(lambda e: merge(e, "d02", "d01"))
-    judged.judge()
-    assert measure_accuracy(judged.root, row, "Beta")["finding_to_list"]["accuracy"] == 0
 
 
 def test_a_label_says_whether_the_finding_claims_more(repo):

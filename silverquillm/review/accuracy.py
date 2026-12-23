@@ -33,7 +33,7 @@ from .judging import select_reviews
 from .judgments import ENTRY_ID, read_judges
 from .layout import Layout
 from .prompts import judging_version
-from .resolution import BOTH, Incomplete, Question, current_answers, resolve, same_answer
+from .resolution import BOTH, Incomplete, Question, current_answers, resolve
 
 THRESHOLD = 0.95
 
@@ -58,6 +58,8 @@ def read_labels(path: Path) -> list[dict]:
 @dataclass
 class Direction:
     asked: int = 0
+    uncompared: int = 0
+    """Agreements that rest on separate claims, which nothing can show to mean the same."""
     agreed: int = 0
     accurate: int = 0
     wrong: list[str] = field(default_factory=list)
@@ -73,6 +75,7 @@ class Direction:
         accuracy = self.accurate / self.agreed if self.agreed else None
         return {
             "asked": self.asked,
+            "uncompared": self.uncompared,
             "agreed": self.agreed,
             "accurate": self.accurate,
             "accuracy": accuracy,
@@ -94,15 +97,6 @@ def _labelled_entries(label: dict, defects: DefectList) -> set[str]:
             raise KarnError("label_names_split_entry:" + about)
         found.add(entry["id"])
     return found
-
-
-def _right(answer: dict, there: dict[str, str], entries: set[str], unlisted: bool) -> bool:
-    """Whether a judge's answer is the label's, on the list it was shown: each entry that came
-    later was then a claim to state as separate, and an unlisted claim is at least one more."""
-    later, stated = len(entries - there.keys()), len(answer["uncovered"])
-    return set(answer["entries"]) == entries & there.keys() and (
-        stated > later if unlisted else stated == later
-    )
 
 
 def measure_accuracy(results_repo: Path, labels: list[dict], tier: str) -> dict:
@@ -136,18 +130,16 @@ def measure_accuracy(results_repo: Path, labels: list[dict], tier: str) -> dict:
         truth = {}
         for index, label in labelled.items():
             truth[index] = _labelled_entries(label, defects)
-            first, second = (current[Question("finding", index, judge)] for judge in BOTH)
+            if index in outcome.uncompared_findings:
+                findings.asked += 1
+                findings.uncompared += 1
+                continue
+            # Where they agree now, neither judge stated a separate claim: an entry that came
+            # later, or a claim no entry covers, is one they missed.
+            matched = set(current[Question("finding", index, "first")]["value"]["entries"])
             findings.count(
-                same_answer(first["value"], second["value"]),
-                all(
-                    _right(
-                        answer["value"],
-                        review.judgments.lists[answer["list_version"]],
-                        truth[index],
-                        label["unlisted"],
-                    )
-                    for answer in (first, second)
-                ),
+                index not in outcome.disputed_findings,
+                matched == truth[index] and not label["unlisted"],
                 f"{run_id} finding {index}",
             )
         if len(labelled) == len(review.findings):

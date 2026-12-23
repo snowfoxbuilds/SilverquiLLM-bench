@@ -162,8 +162,6 @@ def parse_finding_answer(reply: str, entries: Collection[str]) -> dict:
 
     covered = sorted(set(rows(answer["entries"], "entries", entry)))
     claims = rows(answer["uncovered"], "uncovered", text, maximum=MAX_UNCOVERED)
-    if not covered and not claims:
-        refuse("answer", "a finding that matches nothing makes a separate claim")
     return validate_finding_value(
         {"entries": covered, "uncovered": [{"claim": claim, "entry": None} for claim in claims]}
     )
