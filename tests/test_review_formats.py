@@ -95,6 +95,7 @@ def entry(entry_id: str, status: str = "confirmed", **changes) -> dict:
         "origin": {"kind": "audited_tests"},
         "ruling": None if status == "pending" else dict(RULING),
         **copy.deepcopy(OWN[status]),
+        **({"root_cause": "c" + entry_id[1:]} if status == "confirmed" else {}),
         **changes,
     }
 
@@ -304,6 +305,34 @@ def test_a_ruling_changes_the_list_version_and_never_the_entry_digest():
     assert entry_digest(reworded) != entry_digest(after.entry("d01"))
 
 
+def test_a_root_cause_changes_the_list_version_and_nothing_a_judge_was_asked():
+    before, after = (defect_list(entry("d01", root_cause=cause)) for cause in ("c01", "c002"))
+    assert after.entry("d01")["root_cause"] == "c002"
+    assert before.listed["d01"].digest == after.listed["d01"].digest
+    assert before.version != after.version
+
+
+def test_every_entry_with_a_wrong_root_cause_is_named_at_once():
+    missing = entry("d01")
+    del missing["root_cause"]
+    with pytest.raises(ReviewFormatError) as refused:
+        defect_list(
+            missing,
+            entry("d02", root_cause="c1"),
+            entry("d03", root_cause=None),
+            entry("d04", root_cause="c07"),
+            entry("d05", root_cause="c07"),
+            entry("d06"),
+            entry("d07", "pending", root_cause="c06"),
+            entry("d08", "neutral", root_cause=None),
+        )
+    assert str(refused.value) == (
+        "entries: d01 is missing root_cause; d02 has the invalid root_cause 'c1'; "
+        "d03 has the invalid root_cause None; d07 is pending and must have no root_cause; "
+        "d08 is neutral and must have no root_cause; d04, d05 share root_cause c07"
+    )
+
+
 def test_replaced_entries_stay_and_lead_to_the_active_ones(tmp_path):
     defects = defect_list(
         entry("d01"),
@@ -336,6 +365,7 @@ def test_replaced_entries_stay_and_lead_to_the_active_ones(tmp_path):
         [entry("d01", "false", evidence=[{"kind": "audit", "value": "looks fine"}])],
         [entry("d01", "false", in_test_results=False)],
         [entry("d01", "neutral", neutral_reason="style")],
+        *([entry("d01"), entry("d02", s, root_cause="c02")] for s in OWN if s != "confirmed"),
         [entry("d01", origin={"kind": "finding", "run_id": "review-1", "finding": 0})],
         [entry("d01", ruling={**RULING, "date": "22 December"})],
         [{**entry("d01"), "status": "open"}],

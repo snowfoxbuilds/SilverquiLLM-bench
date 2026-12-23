@@ -2,7 +2,9 @@
 
 An entry that is merged or split stays as a tombstone naming what replaced it, so an id is
 never reused and an older judge's answer can still be read. An entry's digest covers its
-claim alone: a ruling changes what the entry is worth, never what a judge was asked.
+claim alone: a ruling changes what the entry is worth, never what a judge was asked. The
+root cause a confirmed entry names is part of its ruling: no judge sees the id, so giving or
+changing one asks nothing again, but like any ruling it makes another version of the list.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from .documents import (
     integer,
     matching,
     one_of,
+    quoted,
     read_document,
     refuse,
     rows,
@@ -35,13 +38,16 @@ from .documents import (
 from .layout import ITEM_ID
 
 ENTRY_ID = re.compile(r"d[0-9]{2,4}")
+#: Shared by the entries of several Review Items that have one root cause.
+ROOT_CAUSE = re.compile(r"c[0-9]{2,3}")
 ACTIVE = ("confirmed", "neutral", "false", "pending")
 TOMBSTONES = ("merged", "split")
 NEUTRAL_REASONS = ("inherited", "out_of_scope")
 EVIDENCE_KINDS = ("audited_test", "reproduction", "rule", "source", "audit")
 REFUTING_EVIDENCE = ("reproduction", "rule")
 CLAIM_TEXTS = ("scenario", "expected", "actual", "cause")
-#: The key each status adds to the ones every entry has.
+#: The key each status adds to the ones every entry has; a confirmed one also has its
+#: ``root_cause``, which :func:`_check_root_causes` checks over the whole list.
 STATUS_KEY = {
     "confirmed": "in_test_results",
     "neutral": "neutral_reason",
@@ -110,7 +116,12 @@ def _entry(value: object, where: str) -> dict:
         refuse(where, "must be an object")
     status = one_of(value.get("status"), where + ".status", (*ACTIVE, *TOMBSTONES))
     common = {"id", "status", "claim", "evidence", "origin", "ruling"}
-    entry = fields(value, where, common | ({STATUS_KEY[status]} if status in STATUS_KEY else set()))
+    entry = fields(
+        value,
+        where,
+        common | ({STATUS_KEY[status]} if status in STATUS_KEY else set()),
+        {"root_cause"},
+    )
     matching(entry["id"], where + ".id", ENTRY_ID)
     _claim(entry["claim"], where + ".claim")
     evidence = rows(entry["evidence"], where + ".evidence", _evidence)
@@ -238,12 +249,40 @@ def _check_references(defects: DefectList) -> None:
         follow(entry["id"], ())
 
 
+def _check_root_causes(entries: list[dict]) -> None:
+    """Every confirmed entry, and no other, names a root cause, one of its own: one root cause
+    is one defect here.
+
+    All entries at fault are named at once, so a list is repaired in one pass.
+    """
+    problems = []
+    named: dict[str, list[str]] = defaultdict(list)
+    for entry in entries:
+        if entry["status"] != "confirmed":
+            if "root_cause" in entry:
+                problems.append(f"{entry['id']} is {entry['status']} and must have no root_cause")
+            continue
+        cause = entry.get("root_cause")
+        if "root_cause" not in entry:
+            problems.append(f"{entry['id']} is missing root_cause")
+        elif not isinstance(cause, str) or ROOT_CAUSE.fullmatch(cause) is None:
+            problems.append(f"{entry['id']} has the invalid root_cause {quoted(cause)}")
+        else:
+            named[cause].append(entry["id"])
+    problems += [
+        f"{', '.join(ids)} share root_cause {cause}" for cause, ids in named.items() if len(ids) > 1
+    ]
+    if problems:
+        refuse("entries", "; ".join(problems))
+
+
 def defects_from_document(document: dict) -> DefectList:
     item = matching(document["item"], "item", ITEM_ID)
     entries = rows(document["entries"], "entries", _entry, maximum=900)
     ids = [entry["id"] for entry in entries]
     if len({int(entry_id[1:]) for entry_id in ids}) != len(ids):
         refuse("entries", "an id is used twice")
+    _check_root_causes(entries)
     defects = DefectList(item, entries)
     _check_references(defects)
     return defects
