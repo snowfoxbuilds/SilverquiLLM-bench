@@ -53,7 +53,7 @@ from silverquillm.review.judgments import (
 )
 from silverquillm.review.layout import Layout
 
-from .review_fixtures import as_review
+from .review_fixtures import as_review, invented_bench
 from .test_monitor import CANDIDATE_HASH as SOURCE
 from .test_monitor import IDENTITY, OTHER_HASH, OTHER_IDENTITY, valid_record
 
@@ -460,12 +460,7 @@ def results_repo_template(tmp_path_factory) -> Path:
     repo.mkdir()
     archived_source(repo, "run-1", benchmark="fra-hard-v2")
     recorded_review(repo)
-    workspace = repo.parent / "bench" / "benchmarks" / "fra-hard-v2" / "workspace"
-    (workspace / "engine").mkdir(parents=True)
-    (workspace / "engine" / "core.py").write_text("base")
-    (workspace.parent / "config.json").write_text(
-        json.dumps({"draft_set": {"primary_set_code": "XYZ"}, "cards": ["1"]})
-    )
+    invented_bench(repo.parent / "bench")
     layout = Layout(repo)
     write_item(layout.item("r01"), ReviewItem("r01", "scored", SOURCE, "run-1", "claude"))
     write_test_results(layout.test_results("r01"), PytestResults(SHA, suite("pass"), suite("fail")))
