@@ -6,8 +6,11 @@ from the message alone. Quoted values are bounded and escaped: some come from a 
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import re
+import tempfile
 from collections.abc import Callable, Collection
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -143,10 +146,29 @@ def write_document(path: Path, document: dict) -> None:
 
     The file stays readable by its owner alone: these are the benchmark's hidden answers.
     """
+    _write_atomically(path, _payload(path, document), prefix=".review-")
+
+
+def write_new_document(path: Path, document: dict) -> None:
+    """Write *document* as ``write_document`` does, but never over an existing file, even one
+    another writer publishes meanwhile: that is a ``FileExistsError``."""
+    payload = _payload(path, document)
+    descriptor, temporary = tempfile.mkstemp(prefix=".review-", suffix=".json", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+        os.link(temporary, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+
+
+def _payload(path: Path, document: dict) -> str:
+    """The text of *document*, refused when its own reader would refuse it as too large."""
     canonical(document)
     payload = json.dumps(document, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False)
     payload += "\n"
     if len(payload.encode()) > MAX_FILE_BYTES:
         refuse("", f"would be larger than {MAX_FILE_BYTES} bytes")
     path.parent.mkdir(parents=True, exist_ok=True)
-    _write_atomically(path, payload, prefix=".review-")
+    return payload

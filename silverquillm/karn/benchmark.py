@@ -49,12 +49,23 @@ def is_benchmark_id(value: object) -> bool:
     return isinstance(value, str) and BENCHMARK_ID.fullmatch(value) is not None
 
 
+def is_review_config(config: object) -> bool:
+    """Whether a benchmark's candidates review another benchmark's implementations. It has no
+    Workspace, cards or Audited Tests of its own (CODE-REVIEW-BENCHMARK.md)."""
+    return isinstance(config, dict) and config.get("kind") == "review"
+
+
 def load_benchmark(bench_root: Path, benchmark_id: str) -> Benchmark:
     if not is_benchmark_id(benchmark_id):
         raise KarnError("invalid_benchmark_id")
     root = Path(bench_root).resolve() / "benchmarks" / benchmark_id
     try:
         config = json.loads((root / "config.json").read_text())
+    except (OSError, ValueError):
+        raise KarnError("benchmark_unavailable:" + benchmark_id) from None
+    if is_review_config(config):
+        raise KarnError("benchmark_needs_review_item:" + benchmark_id)
+    try:
         if config.get("id", benchmark_id) != benchmark_id or not config["cards"]:
             raise ValueError
         target = config["draft_set"]["primary_set_code"]
@@ -68,10 +79,8 @@ def load_benchmark(bench_root: Path, benchmark_id: str) -> Benchmark:
     return Benchmark(benchmark_id, root, config)
 
 
-def stage_benchmark(benchmark: Benchmark, destination: Path) -> tuple[str, dict]:
-    copied = copy_workspace(benchmark.root / "workspace", destination)
-    if copied["errors"] or copied["omissions"]:
-        raise KarnError("benchmark_workspace_incomplete")
+def selected_directories(benchmark: Benchmark, destination: Path) -> list[str]:
+    """The selected cards' directories in a copy of the benchmark's Workspace."""
     selected = {
         (code, str(int(number)) if number.isdigit() else number)
         for code, number in target_cards(benchmark.target_set, benchmark.cards)
@@ -98,6 +107,14 @@ def stage_benchmark(benchmark: Benchmark, destination: Path) -> tuple[str, dict]
             targets.append(str(directory.relative_to(destination)))
     if matched != selected:
         raise KarnError("benchmark_selected_cards_missing")
+    return targets
+
+
+def stage_benchmark(benchmark: Benchmark, destination: Path) -> tuple[str, dict]:
+    copied = copy_workspace(benchmark.root / "workspace", destination)
+    if copied["errors"] or copied["omissions"]:
+        raise KarnError("benchmark_workspace_incomplete")
+    targets = selected_directories(benchmark, destination)
     # Benchmark guidance ships inside the Workspace (e.g. hob-medium's workspace/instructions.md).
     guidance = "Read the Workspace guidance and each selected card's instructions.md when present."
     prompt = (

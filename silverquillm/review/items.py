@@ -22,6 +22,7 @@ from .documents import (
     sorted_unique,
     text,
     write_document,
+    write_new_document,
 )
 from .layout import ITEM_ID, ROLES, item_role
 
@@ -148,6 +149,8 @@ def read_test_results(path: Path) -> PytestResults:
 
 
 def write_test_results(path: Path, results: PytestResults) -> None:
+    """Write the results once: every reviewer must see the same ones, so an existing file is
+    a ``FileExistsError``."""
     document = results.to_document()
     pytest_results_from_document(document)
-    write_document(path, document)
+    write_new_document(path, document)

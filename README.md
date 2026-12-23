@@ -121,6 +121,9 @@ See [Karn benchmarking](docs/KARN-BENCHMARKING.md) for batches, recovery, retain
 | `silverquillm grading-inputs BENCHMARK` | Print a benchmark's current grading-inputs digest as JSON. |
 | `silverquillm net-card-score PATH...` | Print the Net Card Score of Run Records and re-grades, one JSON line each. |
 | `silverquillm review check` | Check the code review benchmark's files in the results repository: Review Items, test results, Defect Lists and judgments. |
+| `silverquillm review stage ITEM DEST` | Stage a Review Item as a reviewer's Workspace and print its benchmark input, with the workspace digest a campaign needs. |
+| `silverquillm review test-results ITEM` | Run a Review Item's own test suite before and after its change in the grader and freeze the results reviewers see. |
+| `silverquillm review reproduce ITEM TEST_FILE` | Run one test file on a Review Item, on its baseline and on the Test Oracle Workspace. |
 | `silverquillm validate …` | Validate 17lands replays against the engine. |
 | `silverquillm data fetch-hob-set\|fetch-fra-set\|card-id-map\|token-id-map\|download-replays` | Fetch and build the reference data under `data/`. |
 | `silverquillm build fra-hard\|port-from-known-best\|printed-classes\|fdn-specs\|audited-stubs` | Generate benchmark inputs. |
