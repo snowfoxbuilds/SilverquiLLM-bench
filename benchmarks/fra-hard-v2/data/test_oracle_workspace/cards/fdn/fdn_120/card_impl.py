@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from engine.card import Creature
-from engine.events import CreatureDiesTriggeredEvent, GainsLifeTriggeredEvent
+from engine.events import DiesTriggeredEvent, GainsLifeTriggeredEvent
 from engine.types import CardType, ManaCost, TargetRequirement, Zone
 
 if TYPE_CHECKING:
@@ -99,4 +99,4 @@ class FiendishPanda(Creature):
             move_to_zone(game, target, Zone.GRAVEYARD, Zone.BATTLEFIELD)
         controller = getattr(self, 'controller', None) or game.active_player
         game.trigger_manager.register(TriggerRegistration(event_type=GainsLifeTriggeredEvent, condition=_lifegain_condition, effect=_lifegain_effect, source=self, controller=controller, printed=FiendishPandaAbility1))
-        game.trigger_manager.register(TriggerRegistration(event_type=CreatureDiesTriggeredEvent, condition=_self_dies_condition(self), effect=_dies_effect, source=self, controller=controller, targeting=_dies_targeting, printed=FiendishPandaAbility2))
+        game.trigger_manager.register(TriggerRegistration(event_type=DiesTriggeredEvent, condition=_self_dies_condition(self), effect=_dies_effect, source=self, controller=controller, targeting=_dies_targeting, printed=FiendishPandaAbility2))

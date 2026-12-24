@@ -325,8 +325,12 @@ class EffectManager:
         in timestamp order.  This method should be called whenever the
         game state needs a fresh recalculation of continuous effects —
         for example, after state-based actions or any game event that
-        could change the set of applicable effects.
+        could change the set of applicable effects. While permanents leave
+        together (:func:`engine.zones.leaving_together`) nothing changes until
+        they all have.
         """
+        if game.leaving_together:
+            return
         settled = {
             id(obj): (obj, obj.controller)
             for player in game.players

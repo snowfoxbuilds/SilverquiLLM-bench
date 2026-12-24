@@ -32,7 +32,7 @@ from engine.events import (
 )
 from engine.game_state import GameState
 from engine.turn import run_turn
-from engine.types import ManaType, Phase, Step, Zone
+from engine.types import CardType, ManaType, Phase, Step, Zone
 from engine.zones import move_to_zone
 
 if TYPE_CHECKING:
@@ -198,7 +198,7 @@ def deal_damage(game: GameState, source: Any, target: Any, amount: int) -> None:
 
     If *target* has a ``life`` attribute (i.e. is a player), life is reduced.
     If *target* has a ``damage_marked`` attribute (i.e. is a creature),
-    damage is marked on it.
+    damage is marked on it. A planeswalker loses that many loyalty counters.
 
     Fires :attr:`EventType.DEALS_DAMAGE` via the trigger manager.
 
@@ -211,11 +211,14 @@ def deal_damage(game: GameState, source: Any, target: Any, amount: int) -> None:
     if amount <= 0:
         return
 
+    from engine.last_known import damage_source
     from engine.protection import has_protection_from
     from engine.types import Keyword
 
+    dealer = damage_source(game, source)
+
     # Protection prevents damage from sources with the protected-from quality.
-    if has_protection_from(target, source):
+    if has_protection_from(target, dealer):
         return
 
     if hasattr(target, "life"):
@@ -224,32 +227,36 @@ def deal_damage(game: GameState, source: Any, target: Any, amount: int) -> None:
         # Fire damage trigger
         game.trigger_manager.fire_event(
             game,
-            DealsDamageTriggeredEvent(source=source, target=target, amount=amount),
+            DealsDamageTriggeredEvent(source=dealer, target=target, amount=amount),
         )
         # Fire loses-life trigger
         game.trigger_manager.fire_event(
             game,
             LosesLifeTriggeredEvent(player=target, amount=amount),
         )
-    elif hasattr(target, "damage_marked"):
-        # Target is a creature
-        target.damage_marked += amount
+    elif getattr(target, "card_types", {CardType.CREATURE}) & {CardType.CREATURE, CardType.PLANESWALKER}:
+        if CardType.PLANESWALKER in getattr(target, "card_types", ()):
+            # Damage dealt to a planeswalker removes that many loyalty counters (rule 120.3c).
+            remove_counter(game, target, "loyalty", amount)
+        if CardType.CREATURE in getattr(target, "card_types", {CardType.CREATURE}):
+            # Damage dealt to a creature is marked on it (rule 120.3e).
+            target.damage_marked += amount
 
-        # Track deathtouch damage for SBA rule 704.5h
-        source_kw = getattr(source, "keywords", Keyword(0))
-        if Keyword.DEATHTOUCH in source_kw:
-            target.dealt_deathtouch_damage = True
+            # Track deathtouch damage for SBA rule 704.5h
+            if Keyword.DEATHTOUCH in getattr(dealer, "keywords", Keyword(0)):
+                target.dealt_deathtouch_damage = True
 
         # Fire damage trigger
         game.trigger_manager.fire_event(
             game,
-            DealsDamageTriggeredEvent(source=source, target=target, amount=amount),
+            DealsDamageTriggeredEvent(source=dealer, target=target, amount=amount),
         )
+    else:
+        return
 
     # Lifelink: controller of source gains life equal to damage dealt
-    source_kw = getattr(source, "keywords", Keyword(0))
-    if Keyword.LIFELINK in source_kw:
-        controller = getattr(source, "controller", None)
+    if Keyword.LIFELINK in getattr(dealer, "keywords", Keyword(0)):
+        controller = getattr(dealer, "controller", None)
         if controller is not None and hasattr(controller, "life"):
             gain_life(game, controller, amount)
 
@@ -328,8 +335,6 @@ def destroy(game: GameState, permanent: Any) -> None:
     if holder is None:
         return
     controller = getattr(permanent, "controller", None) or holder
-
-    from engine.types import CardType
 
     card_types = getattr(permanent, "card_types", set())
     is_creature = CardType.CREATURE in card_types
@@ -547,11 +552,9 @@ def mint_token_copy(original: Any) -> Any:
       ``subtypes`` / ``supertypes`` / ``colors`` sets and the ``_generic_counters``
       dict), so mutating the copy's characteristics never mutates the original's —
       a plain shallow copy shares the very same set/dict objects; and
-    * reset the copy's own per-object numeric state, which copiable values exclude:
-      counters of every kind (the ``+1/+1`` / ``-1/-1`` fields and their
-      ``_base_*`` shadows, and the generic-counter dict), marked damage, and
-      tapped state. Counters, damage, and tap are not characteristics, so a copy
-      has none of them regardless of the original's.
+    * none of the original's own state, which copiable values exclude: counters
+      of every kind, loyalty included, marked damage, tapped state, whether it
+      was cast, is prepared or has used an ability.
 
     Two cross-object identities are deliberately **preserved**, not reset — the
     copy is a new *object* of the same *card* in the same *relationship*:
@@ -576,51 +579,10 @@ def mint_token_copy(original: Any) -> Any:
     directly instead of a bare ``copy.copy`` that skipped ``__init__`` and left
     the copy sharing the original's ``object_id`` and container objects.
     """
-    import copy as _copy
+    from engine.copying import copied_object
 
-    from engine.card import GameObject
-
-    token = _copy.copy(original)
-
-    # Fresh construction-time identity — a copy is a new object (rule 707.2).
-    token.object_id = GameObject._next_id
-    GameObject._next_id += 1
+    token = copied_object(original)
     token.is_token = True
-
-    # Ability getters an effect set on the original object answer for that
-    # object, and are no copiable value (rule 707.2): the copy has its own.
-    for key in [key for key in token.__dict__ if key.startswith("_printed_")]:
-        del token.__dict__[key]
-    for name in ("get_activated_abilities", "get_mana_abilities", "get_loyalty_abilities"):
-        token.__dict__.pop(name, None)
-
-    # Break aliasing of mutable characteristic containers a shallow copy shares.
-    # ("colors" is the explicit colour identity factory-minted tokens carry —
-    # see cards/fdn/tokens.py — and is as mutable as the other three.)
-    for attr in ("card_types", "subtypes", "supertypes", "colors"):
-        val = getattr(token, attr, None)
-        if isinstance(val, set):
-            setattr(token, attr, set(val))
-
-    # Counters are not copiable (rule 707.2) — a copy has none. Reset every
-    # counter channel, including the ``_base_*`` shadows the continuous-effect
-    # recalculation restores +1/+1 / -1/-1 counts from.
-    for attr in (
-        "plus_one_counters",
-        "minus_one_counters",
-        "_base_plus_one_counters",
-        "_base_minus_one_counters",
-    ):
-        if hasattr(token, attr):
-            setattr(token, attr, 0)
-    if hasattr(token, "_generic_counters"):
-        token._generic_counters = {}
-
-    # Marked damage and tap state are per-object, not copiable.
-    if hasattr(token, "damage_marked"):
-        token.damage_marked = 0
-    if hasattr(token, "is_tapped"):
-        token.is_tapped = False
 
     # NB: ``_grp_id`` (card-definition grpId) and ``attached_to`` (aura/equipment
     # host) are intentionally left as the shallow copy carried them — the copy
@@ -814,7 +776,8 @@ def build_enters_battlefield_event(
 ) -> Any:
     """Build the :class:`EntersBattlefieldReplacementEvent` for *permanent*.
 
-    Populates ``event.counters`` from the two entry-counter channels, both while
+    Populates ``event.counters`` with a planeswalker's starting loyalty and
+    from the two other entry-counter channels, all while
     *permanent* is still off the battlefield (rule 614.1c — the counters are on
     it *as* it enters):
 
@@ -834,6 +797,10 @@ def build_enters_battlefield_event(
     event = EntersBattlefieldReplacementEvent(
         permanent=permanent, controller=controller, from_zone=from_zone
     )
+    if CardType.PLANESWALKER in getattr(permanent, "card_types", ()):
+        # It enters with its printed loyalty as counters (rule 306.5b).
+        permanent.loyalty = 0
+        event.counters["loyalty"] = getattr(permanent, "starting_loyalty", 0)
     hook = getattr(permanent, "enters_battlefield_with", None)
     if callable(hook):
         hook(game, event)
@@ -935,13 +902,16 @@ def tap(game: GameState, permanent: Any) -> None:
 
 
 def untap(game: GameState, permanent: Any) -> None:
-    """Untap *permanent* — set ``is_tapped = False``.
+    """Untap *permanent* — set ``is_tapped = False``, or remove a stun counter
+    from it instead (rule 122.1d).
 
     Parameters:
         game: The current game state.
         permanent: The permanent to untap.
     """
-    if hasattr(permanent, "is_tapped"):
+    if getattr(permanent, "is_tapped", False) and getattr(permanent, "counters", {}).get("stun"):
+        remove_counter(game, permanent, "stun")
+    elif hasattr(permanent, "is_tapped"):
         permanent.is_tapped = False
 
 

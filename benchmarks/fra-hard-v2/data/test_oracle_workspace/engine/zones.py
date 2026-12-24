@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import random
-from typing import TYPE_CHECKING, Any, Mapping
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping
 
 from engine.types import CardType, Zone
 
@@ -206,8 +207,9 @@ def move_to_zone(
     3. Add *card* to the (possibly redirected) destination zone.
     4. If leaving the battlefield:
        a. Fire ``LeavesBattlefieldTriggeredEvent``.
-       b. Fire ``CreatureDiesTriggeredEvent`` if the card is a creature
-          **and** the final destination is the graveyard.
+       b. Fire ``DiesTriggeredEvent`` — for a creature its subclass
+          ``CreatureDiesTriggeredEvent`` — if the final destination is
+          the graveyard.
        c. Unregister triggers and replacement effects (fires happen
           **before** unregister so self-referencing triggers still match).
     5. If entering the battlefield:
@@ -233,6 +235,7 @@ def move_to_zone(
     """
     from engine.events import (
         CreatureDiesTriggeredEvent,
+        DiesTriggeredEvent,
         EntersBattlefieldTriggeredEvent,
         LeavesBattlefieldTriggeredEvent,
     )
@@ -284,7 +287,7 @@ def move_to_zone(
     if leaving_battlefield:
         from engine.last_known import lki_key, snapshot
 
-        lki = snapshot(card, Zone.BATTLEFIELD)
+        lki = game.leaving_together.get(id(card)) or snapshot(card, Zone.BATTLEFIELD)
         game.last_known[lki_key(card)] = lki
         # Keyed by the stint it ends, before note_zone_change below starts a
         # new one, so pending abilities of this stint can still find it.
@@ -350,6 +353,9 @@ def move_to_zone(
         card.was_cast = False
     card._game = game
 
+    if from_zone == Zone.STACK and dest_zone != Zone.BATTLEFIELD:
+        _begin_new_object(card)
+
     # --- Leaving battlefield hooks ---
     removed_source_effects = False
     if leaving_battlefield:
@@ -375,8 +381,8 @@ def move_to_zone(
                 removed_source_effects = True
 
         # A permanent that leaves the battlefield stops producing its
-        # continuous effects immediately (rule 603/611) — remove every effect
-        # this card sources so a lord/anthem's buff vanishes without waiting
+        # continuous effects immediately (rule 603/611) — remove every static
+        # effect this card sources so a lord/anthem's buff vanishes without waiting
         # for the next turn-boundary cleanup. Mirrors the replay executor's
         # per-card cleanup so the executor can rely on the engine. (For an
         # Equipment the detach above already removed its buff effects; this
@@ -384,6 +390,9 @@ def move_to_zone(
         effect_manager = getattr(game, "effect_manager", None)
         if effect_manager is not None:
             for effect in effect_manager.get_effects_by_source(card):
+                if effect.bound_to:
+                    # Made by a resolved ability, it outlasts its source (rule 611.2a).
+                    continue
                 effect_manager.remove(effect)
                 removed_source_effects = True
             # Effects locked onto this permanent stop applying to it: it
@@ -401,14 +410,14 @@ def move_to_zone(
                 permanent=card, controller=controller, last_known=lki
             ),
         )
-        if is_creature and dest_zone == Zone.GRAVEYARD:
+        if dest_zone == Zone.GRAVEYARD:
             # "Dies" means put into a graveyard from the battlefield (700.4).
-            game.creature_died_this_turn = True
+            if is_creature:
+                game.creature_died_this_turn = True
+            died = CreatureDiesTriggeredEvent if is_creature else DiesTriggeredEvent
             game.trigger_manager.fire_event(
                 game,
-                CreatureDiesTriggeredEvent(
-                    creature=card, controller=controller, owner=owner, last_known=lki
-                ),
+                died(creature=card, controller=controller, owner=owner, last_known=lki),
             )
 
         # Now unregister triggers and replacement effects.
@@ -473,6 +482,23 @@ def move_to_zone(
             refresh_mana_grants(game)
 
 
+@contextmanager
+def leaving_together(game: GameState, permanents: Iterable[Any]) -> Iterator[None]:
+    """For a block that moves *permanents* off the battlefield at once: each
+    leaves as it was before any of them moved, and their abilities see one
+    another leave (rule 603.10a)."""
+    from engine.last_known import snapshot
+
+    outer = game.leaving_together
+    game.leaving_together = {id(card): snapshot(card, Zone.BATTLEFIELD) for card in permanents}
+    try:
+        with game.trigger_manager.hold():
+            yield
+    finally:
+        game.leaving_together = outer
+    game.effect_manager.apply_all(game)
+
+
 def _remove_from_combat(game: GameState, card: Any) -> None:
     """Remove *card* from the combat state (rule 506.4)."""
     combat = getattr(game, "combat_state", None)
@@ -494,8 +520,11 @@ def _remove_from_combat(game: GameState, card: Any) -> None:
 
 
 def _begin_new_object(card: Any) -> None:
-    """Make *card* the new object it becomes on leaving the battlefield
-    (rule 400.7). Its last-known information was snapshotted before the move."""
+    """Make *card* the new object it becomes on leaving the battlefield or
+    the stack (rule 400.7). Its last-known information was snapshotted before the move."""
+    from engine.abilities import forget_loyalty_activations
+
+    forget_loyalty_activations(card)
     reset = getattr(card, "reset_for_zone_change", None)
     if callable(reset):
         # see ADR-016: the zone-change Known Defect is this call

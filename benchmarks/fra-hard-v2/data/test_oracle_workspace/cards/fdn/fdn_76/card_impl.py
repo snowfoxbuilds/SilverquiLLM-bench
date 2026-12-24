@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 from engine.card import ArtifactCreature, Creature
 from engine.types import CardType, Keyword, ManaCost, Supertype, Zone
-from engine.events import CreatureDiesTriggeredEvent
+from engine.events import CreatureDiesTriggeredEvent, DiesTriggeredEvent
 if TYPE_CHECKING:
     from engine.game_state import GameState
     from cards.registry import CardRegistry
@@ -49,9 +49,7 @@ class VengefulBloodwitch(Creature):
             creature_ctrl = event.controller
             if creature is source:
                 return True
-            if creature_ctrl is controller:
-                return True
-            return False
+            return isinstance(event, CreatureDiesTriggeredEvent) and creature_ctrl is controller
 
         def _effect(game: GameState, controller: Any) -> None:
             # The fire-time controller: as the source last existed if it died
@@ -64,4 +62,4 @@ class VengefulBloodwitch(Creature):
                     lose_life(game, player, 1)
                     break
         controller = getattr(self, 'controller', None) or game.active_player
-        game.trigger_manager.register(TriggerRegistration(event_type=CreatureDiesTriggeredEvent, condition=_condition, effect=_effect, source=self, controller=controller, printed=VengefulBloodwitchAbility1))
+        game.trigger_manager.register(TriggerRegistration(event_type=DiesTriggeredEvent, condition=_condition, effect=_effect, source=self, controller=controller, printed=VengefulBloodwitchAbility1))

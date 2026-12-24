@@ -420,6 +420,23 @@ def stint_checked_targets(
     return checked
 
 
+def targets_on_resolution(game: GameState, stack_obj: StackObject) -> list[Any]:
+    """The targets of the spell *stack_obj* as it resolves, with ``None`` in the
+    place of each one that is illegal now: it left its zone stint
+    (:func:`stint_checked_targets`), or protection or hexproof stops the spell
+    (rule 608.2b)."""
+    from engine.protection import has_hexproof_from, has_protection_from
+
+    return [
+        None
+        if target is None
+        or has_protection_from(target, stack_obj.source)
+        or has_hexproof_from(game, target, stack_obj.controller)
+        else target
+        for target in stint_checked_targets(game, stack_obj.activation_context, stack_obj.targets)
+    ]
+
+
 class Stack:
     """The game stack — a LIFO structure for spells and abilities.
 
@@ -432,11 +449,16 @@ class Stack:
         self._game = game
 
     def push(self, obj: StackObject) -> None:
-        """Push *obj* onto the top of the stack; a spell copy the game made is
-        recorded (see GameState.record_made)."""
+        """Push *obj* onto the top of the stack, which makes its targets the
+        targets of a spell or ability; a spell copy the game made is recorded
+        (see GameState.record_made)."""
         self._items.append(obj)
         if self._game is not None and getattr(obj, "is_spell", False):
             self._game.record_made(self._game.refs.physical_card(obj), Zone.STACK)
+        if self._game is not None and getattr(obj, "targets", None):
+            from engine.ward import trigger_ward
+
+            trigger_ward(self._game, obj)
 
     def pop(self) -> StackObject:
         """Remove and return the top object from the stack.
@@ -684,11 +706,8 @@ def copy_spell(
     )
 
     def _copy_resolve(g: GameState) -> None:
-        # Stint-revalidate (position-preserving) before the copy resolves, the
-        # same check _resolve_spell applies to a normal cast.
-        copied_card.chosen_targets = stint_checked_targets(
-            g, copy_obj.activation_context, copy_obj.targets
-        )
+        # The same check _resolve_spell applies to a normal cast.
+        copied_card.chosen_targets = targets_on_resolution(g, copy_obj)
         copied_card.on_resolve(g)
         from engine.types import CardType
         if copied_card.card_types & {CardType.CREATURE, CardType.ARTIFACT,

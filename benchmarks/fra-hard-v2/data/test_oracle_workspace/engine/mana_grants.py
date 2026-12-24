@@ -4,7 +4,7 @@ import inspect
 
 from engine.abilities import tap_cost
 from engine.card import ManaAbility
-from engine.types import CardType, ManaType, Zone
+from engine.types import ManaType, Zone
 
 
 def grant_double_colorless(game, land, source, exile_epoch, printed=None):
@@ -35,13 +35,11 @@ def _granted_mana_abilities(game, land):
                 continue
 
             def cost(state, source):
-                if CardType.CREATURE in source.card_types and source.summoning_sick:
-                    return False
                 return any(state.get_battlefield(p).contains(source) for p in state.players) and tap_cost(state, source)
 
             result.append(ManaAbility(cost,
                 lambda state: land.controller.mana_pool.add(ManaType.COLORLESS, 2),
-                "{T}: Add {C}{C}.", printed=item["printed"]))
+                "{T}: Add {C}{C}.", printed=item["printed"], most=lambda _state: 2, granted=True))
         return result
 
     return abilities

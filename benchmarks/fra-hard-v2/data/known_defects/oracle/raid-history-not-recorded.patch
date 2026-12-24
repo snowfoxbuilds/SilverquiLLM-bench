@@ -1,0 +1,12 @@
+diff --git a/engine/combat.py b/engine/combat.py
+index 49bd9d5..c9ecb0d 100644
+--- a/engine/combat.py
++++ b/engine/combat.py
+@@ -543,7 +543,6 @@ def _register_attacks(game: GameState, attacks: dict) -> None:
+     # player has attacked once they declare at least one attacker (rule 508.1).
+     if declared:
+         combat.attack_declared = True
+-        game.active_player.attacked_this_turn = True
+ 
+     # All attackers are declared simultaneously (rule 508.1); only after the
+     # whole set is registered do "whenever ~ attacks" abilities go on the stack

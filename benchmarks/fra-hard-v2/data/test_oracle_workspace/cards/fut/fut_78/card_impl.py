@@ -1,5 +1,6 @@
 from engine.card import Instant
 from engine.card_queries import query_yes_no
+from engine.casting import could_pay, pay_mana
 from engine.events import BeginningOfUpkeepTriggeredEvent
 from engine.game import destroy
 from engine.protection import get_colors
@@ -56,9 +57,9 @@ class SlaughterPact(Instant):
         controller = self.controller
 
         def pay_or_lose(state):
-            pool = controller.mana_pool
-            if pool.can_pay(UPKEEP_COST) and query_yes_no(state, controller, 'Pay {2}{B}?', source_card=self):
-                pool.pay(UPKEEP_COST)
+            if (could_pay(state, controller, UPKEEP_COST)
+                    and query_yes_no(state, controller, 'Pay {2}{B}?', source_card=self)
+                    and pay_mana(state, controller, UPKEEP_COST, self)):
                 return
             # A player who can't lose, such as Herald of Eternal Dawn's
             # controller, is kept in the game by the engine (CR 101.2).

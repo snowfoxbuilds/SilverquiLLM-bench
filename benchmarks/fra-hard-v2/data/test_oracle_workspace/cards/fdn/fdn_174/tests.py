@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from cards.fdn.fdn_174.card_impl import FakeYourOwnDeath
 from engine.card import Creature, Instant
-from engine.events import CreatureDiesTriggeredEvent, EndOfTurnTriggeredEvent
+from engine.events import DiesTriggeredEvent, EndOfTurnTriggeredEvent
 from engine.types import ManaCost, ManaType
 from test_utils import cast_spell, create_game, set_board_state
 
@@ -52,7 +52,7 @@ class TestFakeYourOwnDeathResolution:
         event_types = {t.event_type for t in game.trigger_manager.get_triggers()}
         # The death trigger and the end-of-turn cleanup (the line that used to
         # crash) are both registered.
-        assert CreatureDiesTriggeredEvent in event_types
+        assert DiesTriggeredEvent in event_types
         assert EndOfTurnTriggeredEvent in event_types
 
     def test_no_target_is_a_safe_noop(self) -> None:
@@ -106,5 +106,5 @@ class TestFakeYourOwnDeathThroughStack:
         # The death trigger and its end-of-turn cleanup trigger (the line that
         # used to crash) are both registered.
         event_types = {t.event_type for t in game.trigger_manager.get_triggers()}
-        assert CreatureDiesTriggeredEvent in event_types
+        assert DiesTriggeredEvent in event_types
         assert EndOfTurnTriggeredEvent in event_types

@@ -121,6 +121,7 @@ def _remove_abilities(game: Any, perm: Any) -> None:
     imprisoned when asked; ``_reset_characteristics`` never has to undo them.
     """
     perm.keywords = Keyword(0)
+    perm.lost_abilities = True
     for name in _ABILITY_GETTERS:
         has_getter = name == "get_mana_abilities" or hasattr(perm, name)
         if has_getter and not getattr(perm.__dict__.get(name), "imprisonable", False):

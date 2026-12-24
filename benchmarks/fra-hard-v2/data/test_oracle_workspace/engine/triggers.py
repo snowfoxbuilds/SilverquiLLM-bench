@@ -194,6 +194,7 @@ class TriggerManager:
         self._triggers: list[TriggerRegistration] = []
         self._batch_depth = 0
         self._pending: list[_Occurrence] = []
+        self._held: list[Any] | None = None
 
     @contextmanager
     def batch(self, game: GameState) -> Iterator[None]:
@@ -220,8 +221,23 @@ class TriggerManager:
         """Register a triggered ability."""
         self._triggers.append(trigger)
 
+    @contextmanager
+    def hold(self) -> Iterator[None]:
+        """Keep the triggers of what is unregistered in the block until it
+        ends, so permanents that leave together see one another leave."""
+        outer, self._held = self._held, []
+        try:
+            yield
+        finally:
+            held, self._held = self._held, outer
+            for source in held:
+                self.unregister(source)
+
     def unregister(self, source: Any) -> None:
         """Remove all triggers registered by *source* (identity-based)."""
+        if self._held is not None:
+            self._held.append(source)
+            return
         self._triggers = [t for t in self._triggers if t.source is not source]
 
     def fire_event(self, game: GameState, event: TriggeredEvent) -> None:
@@ -367,8 +383,6 @@ class TriggerManager:
                     _resolve_targeted(g, _obj, _trigger, _req)
                 )
                 game.stack.push(stack_obj)
-                from engine.ward import trigger_ward
-                trigger_ward(game, stack_obj)
             elif trigger.capture is not None:
                 # Untargeted trigger that captured per-fire event state when it
                 # triggered (rule 603.3), stored on this trigger's own
@@ -495,7 +509,7 @@ def _resolve_targeted(game: GameState, obj: StackObject, trigger: TriggerRegistr
 
     targets = stint_checked_targets(game, obj.activation_context, obj.targets)
     if requirements is not None:
-        targets = still_legal_targets(game, trigger.source, requirements, targets)
+        targets = still_legal_targets(game, trigger.source, requirements, targets, obj.controller)
     if obj.targets and all(t is None for t in targets):
         return
     if trigger.capture is not None:
@@ -562,15 +576,17 @@ def choose_trigger_targets(
     return ChosenTargets(chosen, chosen_for)
 
 
-def still_legal_targets(game: GameState, source: Any, requirements: list[Any], targets: list[Any]) -> list[Any]:
+def still_legal_targets(
+    game: GameState, source: Any, requirements: list[Any], targets: list[Any], controller: Player
+) -> list[Any]:
     """*targets* with each one no longer legal on resolution replaced by
     ``None`` (rule 608.2b): it must still be in its requirement's zone, satisfy
     the requirement's whole predicate — the one built for the ability's
-    controller when it was put on the stack — and not have protection from
-    *source*. ``requirements[i]`` is the requirement ``targets[i]`` was chosen
+    *controller* when it was put on the stack — and not have protection from
+    *source* or hexproof. ``requirements[i]`` is the requirement ``targets[i]`` was chosen
     for. Targets are never re-chosen."""
     from engine.casting import _safe_filter
-    from engine.protection import has_protection_from
+    from engine.protection import has_hexproof_from, has_protection_from
 
     def _in_zone(obj: Any, zone: Any) -> bool:
         from engine.types import Zone
@@ -590,6 +606,7 @@ def still_legal_targets(game: GameState, source: Any, requirements: list[Any], t
             and _in_zone(target, getattr(requirement, "zone", None))
             and (filter_fn is None or _safe_filter(filter_fn, target, earlier))
             and not has_protection_from(target, source)
+            and not has_hexproof_from(game, target, controller)
         )
         checked.append(target if legal else None)
         if legal:

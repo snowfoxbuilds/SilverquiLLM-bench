@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 from engine.card import ArtifactCreature, Creature
 from engine.types import CardType, Keyword, ManaCost, Supertype, Zone
-from engine.events import CreatureDiesTriggeredEvent, EntersBattlefieldTriggeredEvent
+from engine.events import DiesTriggeredEvent, EntersBattlefieldTriggeredEvent
 if TYPE_CHECKING:
     from engine.game_state import GameState
     from cards.registry import CardRegistry
@@ -66,4 +66,4 @@ class WaryThespian(Creature):
                 graveyard.add(card)
         controller = getattr(self, 'controller', None) or game.active_player
         game.trigger_manager.register(TriggerRegistration(event_type=EntersBattlefieldTriggeredEvent, condition=_self_etb_condition(self), effect=_surveil_effect, source=self, controller=controller, printed=WaryThespianAbility1))
-        game.trigger_manager.register(TriggerRegistration(event_type=CreatureDiesTriggeredEvent, condition=_self_dies_condition(self), effect=_surveil_effect, source=self, controller=controller, printed=WaryThespianAbility1))
+        game.trigger_manager.register(TriggerRegistration(event_type=DiesTriggeredEvent, condition=_self_dies_condition(self), effect=_surveil_effect, source=self, controller=controller, printed=WaryThespianAbility1))

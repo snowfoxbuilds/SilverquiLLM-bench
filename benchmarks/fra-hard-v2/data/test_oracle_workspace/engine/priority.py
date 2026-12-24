@@ -332,5 +332,6 @@ def _activation(game: GameState, player: Player, source: Any, ability: Any) -> A
             targeting=getattr(ability, "targeting", None),
             can_activate=getattr(ability, "can_activate", None),
             printed=getattr(ability, "printed", None),
+            granted=getattr(ability, "granted", False),
         )
     return lambda: activate_ability(game, player, instance)

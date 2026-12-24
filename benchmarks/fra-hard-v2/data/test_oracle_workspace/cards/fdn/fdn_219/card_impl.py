@@ -63,27 +63,27 @@ class ElvishArchdruid(Creature):
     def get_mana_abilities(self) -> list[ManaAbility]:
         source = self
 
-        def _effect(game: Any) -> None:
-            controller = source.controller
-            if controller is None:
-                return
+        def _elf_count(game: Any) -> int:
             # Count Elves you control (including self)
-            elf_count = 0
-            bf = game.get_battlefield(controller)
-            for card in bf.get_all():
-                if (
-                    CardType.CREATURE in getattr(card, "card_types", set())
-                    and "Elf" in getattr(card, "subtypes", set())
-                ):
-                    elf_count += 1
+            if source.controller is None:
+                return 0
+            return sum(
+                CardType.CREATURE in getattr(card, "card_types", set())
+                and "Elf" in getattr(card, "subtypes", set())
+                for card in game.get_battlefield(source.controller).get_all()
+            )
+
+        def _effect(game: Any) -> None:
+            elf_count = _elf_count(game)
             if elf_count > 0:
-                controller.mana_pool.add(ManaType.GREEN, elf_count)
+                source.controller.mana_pool.add(ManaType.GREEN, elf_count)
 
         return [ManaAbility(
             cost=_tap_cost,
             mana_produced=_effect,
             description="{T}: Add {G} for each Elf you control.",
             printed=ElvishArchdruidAbility2,
+            most=_elf_count,
         )]
 
     def register_triggers(self, game: Any) -> None:

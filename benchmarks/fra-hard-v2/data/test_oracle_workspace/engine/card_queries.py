@@ -104,6 +104,16 @@ def choose_object(
     return chosen
 
 
+def choose_order(game: Any, player: Any, objects: Iterable[Any], prompt: str, *, source_card: Any = None) -> list[Any]:
+    """Let ``player`` arrange ``objects``; those they leave unnamed follow in
+    the offered order, so declining keeps it."""
+    objects = list(objects)
+    if len(objects) < 2:
+        return objects
+    named = choose_object(game, player, objects, prompt, source_card=source_card, max=len(objects), optional=True)
+    return named + [obj for obj in objects if not any(obj is other for other in named)]
+
+
 def choose_number(
     game: Any,
     player: Any,

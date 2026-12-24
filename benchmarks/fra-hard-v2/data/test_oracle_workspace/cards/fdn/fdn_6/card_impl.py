@@ -65,16 +65,12 @@ class ClawsOut(Instant):
 
     def on_resolve(self, game: GameState) -> None:
         """Creatures you control get +2/+2 until end of turn."""
-        source = self
         controller = self.controller
         if controller is None:
             return
 
         def _apply_buff(game: Any) -> None:
-            ctrl = getattr(source, "controller", None)
-            if ctrl is None:
-                return
-            battlefield = game.get_battlefield(ctrl)
+            battlefield = game.get_battlefield(controller)
             for obj in battlefield.get_all():
                 if CardType.CREATURE not in getattr(obj, "card_types", set()):
                     continue

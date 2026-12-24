@@ -1,0 +1,60 @@
+diff --git a/engine/zones.py b/engine/zones.py
+index 1e275a0..bd31cbf 100644
+--- a/engine/zones.py
++++ b/engine/zones.py
+@@ -285,13 +285,9 @@ def move_to_zone(
+     # --- Last-known information: the object as it last existed (603.10a) ---
+     lki = None
+     if leaving_battlefield:
+-        from engine.last_known import lki_key, snapshot
++        from engine.last_known import snapshot
+ 
+         lki = game.leaving_together.get(id(card)) or snapshot(card, Zone.BATTLEFIELD)
+-        game.last_known[lki_key(card)] = lki
+-        # Keyed by the stint it ends, before note_zone_change below starts a
+-        # new one, so pending abilities of this stint can still find it.
+-        game.last_known_by_stint[game.refs.instance_id(card, Zone.BATTLEFIELD.value)] = lki
+ 
+     leaving_types = set(getattr(card, 'card_types', ()))
+     if leaving_battlefield:
+@@ -362,10 +358,6 @@ def move_to_zone(
+         assert lki is not None
+         is_creature = CardType.CREATURE in lki.card_types
+ 
+-        # A permanent that leaves the battlefield is removed from combat
+-        # (rule 506.4).
+-        _remove_from_combat(game, card)
+-
+         # An Equipment that itself leaves the battlefield detaches: clear
+         # attached_to, clear its internal effect references, and run its detach
+         # hook exactly once (rule 704.5q keeps it attached only while both are
+@@ -395,19 +387,13 @@ def move_to_zone(
+                     continue
+                 effect_manager.remove(effect)
+                 removed_source_effects = True
+-            # Effects locked onto this permanent stop applying to it: it
+-            # returns, if ever, as a new object (rules 400.7, 611.2c).
+-            if effect_manager.release(card):
+-                removed_source_effects = True
+-
+-        _begin_new_object(card)
+ 
+         # Fire events BEFORE unregistering, so the departing permanent's own
+         # leaves/dies abilities still trigger (rule 603.10a looks back in time).
+         game.trigger_manager.fire_event(
+             game,
+             LeavesBattlefieldTriggeredEvent(
+-                permanent=card, controller=controller, last_known=lki
++                permanent=card, controller=controller, last_known=None
+             ),
+         )
+         if dest_zone == Zone.GRAVEYARD:
+@@ -417,7 +403,7 @@ def move_to_zone(
+             died = CreatureDiesTriggeredEvent if is_creature else DiesTriggeredEvent
+             game.trigger_manager.fire_event(
+                 game,
+-                died(creature=card, controller=controller, owner=owner, last_known=lki),
++                died(creature=card, controller=controller, owner=owner, last_known=None),
+             )
+ 
+         # Now unregister triggers and replacement effects.

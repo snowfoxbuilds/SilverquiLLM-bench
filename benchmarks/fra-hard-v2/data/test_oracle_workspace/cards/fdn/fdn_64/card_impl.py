@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Any
 from cards.fdn.tokens import make_creature_token
 from engine.card import ArtifactCreature, Creature
 from engine.types import CardType, Color, Keyword, ManaCost, Supertype, Zone
-from engine.events import CreatureDiesTriggeredEvent
+from engine.events import DiesTriggeredEvent
 if TYPE_CHECKING:
     from engine.game_state import GameState
     from cards.registry import CardRegistry
@@ -57,4 +57,4 @@ class InfestationSage(Creature):
             token = make_creature_token("Insect", {"Insect"}, [Color.BLACK, Color.GREEN], 1, 1, keywords=Keyword.FLYING)
             create_token(game, controller, token)
         controller = getattr(self, 'controller', None) or game.active_player
-        game.trigger_manager.register(TriggerRegistration(event_type=CreatureDiesTriggeredEvent, condition=_self_dies_condition(self), effect=_effect, source=self, controller=controller, printed=InfestationSageAbility1))
+        game.trigger_manager.register(TriggerRegistration(event_type=DiesTriggeredEvent, condition=_self_dies_condition(self), effect=_effect, source=self, controller=controller, printed=InfestationSageAbility1))

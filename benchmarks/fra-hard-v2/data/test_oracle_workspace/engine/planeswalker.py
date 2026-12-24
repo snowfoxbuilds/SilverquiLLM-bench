@@ -22,7 +22,7 @@ def _jace_token(player):
 
             def surveil(game):
                 library = game.get_library(controller).get_all()
-                if library and query_yes_no(game, controller, "Put the surveilled card in your graveyard?",
+                if library and query_yes_no(game, controller, f"Put {library[-1].name} in your graveyard?",
                                             source_card=self):
                     move_to_zone(game, library[-1], Zone.LIBRARY, Zone.GRAVEYARD)
 
@@ -36,7 +36,7 @@ def _jace_token(player):
 
 
 def empower_jace(game, player, amount, source):
-    tokens = [card for card in game.get_battlefield(player).get_all()
+    tokens = [card for card in game.controlled_permanents(player)
               if getattr(card, "is_token", False) and "Jace" in card.subtypes
               and CardType.PLANESWALKER in card.card_types]
     if not tokens:

@@ -79,6 +79,26 @@ def _move_to_graveyard(game: GameState, player: Player, obj: Any) -> None:
 
 
 
+def _sba_put_into_graveyards(game: GameState) -> bool:
+    """Put every permanent that a state-based action puts into a graveyard
+    there, all at once (rule 704.3)."""
+    from engine.zones import leaving_together
+
+    leaving = [
+        *_creatures_with_zero_toughness(game),
+        *_creatures_destroyed_by_damage(game),
+        *_planeswalkers_without_loyalty(game),
+        *_legends_not_kept(game),
+        *_auras_unattached(game),
+    ]
+    if not leaving:
+        return False
+    with leaving_together(game, [obj for _, obj in leaving]):
+        for player, obj in leaving:
+            _move_to_graveyard(game, player, obj)
+    return True
+
+
 def _owner_of(game: GameState, obj: Any) -> Player:
     """Return the owner of *obj*.
 
@@ -108,22 +128,18 @@ def _sba_player_life_zero(game: GameState) -> bool:
     return action_taken
 
 
-def _sba_creature_zero_toughness(game: GameState) -> bool:
-    """A creature with toughness 0 or less is put into its owner's graveyard."""
-    action_taken = False
+def _creatures_with_zero_toughness(game: GameState) -> list[tuple[Player, Any]]:
+    """The creatures with toughness 0 or less (rule 704.5f)."""
     to_remove: list[tuple[Player, Any]] = []
     for player in game.players:
         for obj in _battlefield(game, player).get_all():
             if CardType.CREATURE in getattr(obj, "card_types", {CardType.CREATURE}) and hasattr(obj, "toughness") and obj.toughness <= 0:
                 to_remove.append((player, obj))
-    for player, obj in to_remove:
-        _move_to_graveyard(game, player, obj)
-        action_taken = True
-    return action_taken
+    return to_remove
 
 
-def _sba_planeswalker_zero_loyalty(game: GameState) -> bool:
-    """A planeswalker with 0 loyalty is put into its owner's graveyard (rule 704.5i)."""
+def _planeswalkers_without_loyalty(game: GameState) -> list[tuple[Player, Any]]:
+    """The planeswalkers with 0 loyalty (rule 704.5i)."""
     # A permanent protects the planeswalkers its controller controls, wherever
     # the engine keeps it.
     protected = {
@@ -132,31 +148,30 @@ def _sba_planeswalker_zero_loyalty(game: GameState) -> bool:
         for card in _battlefield(game, player).get_all()
         if getattr(card, "protects_zero_loyalty", False)
     }
-    to_remove = [
+    return [
         (player, obj)
         for player in game.players
         for obj in _battlefield(game, player).get_all()
         if CardType.PLANESWALKER in getattr(obj, "card_types", ()) and getattr(obj, "loyalty", 1) <= 0
         and id(getattr(obj, "controller", player)) not in protected
     ]
-    for player, obj in to_remove:
-        _move_to_graveyard(game, player, obj)
-    return bool(to_remove)
 
 
-def _sba_creature_lethal_damage(game: GameState) -> bool:
-    """A creature with lethal damage marked on it is destroyed (moved to graveyard).
+def _creatures_destroyed_by_damage(game: GameState) -> list[tuple[Player, Any]]:
+    """The creatures with lethal damage marked on them.
 
     Lethal damage means ``damage_marked >= toughness`` (rule 704.5g) or the
     creature has been dealt damage by a source with deathtouch and has any
     damage marked on it (rule 704.5h).  Creatures with the ``indestructible``
     keyword are skipped.
     """
-    action_taken = False
     to_remove: list[tuple[Player, Any]] = []
     for player in game.players:
         for obj in _battlefield(game, player).get_all():
             if CardType.CREATURE not in getattr(obj, "card_types", {CardType.CREATURE}) or not hasattr(obj, "toughness") or not hasattr(obj, "damage_marked"):
+                continue
+            if obj.toughness <= 0:
+                # It is put into the graveyard anyway, and not destroyed.
                 continue
 
             # Skip indestructible creatures
@@ -176,10 +191,7 @@ def _sba_creature_lethal_damage(game: GameState) -> bool:
             if lethal or deathtouch_lethal:
                 to_remove.append((player, obj))
 
-    for player, obj in to_remove:
-        _move_to_graveyard(game, player, obj)
-        action_taken = True
-    return action_taken
+    return to_remove
 
 
 def _sba_draw_from_empty_library(game: GameState) -> bool:
@@ -197,19 +209,17 @@ def _sba_draw_from_empty_library(game: GameState) -> bool:
     return action_taken
 
 
-def _sba_legend_rule(game: GameState) -> bool:
-    """If a player controls 2+ legendaries with the same name, they choose one to keep.
-
-    The player is asked to choose which legendary permanent to keep via a
-    Player Query.  All others are moved to the graveyard.
-    """
-    action_taken = False
+def _legends_not_kept(game: GameState) -> list[tuple[Player, Any]]:
+    """The legendary permanents the legend rule puts into a graveyard: of
+    those with the same name a player controls, all but the one that player
+    chooses in a Player Query (rule 704.5j). The choice may fall on one that
+    another state-based action is putting there at the same time (rule 704.3)."""
+    lost = []
     for player in game.players:
-        bf = _battlefield(game, player)
         if getattr(player, "legend_rule_suppressed", False):
             continue
         legendaries: dict[str, list[Any]] = defaultdict(list)
-        for obj in bf.get_all():
+        for obj in game.controlled_permanents(player):
             if (
                 hasattr(obj, "supertypes")
                 and Supertype.LEGENDARY in obj.supertypes
@@ -218,13 +228,12 @@ def _sba_legend_rule(game: GameState) -> bool:
                 legendaries[obj.name].append(obj)
         for name, objs in legendaries.items():
             if len(objs) >= 2:
-                # The player chooses which to keep — a Player Query.
                 keep = _choose_legend_keep(game, player, objs, name)
-                for obj in objs:
-                    if obj is not keep:
-                        _move_to_graveyard(game, player, obj)
-                action_taken = True
-    return action_taken
+                lost += [
+                    (next(p for p in game.players if _battlefield(game, p).contains(obj)), obj)
+                    for obj in objs if obj is not keep
+                ]
+    return lost
 
 
 def _choose_legend_keep(
@@ -286,55 +295,56 @@ def _attachment_illegal_due_to_protection(obj: Any) -> bool:
     return has_protection_from(attached, obj)
 
 
-def _sba_aura_unattached(game: GameState) -> bool:
-    """An Aura or Equipment not attached to a legal object is put into its
-    owner's graveyard.
+def _enchants_illegally(game: GameState, aura: Any) -> bool:
+    """Whether *aura* is attached to something its enchant ability does not
+    allow, such as a creature that has become a land (rule 704.5m)."""
+    from engine.card import CardImpl
+    from engine.casting import _safe_filter
 
-    An attachment is considered illegally attached if:
-    - It has an ``attached_to`` attribute that is ``None``, OR
-    - The object it is attached to is no longer on the battlefield, OR
-    - The enchanted/equipped permanent has protection from the attachment.
-    """
-    action_taken = False
-    to_remove: list[tuple[Player, Any]] = []
+    if not isinstance(aura, CardImpl) or type(aura).get_targets is CardImpl.get_targets:
+        return False
+    return not any(
+        requirement.filter_fn is None or _safe_filter(requirement.filter_fn, aura.attached_to)
+        for requirement in aura.get_targets(game)
+    )
 
-    # Collect all objects on all battlefields for checking attachment legality
-    all_on_battlefield: set[int] = set()
-    for player in game.players:
-        for obj in _battlefield(game, player).get_all():
-            all_on_battlefield.add(id(obj))
 
-    to_unattach: list[Any] = []  # Equipment just becomes unattached
+def _auras_unattached(game: GameState) -> list[tuple[Player, Any]]:
+    """The Auras that are attached to nothing, to what is no longer on the
+    battlefield or has protection from them, or to what they cannot enchant
+    (rule 704.5m)."""
+    return [
+        (player, obj)
+        for player in game.players
+        for obj in _battlefield(game, player).get_all()
+        if getattr(obj, "is_aura", False) and hasattr(obj, "attached_to") and (
+            not _is_attached(game, obj)
+            or _attachment_illegal_due_to_protection(obj)
+            or _enchants_illegally(game, obj)
+        )
+    ]
 
-    for player in game.players:
-        for obj in _battlefield(game, player).get_all():
-            is_aura = getattr(obj, "is_aura", False)
-            is_equipment = getattr(obj, "is_equipment", False)
-            if not hasattr(obj, "attached_to"):
-                continue
-            if is_aura:
-                target = obj.attached_to
-                if target is None or id(target) not in all_on_battlefield:
-                    to_remove.append((player, obj))
-                elif _attachment_illegal_due_to_protection(obj):
-                    to_remove.append((player, obj))
-            elif is_equipment:
-                target = obj.attached_to
-                # Equipment stays on the battlefield but becomes unattached when
-                # its creature is gone (rule 704.5q) or the attachment is illegal
-                # due to protection, or because the permanent stopped being a
-                # creature, as a planeswalker Sarkhan animated does at end of
-                # turn (rule 704.5n).
-                if target is not None and (
-                    id(target) not in all_on_battlefield
-                    or CardType.CREATURE not in getattr(target, "card_types", {CardType.CREATURE})
-                    or _attachment_illegal_due_to_protection(obj)
-                ):
-                    to_unattach.append(obj)
 
-    for player, obj in to_remove:
-        _move_to_graveyard(game, player, obj)
-        action_taken = True
+def _is_attached(game: GameState, attachment: Any) -> bool:
+    return attachment.attached_to is not None and any(
+        _battlefield(game, player).contains(attachment.attached_to) for player in game.players
+    )
+
+
+def _sba_equipment_unattached(game: GameState) -> bool:
+    """An Equipment stays on the battlefield but becomes unattached when its
+    creature is gone, has protection from it, or has stopped being a creature,
+    as a planeswalker Sarkhan animated does at end of turn (rule 704.5n)."""
+    to_unattach = [
+        obj
+        for player in game.players
+        for obj in _battlefield(game, player).get_all()
+        if getattr(obj, "is_equipment", False) and getattr(obj, "attached_to", None) is not None and (
+            not _is_attached(game, obj)
+            or CardType.CREATURE not in getattr(obj.attached_to, "card_types", {CardType.CREATURE})
+            or _attachment_illegal_due_to_protection(obj)
+        )
+    ]
     for obj in to_unattach:
         # Prefer the Equipment lifecycle so its buff continuous effects are
         # removed; fall back to a bare unattach for duck-typed objects.
@@ -343,8 +353,7 @@ def _sba_aura_unattached(game: GameState) -> bool:
             detach(game)
         else:
             obj.attached_to = None
-        action_taken = True
-    return action_taken
+    return bool(to_unattach)
 
 
 def _sba_counter_annihilation(game: GameState) -> bool:
@@ -387,20 +396,16 @@ def check_state_based_actions(game: GameState) -> bool:
     action_taken = False
     # Player with 0 or less life loses
     action_taken = _sba_player_life_zero(game) or action_taken
-    # Creature with toughness 0 or less → graveyard
-    action_taken = _sba_creature_zero_toughness(game) or action_taken
-    # Creature with lethal damage → destroyed
-    action_taken = _sba_creature_lethal_damage(game) or action_taken
-    # Planeswalker with 0 loyalty → graveyard
-    action_taken = _sba_planeswalker_zero_loyalty(game) or action_taken
-    # Player who drew from empty library loses
+    # Player who drew from empty library loses, unless something that leaves
+    # below keeps them from losing: all of these happen at once (rule 704.3)
     action_taken = _sba_draw_from_empty_library(game) or action_taken
-    # Legend rule
-    action_taken = _sba_legend_rule(game) or action_taken
+    # Dead creatures, planeswalkers without loyalty, spare legends and
+    # unattached Auras → graveyard
+    action_taken = _sba_put_into_graveyards(game) or action_taken
     # Token not on battlefield → ceases to exist
     action_taken = _sba_token_not_on_battlefield(game) or action_taken
-    # Aura not attached to legal object → graveyard
-    action_taken = _sba_aura_unattached(game) or action_taken
+    # Equipment not attached to a creature → unattached
+    action_taken = _sba_equipment_unattached(game) or action_taken
     # +1/+1 and -1/-1 counter annihilation
     action_taken = _sba_counter_annihilation(game) or action_taken
     return action_taken

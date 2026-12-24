@@ -31,6 +31,8 @@ def _do_untap_step(game: GameState) -> None:
     another player gained control of stays in its owner's zone. Summoning
     sickness ends for those permanents at this point too (rule 302.6).
     """
+    from engine.game import untap
+
     active = game.active_player
     controlled = [
         obj
@@ -40,8 +42,9 @@ def _do_untap_step(game: GameState) -> None:
     ]
     for obj in controlled:
         # "doesn't untap during your untap step" (rule 502.3).
-        if hasattr(obj, "is_tapped") and not getattr(obj, "skip_untap", False):
-            obj.is_tapped = False
+        stays_tapped = getattr(obj, "skip_untap", False) and not getattr(obj, "lost_abilities", False)
+        if not stays_tapped:
+            untap(game, obj)
         if hasattr(obj, "summoning_sick"):
             obj.summoning_sick = False
 
@@ -67,9 +70,11 @@ def cleanup_mechanical(game: GameState) -> None:
     mechanical core at GRE turn boundaries (discards there are explicit
     GRE zone moves, and deaths are GRE-observed events).
     """
+    from engine.casting import expire_cast_permissions
     from engine.priority import expire_graveyard_cast_grants
 
     expire_graveyard_cast_grants(game)
+    expire_cast_permissions(game)
     if hasattr(game, "effect_manager"):
         game.effect_manager.remove_expired(game)
         # Reapply remaining effects so the game state is consistent.
@@ -238,7 +243,7 @@ def advance(game: GameState, *, all_pass: bool = False, forced: bool = False) ->
       window closes and the step is complete — in cleanup, another cleanup
       step follows.
     * A completed step moves the game to the next one — past the declare
-      blockers and combat damage steps when nothing attacks (CR 508.8), and
+      blockers and combat damage steps when nothing was declared as an attacker (CR 508.8), and
       past the first-strike combat damage step when no attacking or blocking
       creature has first or double strike (CR 510.4).
     * Once the game is over, nothing happens.
@@ -257,8 +262,8 @@ def advance(game: GameState, *, all_pass: bool = False, forced: bool = False) ->
         _play_priority(game, all_pass)
     else:
         game.advance_phase()
-        if game.step is Step.DECLARE_BLOCKERS and not game.combat_state.attackers:
-            # CR 508.8: with no attackers, the declare blockers and combat
+        if game.step is Step.DECLARE_BLOCKERS and not game.combat_state.attack_declared:
+            # CR 508.8: when no creature was declared as an attacker, the declare blockers and combat
             # damage steps are skipped.
             while game.step is not Step.END_COMBAT:
                 game.advance_phase()

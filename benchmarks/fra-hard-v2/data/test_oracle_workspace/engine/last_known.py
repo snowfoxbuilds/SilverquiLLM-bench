@@ -9,7 +9,7 @@ controller — read its last-known information instead.
 The engine snapshots each departing permanent immediately before it leaves.
 Card code reads departed-object state only through :func:`last_known_info` or
 the ``last_known`` field of :class:`~engine.events.LeavesBattlefieldTriggeredEvent`
-and :class:`~engine.events.CreatureDiesTriggeredEvent`, never off the moved object.
+and :class:`~engine.events.DiesTriggeredEvent`, never off the moved object.
 
 A pending ability that refers to its source ("this creature's power") keeps
 the source's battlefield stint from when it triggered or was activated, and
@@ -24,7 +24,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Mapping
 
-from engine.types import CardType, Zone
+from engine.protection import get_colors
+from engine.types import CardType, Color, Keyword, Zone
 
 if TYPE_CHECKING:
     from engine.game_state import GameState
@@ -56,6 +57,8 @@ class LastKnownInformation:
     is_tapped: bool
     damage_marked: int
     attached_to: Any | None
+    keywords: Keyword = Keyword(0)
+    colors: frozenset[Color] = frozenset()
 
 
 def snapshot(card: Any, zone: Zone) -> LastKnownInformation:
@@ -77,6 +80,8 @@ def snapshot(card: Any, zone: Zone) -> LastKnownInformation:
         is_tapped=bool(getattr(card, "is_tapped", False)),
         damage_marked=getattr(card, "damage_marked", 0),
         attached_to=getattr(card, "attached_to", None),
+        keywords=getattr(card, "keywords", Keyword(0)),
+        colors=frozenset(get_colors(card)),
     )
 
 
@@ -90,6 +95,18 @@ def last_known_info(game: GameState, card: Any) -> LastKnownInformation | None:
     """Return *card*'s snapshot from its most recent departure from the
     battlefield, or ``None`` if it has never left."""
     return game.last_known.get(lki_key(card))
+
+
+def damage_source(game: GameState, source: Any) -> Any:
+    """*source* as the object that deals damage: *source* itself, or its
+    last-known information once it has left the battlefield (rule 608.2h). A
+    card that has become a spell since is that spell."""
+    from engine.stack import object_current_zone
+
+    info = last_known_info(game, source)
+    if info is None or object_current_zone(game, source) in (Zone.BATTLEFIELD.value, Zone.STACK.value):
+        return source
+    return info
 
 
 def as_it_exists(game: GameState, card: Any, stint_id: int | None) -> Any | None:

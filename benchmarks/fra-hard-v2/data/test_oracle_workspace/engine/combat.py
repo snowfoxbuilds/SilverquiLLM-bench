@@ -19,9 +19,9 @@ asked again, never silently trimmed.
 
 3. **Combat Damage** — First strike / double strike creatures deal damage
    first, then state-based actions are checked, then normal damage.  The
-   controller of an attacker blocked by two or more creatures divides its
-   damage among them through Player Queries.  Trample excess goes to the
-   defending player.  Lifelink heals the
+   controller of an attacker blocked by two or more creatures, or of one
+   with trample, divides its damage through Player Queries.  Trample excess
+   goes to the defending player.  Lifelink heals the
    controller.  Deathtouch makes any nonzero damage lethal.  Unblocked
    attackers deal damage to the defending player.
 
@@ -92,7 +92,12 @@ class CombatState:
     # The battlefield stints of the combatants that had first or double strike
     # as the first-strike damage step began (rule 510.4).
     first_strikers: set[Any] = field(default_factory=set)
+    # Life each lifelink source's controller gains for the combat damage being
+    # dealt, by the source's id: one gain for all of it (rules 510.2, 702.15e).
+    lifelink_gains: dict[int, tuple[Any, int]] = field(default_factory=dict)
     in_combat: bool = False
+    # Whether any creature was declared as an attacker, even if none is left.
+    attack_declared: bool = False
 
     def clear(self) -> None:
         """Reset all combat state."""
@@ -105,7 +110,9 @@ class CombatState:
         self.departed_planeswalkers.clear()
         self.declared_controllers.clear()
         self.first_strikers.clear()
+        self.lifelink_gains.clear()
         self.in_combat = False
+        self.attack_declared = False
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +206,14 @@ def _get_lethal_damage(creature: Any, attacker: Any | None = None) -> int:
     return max(1, toughness - damage_marked)
 
 
+def _is_lethal(blocker: Any, attacker: Any, amount: int) -> bool:
+    """Whether *amount* damage from *attacker* is lethal to *blocker*, counting
+    the damage already marked on it (rule 702.19b)."""
+    if getattr(blocker, "damage_marked", 0) >= getattr(blocker, "toughness", 0):
+        return True
+    return amount >= _get_lethal_damage(blocker, attacker)
+
+
 def _deal_damage(
     source: Any,
     target: Any,
@@ -248,7 +263,7 @@ def _deal_damage(
 
             remove_counter(game, target, "loyalty", amount)
             is_damage_recipient = True
-        if hasattr(target, "damage_marked"):
+        if CardType.CREATURE in getattr(target, "card_types", {CardType.CREATURE}):
             # Damage dealt to a creature is marked on it (rule 120.3e).
             target.damage_marked += amount
             is_damage_recipient = True
@@ -265,22 +280,32 @@ def _deal_damage(
     # non-combat damage, which fires the same event from engine.game.deal_damage
     # with those flags left False. Fired from the engine's combat site (the sole
     # combat-damage path) — never synthesized from snapshot deltas.
-    if is_damage_recipient:
-        game.trigger_manager.fire_event(
-            game,
-            DealsDamageTriggeredEvent(
-                source=source, target=target, amount=amount,
-                is_combat=True, combat=True,
-            ),
-        )
+    if not is_damage_recipient:
+        return
+    game.trigger_manager.fire_event(
+        game,
+        DealsDamageTriggeredEvent(
+            source=source, target=target, amount=amount,
+            is_combat=True, combat=True,
+        ),
+    )
 
     # Lifelink: controller gains life equal to damage dealt
     source_kw = getattr(source, "keywords", Keyword(0))
     if Keyword.LIFELINK in source_kw:
         controller = getattr(source, "controller", None)
         if controller is not None:
-            from engine.game import gain_life
-            gain_life(game, controller, amount)
+            _, gained = combat_state.lifelink_gains.get(id(source), (controller, 0))
+            combat_state.lifelink_gains[id(source)] = (controller, gained + amount)
+
+
+def _gain_lifelink(game: GameState, combat: CombatState) -> None:
+    from engine.game import gain_life
+
+    gains = list(combat.lifelink_gains.values())
+    combat.lifelink_gains.clear()
+    for controller, amount in gains:
+        gain_life(game, controller, amount)
 
 
 # ---------------------------------------------------------------------------
@@ -290,8 +315,8 @@ def _deal_damage(
 def _divide_damage(
     game: GameState, attacker: Any, blockers: list[Any], power: int, trample: bool
 ) -> tuple[list[tuple[Any, int]], int]:
-    """How the controller of *attacker*, blocked by two or more creatures,
-    divides its *power* combat damage among *blockers* (rule 510.1c); return
+    """How the controller of blocked *attacker* divides its *power* combat
+    damage among *blockers* (rule 510.1c); return
     each blocker's share and, with trample, what is left for the player or
     planeswalker it attacks (rule 702.19c).
 
@@ -315,7 +340,7 @@ def _divide_damage(
         if not trample:
             division.append((blockers[-1], remaining))
             remaining = 0
-        if remaining and any(amount < _get_lethal_damage(b, attacker) for b, amount in division):
+        if remaining and not all(_is_lethal(b, attacker, amount) for b, amount in division):
             raise InvalidPlayerChoiceError(
                 f"{getattr(attacker, 'name', attacker)!r} can't assign trample damage "
                 "past a blocker assigned less than lethal damage"
@@ -517,6 +542,7 @@ def _register_attacks(game: GameState, attacks: dict) -> None:
     # Raid and similar abilities ask whether a player attacked this turn: a
     # player has attacked once they declare at least one attacker (rule 508.1).
     if declared:
+        combat.attack_declared = True
         game.active_player.attacked_this_turn = True
 
     # All attackers are declared simultaneously (rule 508.1); only after the
@@ -573,11 +599,11 @@ def declare_blockers_step(game: GameState) -> None:
     """
     combat = game.combat_state
 
-    if not combat.attackers:
+    if not combat.attack_declared:
         return
 
     defending = game.non_active_player
-    candidates = _untapped_creatures(game, defending)
+    candidates = _untapped_creatures(game, defending) if combat.attackers else []
 
     def follow_up(chosen: list[Any]) -> dict[Any, list[Any]]:
         blocks = {blocker: _choose_blocked(game, defending, blocker) for blocker in chosen}
@@ -700,6 +726,7 @@ def combat_damage_step(game: GameState, *, sub_step: str | None = None) -> None:
         }
         with game.trigger_manager.batch(game):
             _assign_combat_damage(all_attackers, combat, game, is_first_strike=True)
+            _gain_lifelink(game, combat)
             resolve_state_based_actions(game)
 
     # --- Normal damage sub-step ---
@@ -707,6 +734,7 @@ def combat_damage_step(game: GameState, *, sub_step: str | None = None) -> None:
     if sub_step in (None, "normal") and not game.is_game_over:
         with game.trigger_manager.batch(game):
             _assign_combat_damage(all_attackers, combat, game, is_first_strike=False)
+            _gain_lifelink(game, combat)
             resolve_state_based_actions(game)
 
 
@@ -770,24 +798,17 @@ def _assign_combat_damage(
                     _deal_damage(attacker, defending_player, power, game, combat)
                 # else: no damage dealt
             else:
-                has_trample = Keyword.TRAMPLE in attacker_kw
-                if len(blocker_list) > 1:
-                    division, remaining_damage = _divide_damage(
-                        game, attacker, blocker_list, power, has_trample
-                    )
-                else:
-                    # One blocker: lethal to it, and with trample the rest
-                    # tramples over; without trample, all of it.
-                    (blocker,) = blocker_list
-                    share = min(_get_lethal_damage(blocker, attacker), power) if has_trample else power
-                    division, remaining_damage = [(blocker, share)], power - share
+                has_trample = Keyword.TRAMPLE in attacker_kw and defending_player is not None
+                division, remaining_damage = _divide_damage(
+                    game, attacker, blocker_list, power, has_trample
+                )
 
                 for blocker, assign in division:
                     if assign > 0:
                         _deal_damage(attacker, blocker, assign, game, combat)
 
                 # Trample: excess damage to defending player
-                if has_trample and remaining_damage > 0 and defending_player is not None:
+                if has_trample and remaining_damage > 0:
                     _deal_damage(attacker, defending_player, remaining_damage, game, combat)
 
         # Blockers deal damage back to the attacker
@@ -845,6 +866,7 @@ def note_planeswalker_departures(game: GameState) -> None:
     """Record each attacked planeswalker that has left combat — by changing
     zones, controller or card type since attackers were declared (rule 506.4).
 
+    An attacking or blocking creature leaves combat in the same way.
     Called whenever the game settles, on its settled characteristics, and
     before combat damage. A recorded departure is permanent for this combat:
     regaining the controller or type does not rejoin it.
@@ -852,7 +874,7 @@ def note_planeswalker_departures(game: GameState) -> None:
     combat = getattr(game, "combat_state", None)
     if combat is None:
         return
-    _note_control_changes(game, combat)
+    _note_creature_departures(game, combat)
     for defender, (epoch, controller) in combat.attacked_planeswalkers.items():
         if any(d is defender for d in combat.departed_planeswalkers):
             continue
@@ -864,16 +886,20 @@ def note_planeswalker_departures(game: GameState) -> None:
             combat.departed_planeswalkers.append(defender)
 
 
-def _note_control_changes(game: GameState, combat: CombatState) -> None:
-    """Remove from combat each attacking or blocking creature whose controller
-    has changed since it was declared (rule 506.4)."""
+def _note_creature_departures(game: GameState, combat: CombatState) -> None:
+    """Remove from combat each attacker or blocker whose controller has changed
+    since it was declared, or that has stopped being a creature (rule 506.4)."""
     from engine.zones import _remove_from_combat
 
     for creature, controller in list(combat.declared_controllers.items()):
-        if getattr(creature, "controller", None) is controller:
+        if (
+            getattr(creature, "controller", None) is controller
+            and CardType.CREATURE in getattr(creature, "card_types", {CardType.CREATURE})
+        ):
             continue
         del combat.declared_controllers[creature]
         _remove_from_combat(game, creature)
+        creature.is_attacking = creature.is_blocking = False
         for blockers in combat.attacker_blockers.values():
             blockers[:] = [b for b in blockers if b is not creature]
         creature.is_attacking = False

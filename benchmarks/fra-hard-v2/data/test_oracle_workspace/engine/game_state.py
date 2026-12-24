@@ -151,6 +151,9 @@ class GameState:
         # Each battlefield stint's departure snapshot, keyed by the stint's
         # instance id; never overwritten (see engine.last_known.as_it_exists).
         self.last_known_by_stint: dict[int, LastKnownInformation] = {}
+        # The snapshots of permanents that are leaving at once, by identity
+        # (see engine.zones.leaving_together).
+        self.leaving_together: dict[int, LastKnownInformation] = {}
         # Whether a creature died this turn (morbid, rule 700.4); cleared in
         # the cleanup step.
         self.creature_died_this_turn: bool = False
@@ -168,6 +171,16 @@ class GameState:
     # ------------------------------------------------------------------
     # Player properties
     # ------------------------------------------------------------------
+
+    def controlled_permanents(self, player: Player) -> list[Any]:
+        """The permanents *player* controls, on any battlefield: one whose
+        control changed stays in its owner's zone."""
+        return [
+            obj
+            for holder in self.players
+            for obj in self.get_battlefield(holder).get_all()
+            if (getattr(obj, "controller", None) or holder) is player
+        ]
 
     @property
     def active_player(self) -> Player:

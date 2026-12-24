@@ -1,6 +1,6 @@
 from engine.card import ActivatedAbility, Creature
 from engine.card_queries import choose_object
-from engine.casting import grant_cast_permission
+from engine.casting import grant_cast_permission, pay_mana
 from engine.events import SpellCastTriggeredEvent
 from engine.game import sacrifice, untap
 from engine.mana_grants import end_exile_duration, grant_double_colorless
@@ -8,7 +8,7 @@ from engine.protection import has_protection_from
 from engine.stack import surviving_targets
 from engine.triggers import TriggerRegistration
 from engine.types import CardType, Keyword, ManaCost, Supertype, Zone
-from engine.zones import move_to_zone
+from engine.zones import leaving_together, move_to_zone
 
 
 # region Printed abilities — generated from card_spec.json by scripts/generate_printed_classes.py; do not edit
@@ -59,7 +59,7 @@ class EmrakulTheExigentDoom(Creature):
         controller = self.controller
 
         def effect(state):
-            for permanent in state.get_battlefield(controller).get_all():
+            for permanent in state.controlled_permanents(controller):
                 if CardType.LAND in permanent.card_types:
                     untap(state, permanent)
 
@@ -70,13 +70,14 @@ class EmrakulTheExigentDoom(Creature):
         ))
 
     def ward_cost(self, game, player):
-        permanents = game.get_battlefield(player).get_all()
+        permanents = game.controlled_permanents(player)
         if len(permanents) < 3:
             return False
         chosen = choose_object(game, player, permanents, "Sacrifice three permanents for ward",
                                source_card=self, min=3, max=3)
-        for card in chosen:
-            sacrifice(game, player, card)
+        with leaving_together(game, chosen):
+            for card in chosen:
+                sacrifice(game, player, card)
         return True
 
     def get_activated_abilities(self):
@@ -98,10 +99,8 @@ class EmrakulTheExigentDoom(Creature):
 
         def exile_cost(state, source):
             player = source.owner
-            mana = ManaCost(generic=3)
-            if not player.mana_pool.can_pay(mana):
+            if not pay_mana(state, player, ManaCost(generic=3), self):
                 return False
-            player.mana_pool.pay(mana)
             move_to_zone(state, self, Zone.HAND, Zone.EXILE)
             activation["exile_epoch"] = state.refs.zone_epoch(self)
             return True

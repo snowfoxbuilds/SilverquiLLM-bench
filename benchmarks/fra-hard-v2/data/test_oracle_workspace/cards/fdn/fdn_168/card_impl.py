@@ -149,6 +149,7 @@ class WitnessProtection(Aura):
     def _apply_ability_removal(self, creature: Any) -> None:
         """Layer 6: Remove all abilities."""
         creature.keywords = Keyword(0)
+        creature.lost_abilities = True
 
     def _apply_pt_set(self, creature: Any) -> None:
         """Layer 7b: Set base power and toughness to 1/1."""
