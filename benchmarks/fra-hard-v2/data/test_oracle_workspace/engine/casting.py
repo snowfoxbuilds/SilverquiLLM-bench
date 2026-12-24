@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import enum
 import inspect
+import sys
 from typing import TYPE_CHECKING, Any
 
 from engine.card import CardImpl
@@ -471,8 +472,11 @@ def _choose_cost(
     from engine.queries import PlayerQuery, ask
 
     # Index 0 is the normal mana cost; each alternative carries the printed
-    # ability that grants it.
+    # ability that grants it. Flashback, where it is offered, comes last.
     alternative_printed = dict(enumerate(card.alternative_cost_printed, start=1))
+    flashback = _flashback_printed(card)
+    if flashback is not None:
+        alternative_printed.setdefault(len(card.alternative_costs(game)) + 1, flashback)
     options = tuple(
         Decision.ability(index=i, printed=alternative_printed[i])
         if i in alternative_printed
@@ -490,6 +494,27 @@ def _choose_cost(
     idx = dict(answer.selected[0].attrs)["index"]
     by_index = {i: cost for i, cost in payable}
     return by_index[idx]
+
+
+def _flashback_printed(card: CardImpl) -> type | None:
+    """The predefined class of *card*'s printed flashback ability, if it has one."""
+    from engine.card import printed_class
+
+    module = sys.modules[(printed_class(card) or type(card)).__module__]
+    return next((value for value in vars(module).values()
+                 if getattr(value, "text", "").startswith("Flashback ")), None)
+
+
+def _may_flash_back(player: Player, card: CardImpl, mode: CastMode, permission: dict | None) -> bool:
+    """Whether *player* may pay *card*'s flashback cost: in a flashback cast,
+    and with a *permission* to cast the card from its owner's graveyard, which
+    leaves the choice of cost open (rules 118.9, 702.34a)."""
+    return mode is CastMode.FLASHBACK or (
+        getattr(card, "flashback_cost", None) is not None
+        and permission is not None
+        and permission["zone"] is Zone.GRAVEYARD
+        and card.owner is player
+    )
 
 
 def _apply_cost_reduction(cost: ManaCost, reduction: int) -> ManaCost:
@@ -920,14 +945,14 @@ def _cast_spell(
     #     known yet, so a cost they alone make affordable is rejected at payment.
     from engine import additional_costs
 
+    may_flash_back = _may_flash_back(player, card, mode, permission)
+    candidate_costs = [] if mode is CastMode.FLASHBACK else [card.mana_cost, *card.alternative_costs(game)]
+    if may_flash_back:
+        candidate_costs.append(card.flashback_cost)  # type: ignore[attr-defined]
     if permission and permission['life_cost']:
         announced_bases = [ManaCost()]
     else:
-        announced_bases = (
-            [card.flashback_cost]  # type: ignore[attr-defined]
-            if mode is CastMode.FLASHBACK
-            else [card.mana_cost, *card.alternative_costs(game)]
-        )
+        announced_bases = candidate_costs
     untargeted_reduction = _raw_cost_reduction(game, card, player, targets=[])
 
     # Mana abilities may still be activated while paying (rule 601.2g), so an
@@ -1015,14 +1040,7 @@ def _cast_spell(
     #   3. Keep only the candidates the player could pay, then choose among
     #      them (a Player Query fires only when there is more than one); mana
     #      abilities are activated once the cost is known (rule 601.2g).
-    #   Flashback is itself an alternative cost (rule 702.34a), so a flashback
-    #   cast pays only the flashback cost.
     raw_reduction = _raw_cost_reduction(game, card, player, targets=chosen_targets)
-    candidate_costs = (
-        [card.flashback_cost]  # type: ignore[attr-defined]
-        if mode is CastMode.FLASHBACK
-        else [card.mana_cost, *card.alternative_costs(game)]
-    )
     pay_life = bool(permission and permission['life_cost'])
     life_amount = card.mana_cost.cmc if pay_life else 0
     base_costs = [additional_costs.plus(ManaCost(), added_mana)] if pay_life else [
@@ -1034,10 +1052,11 @@ def _cast_spell(
         for index, reduced in enumerate(_apply_cost_reduction(base, raw_reduction) for base in base_costs)
         if could_pay(game, player, reduced)
     ]
+    chosen_cost = _choose_cost(game, player, card, payable) if payable else None
     if (
-        not payable
+        chosen_cost is None
         or player.life < life_amount
-        or not pay_mana(game, player, _choose_cost(game, player, card, payable), card)
+        or not pay_mana(game, player, chosen_cost, card)
     ):
         # Rollback: move card from stack zone back to hand
         stack_zone.remove(card)
@@ -1046,6 +1065,9 @@ def _cast_spell(
     if pay_life:
         from engine.game import lose_life
         lose_life(game, player, life_amount)
+
+    flashed_back = may_flash_back and any(
+        reduced is chosen_cost and index == len(candidate_costs) - 1 for index, reduced in payable)
 
     # Store colors of mana spent on the card for mechanics like Converge
     # that care about the colors used to cast the spell.
@@ -1079,7 +1101,7 @@ def _cast_spell(
         activation_context=activation_context,
         target_requirements=tuple(target_specs or ()),
         prior_qualifying_casts=prior_qualifying_casts,
-        departure_zone=Zone.EXILE if mode is CastMode.FLASHBACK else None,
+        departure_zone=Zone.EXILE if flashed_back else None,
         is_spell=True,
         graveyard_departure_zone=departure_zone or (permission['departure_zone'] if permission else None),
     )

@@ -38,10 +38,10 @@ index 074eb7d..b8f706c 100644
      #    with no legal target cannot be activated and spends no mana. The chosen
      #    targets are stored on the stack object and are not re-selected at
 diff --git a/engine/casting.py b/engine/casting.py
-index 416f140..27113e1 100644
+index af8d302..9d96e58 100644
 --- a/engine/casting.py
 +++ b/engine/casting.py
-@@ -608,13 +608,13 @@ def _usable_mana_abilities(game: GameState, player: Player) -> list[tuple[Any, i
+@@ -633,13 +633,13 @@ def _usable_mana_abilities(game: GameState, player: Player) -> list[tuple[Any, i
      """``(permanent, index, ability)`` for each mana ability *player* could
      activate now, on any permanent they control; *index* is the ability's among
      all the permanent's abilities."""
