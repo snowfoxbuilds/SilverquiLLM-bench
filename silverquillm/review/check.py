@@ -34,7 +34,7 @@ from .layout import (
     TEST_RESULTS,
     Layout,
 )
-from .stored_change import locked_digest, rebuild_stored
+from .stored_change import LockedWorkspace, locked_workspace, rebuild_stored
 
 Read = TypeVar("Read")
 REBUILDS_AT_ONCE = 4
@@ -55,10 +55,9 @@ class CheckReport:
     judgments: int = 0
 
 
-def locked_workspace_digest(bench_root: Path) -> str:
-    """The digest of the Workspace every reviewed run must have started from."""
+def _locked(bench_root: Path) -> LockedWorkspace:
     try:
-        return locked_digest(load_benchmark(bench_root, REVIEWED_BENCHMARK))
+        return locked_workspace(load_benchmark(bench_root, REVIEWED_BENCHMARK))
     except (KarnError, OSError) as error:
         raise KarnError(
             f"no usable {REVIEWED_BENCHMARK} Workspace in the bench checkout {bench_root}: {error}"
@@ -73,7 +72,7 @@ class _Check:
         self.lists: dict[str, DefectList] = {}
         self.rebuilds: dict[Path, Callable[[Path], object]] = {}
         """How to rebuild each item's implementation into a directory, by the item's file."""
-        self.locked: str | None = None
+        self.locked: LockedWorkspace | None = None
 
     def problem(self, path: Path, message: str) -> None:
         self.report.problems.append(Problem(str(path.relative_to(self.repo)), message))
@@ -118,7 +117,7 @@ class _Check:
         if not self.has_directory(self.layout.items):
             return
         if self.layout.item_ids():
-            self.locked = locked_workspace_digest(self.bench_root)
+            self.locked = _locked(self.bench_root)
         sources: dict[Source | str, str] = {}
         for directory in sorted(self.layout.items.iterdir()):
             if not directory.is_dir() or not ITEM_ID.fullmatch(directory.name):
@@ -172,7 +171,7 @@ class _Check:
         staged = record.run_metadata["benchmark_input"]
         if not isinstance(staged, dict):
             self.problem(path, "the source's Run Record has no readable benchmark_input")
-        elif staged.get("workspace_digest") != self.locked:
+        elif staged.get("workspace_digest") != self.locked.digest:
             self.problem(path, "the source did not start from the locked Workspace")
         try:
             archive = archive_dir(self.repo, source.candidate_hash, source.run_id)
@@ -180,7 +179,10 @@ class _Check:
         except KarnError:
             self.problem(path, "the source has no readable Workspace Archive")
             return
-        if baseline.get("content_digest") != self.locked:
+        if (baseline["tree"], baseline.get("content_digest")) != (
+            self.locked.tree,
+            self.locked.digest,
+        ):
             self.problem(
                 path, "the source's archive has a baseline other than the locked Workspace"
             )

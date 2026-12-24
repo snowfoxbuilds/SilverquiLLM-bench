@@ -9,12 +9,15 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from silverquillm.karn.baseline import stage_baseline
 from silverquillm.karn.benchmark import Benchmark
 from silverquillm.karn.definition import KarnError
+from silverquillm.karn.snapshots import copy_workspace
 from silverquillm.karn.workspace_archive import (
+    Scratch,
     locked_directory,
     make_diff,
     rebuild,
@@ -25,20 +28,33 @@ from .items import ReviewItem, StoredChange, read_placed_item, write_item
 from .layout import CHANGE, ITEM, Layout
 
 
-def locked_digest(reviewed: Benchmark) -> str:
-    """The digest of the Workspace every reviewed implementation must have started from."""
+@dataclass(frozen=True)
+class LockedWorkspace:
+    """The Workspace every reviewed implementation must have started from."""
+
+    tree: str
+    """Its git tree, which knows an executable file where the digest sees only its bytes."""
+    digest: str
+
+
+def locked_workspace(reviewed: Benchmark) -> LockedWorkspace:
     with tempfile.TemporaryDirectory(prefix="sq-review-locked-") as scratch:
-        return stage_baseline(reviewed, Path(scratch)).digest
+        staged = stage_baseline(reviewed, Path(scratch))
+        return LockedWorkspace(Scratch(Path(scratch) / "git").tree(staged.path), staged.digest)
 
 
 def rebuild_stored(
-    results_repo: Path, item: ReviewItem, locked: str, destination: Path, baseline: Path
+    results_repo: Path,
+    item: ReviewItem,
+    locked: LockedWorkspace,
+    destination: Path,
+    baseline: Path,
 ) -> None:
-    """Rebuild the item's two trees; refused unless it started from the Workspace *locked*
-    names. No record vouches for a stored change, so its own word for that is not enough."""
+    """Rebuild the item's two trees; refused unless it started from the *locked* Workspace.
+    No record vouches for a stored change, so its own word for that is not enough."""
     source = item.source
     assert isinstance(source, StoredChange)
-    if source.baseline_digest != locked:
+    if LockedWorkspace(source.baseline_tree, source.baseline_digest) != locked:
         raise KarnError("review_item_not_from_the_locked_workspace:" + item.id)
     patch = Layout(results_repo).change(item.id)
     if not patch.is_file():
@@ -48,7 +64,9 @@ def rebuild_stored(
         "graded": {"tree": source.tree, "content_digest": source.content_digest},
         "patch": {"sha256": source.patch_digest},
     }
-    rebuild(results_repo, metadata, patch, destination, baseline=baseline, baseline_digest=locked)
+    rebuild(
+        results_repo, metadata, patch, destination, baseline=baseline, baseline_digest=locked.digest
+    )
 
 
 def store_change(
@@ -66,14 +84,15 @@ def store_change(
     layout = Layout(results_repo)
     target = layout.item_dir(item_id)
     _refuse_existing(target)
-    layout.items.mkdir(parents=True, exist_ok=True)
-    # Beside its destination, for the rename. Only its owner can enter it, then and later.
-    building = Path(tempfile.mkdtemp(prefix=".item-", dir=layout.items))
+    layout.building.mkdir(parents=True, exist_ok=True)
+    # Only its owner can enter it, then and after the rename. A store that is killed leaves it.
+    building = Path(tempfile.mkdtemp(prefix=".review-item-", dir=layout.building))
     try:
         with tempfile.TemporaryDirectory(prefix="sq-review-store-") as scratch:
-            baseline = stage_baseline(reviewed, Path(scratch)).path
+            baseline = stage_baseline(reviewed, Path(scratch) / "baseline").path
+            final = _whole_copy(implementation, Path(scratch) / "final")
             bundle = Path(scratch) / "baseline.bundle"
-            made = make_diff(baseline, Path(implementation), building / CHANGE, bundle)
+            made = make_diff(baseline, final, building / CHANGE, bundle)
             if made["baseline"]["tree"] == made["graded"]["tree"]:
                 raise KarnError("review_item_changes_nothing:" + item_id)
             source = StoredChange(
@@ -94,6 +113,18 @@ def store_change(
         if building.exists():
             shutil.rmtree(building)
     return item
+
+
+def _whole_copy(implementation: Path, destination: Path) -> Path:
+    """Copy the Workspace, refusing what the diff would leave out without a word."""
+    # The copier does not follow a link, not even to the directory it is asked to copy.
+    source = Path(implementation).resolve()
+    if not (source / "engine").is_dir():
+        raise KarnError("review_implementation_is_no_workspace")
+    copied = copy_workspace(source, destination)
+    for lost in (*copied["errors"], *copied["omissions"]):
+        raise KarnError(f"review_implementation_not_storable:{lost['path']}:{lost['reason']}")
+    return destination
 
 
 def _refuse_existing(target: Path) -> None:

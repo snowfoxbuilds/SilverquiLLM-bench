@@ -50,6 +50,12 @@ class Layout:
         return self.root / "items"
 
     @property
+    def building(self) -> Path:
+        """Where an item is put together before it moves among the others: on their filesystem,
+        but outside what is read or checked, so an unfinished one is never taken for an item."""
+        return self.root.parent
+
+    @property
     def judgments(self) -> Path:
         return self.root / "judgments"
 

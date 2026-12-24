@@ -688,6 +688,18 @@ def _other_baseline(repo: Path) -> None:
     )
 
 
+def _locked_file(repo: Path) -> Path:
+    locked = load_benchmark(repo.parent / "bench", "fra-hard-v2").root / "workspace"
+    return next(path for path in sorted(locked.rglob("*")) if path.is_file())
+
+
+def _executable_in_its_baseline(repo: Path) -> None:
+    """An item from a Workspace that differs from the locked one in one executable bit."""
+    _locked_file(repo).chmod(0o755)
+    _stored_item(repo)
+    _locked_file(repo).chmod(0o644)
+
+
 def _replaced_by_a_file(directory: Path) -> None:
     shutil.rmtree(directory)
     directory.write_text("")
@@ -787,6 +799,16 @@ def _judgment(repo: Path) -> Path:
             lambda r: _stored_item(r).unlink(),
             "items/p01/item.json",
             "cannot be rebuilt: review_item_change_unavailable",
+        ),
+        (
+            lambda r: _locked_file(r).chmod(0o755),
+            "items/r01/item.json",
+            "a baseline other than the locked Workspace",
+        ),
+        (
+            _executable_in_its_baseline,
+            "items/p01/item.json",
+            "review_item_not_from_the_locked_workspace",
         ),
         (
             _other_baseline,
