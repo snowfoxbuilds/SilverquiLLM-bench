@@ -78,7 +78,7 @@ class Layout:
         return self.judgments / candidate_hash / (matching(run_id, "run id", RUN_ID) + ".json")
 
     def item_ids(self) -> list[str]:
-        """Every Review Item present, scored ones first, each group in order."""
+        """Every Review Item present: the ``r`` ids first, then the ``p`` ids, whatever their role."""
         if not self.items.is_dir():
             return []
         found = [path.name for path in self.items.iterdir() if ITEM_ID.fullmatch(path.name)]

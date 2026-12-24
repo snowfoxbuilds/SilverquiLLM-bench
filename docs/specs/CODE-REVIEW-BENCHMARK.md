@@ -22,14 +22,14 @@ That is the boundary of the implementation benchmark too, where an engine fault 
 A defect counts when it makes a target card misbehave and its fix lies in a target card or the engine, or when the change broke another card or an engine behavior that worked before (grilling 2026-12-23).
 Whether the fault is older than the change makes no difference to a target card, and neither does whether an Audited Test fails because of it: the Audited Tests miss most of what reviewers find.
 A correct report is neutral, neither rewarded nor penalised, only when it is about cards or mechanics unrelated to the implementation task, such as another card whose own code was already wrong, even when a target card is in the scenario (grilling 2026-12-23).
-A small effect does not make a defect neutral.
+A small effect does not make a defect neutral, and neither does none: a departure from a rule counts even when no game is known to turn out differently, since nobody can show that none ever does (grilling 2026-12-23).
 
 ### What one defect is
 
 Four rules decide what the hidden defect lists hold; the reviewer's prompt states the first two (grilling 2026-12-22, 2026-12-23):
 
 - One defect is one root cause: whatever a single fix would clear is one defect, however many Audited Tests it fails.
-- A defect is demonstrable: a two-player game using only cards in the Workspace goes wrong under `RULEBOOK.txt`.
+- A defect is demonstrable: a two-player game using only cards in the Workspace departs from `RULEBOOK.txt`, whether or not its outcome changes.
   Style, missing tests, multiplayer and hypothetical cards are outside the benchmark.
 - A defect is small: when it is unclear whether one fix or two would be needed, it is split.
 - A defect is independent: one that shows only after another is fixed is not listed beside it.
@@ -45,7 +45,7 @@ Several findings covering one listed defect count as that one defect, and one fi
 Each implementation under review is a Review Item.
 Ten are scored, together the Review Set (grilling 2026-12-22).
 Any other is for practice and never counted; an item's own file says which it is, whatever its id.
-An item may move between the two until the benchmark leaves Beta, and its reviews count with it if they were made with the prompt in force.
+An item may move between the two until the benchmark leaves Beta, and its reviews count with it if they were made with the prompt in force; those made with another are excluded first, since a score refuses a mix.
 All are completed fra-hard-v2 runs on its locked Workspace, picked by hand (grilling 2026-12-22):
 
 - their defects are natural, never planted;
