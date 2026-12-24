@@ -16,7 +16,6 @@ from silverquillm.karn.grader import (
     grader_for,
     legacy_grader,
 )
-from silverquillm.karn.records import KarnRunRecord
 
 from .items import PytestResults, write_test_results
 from .layout import Layout
@@ -28,13 +27,13 @@ ORACLE = Path("data/test_oracle_workspace")
 TREES = ("implementation", "baseline", "oracle")
 
 
-def item_grader(record: KarnRunRecord, reference: str | None = None) -> ContainerGrader:
-    """The grader for the Python the implementation was graded on."""
-    python = (record.run_metadata.get("grading_isolation") or {}).get("candidate_python")
+def item_grader(python: str | None, reference: str | None = None) -> ContainerGrader:
+    """The grader for the Python the implementation was made on, if that is known."""
     return legacy_grader(reference) if python is None else grader_for(python, reference)
 
 
-GraderChoice = Callable[[KarnRunRecord], ContainerGrader]
+#: Picks the grader for a Python version, or for None when the item's is not known.
+GraderChoice = Callable[[str | None], ContainerGrader]
 
 
 def _run(outcome: SuiteOutcome) -> dict:
@@ -58,7 +57,7 @@ def freeze_test_results(
     if path.exists():
         raise KarnError("review_test_results_exist:" + item_id)
     with rebuilt_change(benchmark, results_repo, item_id) as change:
-        runner = grader(change.record)
+        runner = grader(change.python)
         before = _run(runner.run_workspace_tests(change.before))
         after = _run(runner.run_workspace_tests(change.after))
     results = PytestResults(runner.image_id, before, after)
@@ -115,7 +114,7 @@ def reproduce(
         rebuilt_change(benchmark, results_repo, item_id) as change,
         ThreadPoolExecutor(max_workers=len(TREES)) as pool,
     ):
-        runner = grader(change.record)
+        runner = grader(change.python)
         trees = (change.after, change.before, benchmark.reviewed.root / ORACLE)
         running = {
             name: pool.submit(runner.run_test_file, benchmark.reviewed, tree, Path(test_file))

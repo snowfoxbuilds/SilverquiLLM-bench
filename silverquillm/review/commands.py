@@ -18,6 +18,8 @@ from silverquillm.karn.definition import KarnError
 from silverquillm.karn.host import DockerHost
 from silverquillm.karn.interruption import terminate_as_interrupt
 
+from .items import FAMILIES
+
 BUILD = click.Path(exists=True, file_okay=False, path_type=Path)
 
 
@@ -91,6 +93,49 @@ def stage_command(item, destination, findings_path, show_prompt, bench_root, res
     click.echo(prompt if show_prompt else json.dumps(staged, sort_keys=True))
 
 
+@review.command("store-change")
+@click.argument("item")
+@click.argument(
+    "implementation", type=click.Path(exists=True, file_okay=False, path_type=Path), metavar="DIR"
+)
+@click.option(
+    "--python",
+    required=True,
+    metavar="X.Y.Z",
+    help="The Python to run the implementation's tests on.",
+)
+@click.option(
+    "--family",
+    type=click.Choice(FAMILIES),
+    default=None,
+    help="The model family that wrote it; omitted when it is not known.",
+)
+@BENCH_ROOT_OPTION
+@RESULTS_REPO_OPTION
+def store_change_command(item, implementation, python, family, bench_root, results_repo):
+    """Make DIR, a finished Workspace no recorded run holds, the new practice Review Item ITEM.
+
+    Writes ITEM's item.json and change.patch, its diff from the reviewed benchmark's Workspace.
+    An item made this way is never scored. Its test results and Defect List come next, as for
+    any other item.
+    """
+    from .staging import load_review_benchmark
+    from .stored_change import store_change
+
+    try:
+        made = store_change(
+            load_review_benchmark(bench_root).reviewed,
+            results_repo,
+            item,
+            implementation,
+            python,
+            family,
+        )
+    except KarnError as error:
+        raise click.ClickException(str(error)) from None
+    click.echo(json.dumps(made.to_document(), sort_keys=True))
+
+
 @review.command("test-results")
 @click.argument("item")
 @GRADER_IMAGE_OPTION
@@ -110,7 +155,7 @@ def test_results_command(item, grader_image, bench_root, results_repo):
             load_review_benchmark(bench_root),
             results_repo,
             item,
-            lambda record: item_grader(record, grader_image),
+            lambda python: item_grader(python, grader_image),
         )
     except KarnError as error:
         raise click.ClickException(str(error)) from None
@@ -147,7 +192,7 @@ def reproduce_command(item, test_file, grader_image, bench_root, results_repo):
             results_repo,
             item,
             test_file,
-            lambda record: item_grader(record, grader_image),
+            lambda python: item_grader(python, grader_image),
         )
     except KarnError as error:
         raise click.ClickException(str(error)) from None

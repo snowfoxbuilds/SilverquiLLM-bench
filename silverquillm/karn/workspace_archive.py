@@ -371,6 +371,27 @@ def materialize(
         or metadata["graded"]["content_digest"] != graded_digest(record)
     ):
         raise ArchiveRefused("workspace_archive_does_not_match_record")
+    patch = directory / PATCH
+    if baseline is None:
+        return rebuild(results_repo, metadata, patch, destination)
+    staged = record.run_metadata["benchmark_input"].get("workspace_digest")
+    return rebuild(
+        results_repo, metadata, patch, destination, baseline=baseline, baseline_digest=staged
+    )
+
+
+def rebuild(
+    results_repo: Path,
+    metadata: dict,
+    patch: Path,
+    destination: Path,
+    *,
+    baseline: Path | None = None,
+    baseline_digest: str | None = None,
+) -> Path:
+    """Rebuild the final tree *metadata* describes from its shared baseline and *patch*, and
+    the baseline itself, which must have *baseline_digest*, into *baseline* when given."""
+    results_repo = Path(results_repo).absolute()
     destination = Path(destination).absolute()
     if destination.exists() or (baseline is not None and Path(baseline).exists()):
         raise ArchiveRefused("materialize_destination_exists")
@@ -379,14 +400,13 @@ def materialize(
         _rebuild(
             scratch,
             baseline_path(results_repo, metadata["baseline"]["tree"]),
-            directory / PATCH,
+            patch,
             metadata,
             destination,
         )
         if baseline is not None:
             scratch.write_tree(metadata["baseline"]["tree"], Path(baseline).absolute())
-            staged = record.run_metadata["benchmark_input"].get("workspace_digest")
-            if content_digest(baseline) != staged:
+            if content_digest(baseline) != baseline_digest:
                 raise ArchiveRefused("baseline_content_mismatch")
     return destination
 
@@ -488,6 +508,34 @@ def archive_run(results_repo: Path, record, run_dir: Path, *, dry_run: bool = Fa
         "path": str(target.relative_to(results_repo)),
         "bytes": metadata["patch"]["bytes"],
     }
+
+
+def store_diff(results_repo: Path, baseline: Path, final: Path, patch: Path) -> dict:
+    """Write the diff from *baseline* to *final* as the new file *patch*, and the baseline
+    bundle if the results repository lacks it. Returns what :func:`rebuild` verifies."""
+    with tempfile.TemporaryDirectory(prefix="sq-store-") as scratch_root:
+        scratch_root = Path(scratch_root)
+        writer = Scratch(scratch_root / "writer")
+        base_tree, final_tree = writer.tree(baseline), writer.tree(final)
+        writer.baseline_commit(base_tree)
+        made, bundle = scratch_root / PATCH, scratch_root / "baseline.bundle"
+        made.write_bytes(writer.diff(base_tree, final_tree))
+        if made.stat().st_size > MAX_PATCH_BYTES:
+            raise ArchiveRefused("workspace_patch_too_large")
+        writer.bundle(bundle)
+        metadata = {
+            "baseline": {"tree": base_tree, "content_digest": content_digest(baseline)},
+            "graded": {"tree": final_tree, "content_digest": content_digest(final)},
+            "patch": {"sha256": digest(made.read_bytes())},
+        }
+        # Rebuild from exactly the bytes that would be written, in a fresh repository.
+        _rebuild(Scratch(scratch_root / "reader"), bundle, made, metadata, scratch_root / "rebuilt")
+        with _lock(results_repo):
+            _write_baseline(results_repo, base_tree, bundle, scratch_root)
+        patch.parent.mkdir(parents=True, exist_ok=True)
+        with patch.open("xb") as stream:
+            stream.write(made.read_bytes())
+    return metadata
 
 
 def _write_baseline(results_repo: Path, tree: str, bundle: Path, scratch_root: Path) -> None:

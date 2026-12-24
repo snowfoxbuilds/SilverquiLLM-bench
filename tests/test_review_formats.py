@@ -9,12 +9,14 @@ import copy
 import json
 import os
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
 from silverquillm.cli import main
+from silverquillm.karn.benchmark import load_benchmark
 from silverquillm.karn.records import write_record
 from silverquillm.karn.workspace_archive import archive_dir, archive_run, content_digest
 from silverquillm.review import documents
@@ -37,6 +39,8 @@ from silverquillm.review.findings import (
 from silverquillm.review.items import (
     PytestResults,
     ReviewItem,
+    RunSource,
+    StoredChange,
     read_item,
     read_test_results,
     write_item,
@@ -52,6 +56,7 @@ from silverquillm.review.judgments import (
     write_judgments,
 )
 from silverquillm.review.layout import Layout
+from silverquillm.review.stored_change import store_change
 
 from .review_fixtures import as_review, invented_bench
 from .test_monitor import CANDIDATE_HASH as SOURCE
@@ -221,14 +226,25 @@ def test_a_recorded_review_must_match_its_digest(tmp_path):
 
 # --- Review Items and test results ----------------------------------------------------------
 
+STORED = StoredChange("1" * 40, SHA, "2" * 40, SHA, SHA, "3.14.4")
+
 
 def test_items_and_test_results_round_trip(tmp_path):
-    item = ReviewItem("p01", "practice", SOURCE, "run-1", "gpt", ("notes/plan.md", "progress.md"))
+    item = ReviewItem(
+        "p01", "practice", RunSource(SOURCE, "run-1"), "gpt", ("notes/plan.md", "progress.md")
+    )
     write_item(tmp_path / "item.json", item)
     assert read_item(tmp_path / "item.json") == item and not item.scored
     results = PytestResults(SHA, suite("pass", "fail"), suite("pass", "pass", "error", "skip"))
     write_test_results(tmp_path / "results.json", results)
     assert read_test_results(tmp_path / "results.json") == results
+
+
+@pytest.mark.parametrize("family", [None, "claude"])
+def test_a_stored_change_round_trips(tmp_path, family):
+    item = ReviewItem("p01", "practice", STORED, family)
+    write_item(tmp_path / "item.json", item)
+    assert read_item(tmp_path / "item.json") == item
 
 
 def test_a_private_file_is_readable_by_its_owner_alone(tmp_path):
@@ -258,7 +274,7 @@ def test_nothing_is_written_that_could_not_be_read_back(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(("item_id", "role"), [("p01", "scored"), ("r05", "practice")])
 def test_an_item_keeps_its_id_when_it_changes_role(tmp_path, item_id, role):
-    item = ReviewItem(item_id, role, SOURCE, "run-1", "gpt")
+    item = ReviewItem(item_id, role, RunSource(SOURCE, "run-1"), "gpt")
     write_item(tmp_path / "item.json", item)
     assert read_item(tmp_path / "item.json") == item and item.scored == (role == "scored")
 
@@ -272,15 +288,19 @@ def test_an_item_keeps_its_id_when_it_changes_role(tmp_path, item_id, role):
         {"omitted_paths": ("b", "a")},
         {"omitted_paths": ("../secret",)},
         {"omitted_paths": ("/etc/passwd",)},
-        {"candidate_hash": "../x"},
+        {"source": RunSource("../x", "run-1")},
+        {"implementer_family": None},
+        {"source": STORED, "role": "scored"},
+        {"source": STORED, "implementer_family": "llama"},
+        {"source": replace(STORED, python="3.14")},
+        {"source": replace(STORED, tree="../x")},
     ],
 )
 def test_an_invalid_item_is_never_written(tmp_path, changes):
     fields = {
         "id": "p01",
         "role": "practice",
-        "candidate_hash": SOURCE,
-        "run_id": "run-1",
+        "source": RunSource(SOURCE, "run-1"),
         "implementer_family": "gpt",
         "omitted_paths": (),
     }
@@ -511,7 +531,9 @@ def results_repo_template(tmp_path_factory) -> Path:
     recorded_review(repo)
     invented_bench(repo.parent / "bench")
     layout = Layout(repo)
-    write_item(layout.item("r01"), ReviewItem("r01", "scored", SOURCE, "run-1", "claude"))
+    write_item(
+        layout.item("r01"), ReviewItem("r01", "scored", RunSource(SOURCE, "run-1"), "claude")
+    )
     write_test_results(layout.test_results("r01"), PytestResults(SHA, suite("pass"), suite("fail")))
     found = {"kind": "finding", "candidate_hash": SOURCE, "run_id": "review-1", "finding": 0}
     write_defects(
@@ -635,7 +657,35 @@ def _archive(repo: Path, run_id: str = "run-1") -> Path:
 def _another_item(repo: Path, number: int = 2, **source) -> None:
     item, run_id = f"r0{number}", f"run-{number}"
     archived_source(repo, run_id, **{"benchmark": "fra-hard-v2", **source})
-    write_item(Layout(repo).item(item), ReviewItem(item, "scored", SOURCE, run_id, "gpt"))
+    write_item(
+        Layout(repo).item(item), ReviewItem(item, "scored", RunSource(SOURCE, run_id), "gpt")
+    )
+
+
+def _stored_item(repo: Path, number: int = 1, text: str = "changed") -> Path:
+    """A practice item kept as a stored change; its patch."""
+    reviewed = load_benchmark(repo.parent / "bench", "fra-hard-v2")
+    final = repo.parent / f"final-{number}"
+    shutil.copytree(reviewed.root / "workspace", final)
+    (final / "engine" / "core.py").write_text(text)
+    item = f"p0{number}"
+    store_change(reviewed, repo, item, final, "3.14.4")
+    return Layout(repo).change(item)
+
+
+def test_an_item_kept_as_a_stored_change_passes(results_repo):
+    _stored_item(results_repo)
+    result = check(results_repo)
+    assert result.exit_code == 0, result.output
+    assert "2 review items, 1 judged reviews, 0 problems" in result.output
+
+
+def _other_baseline(repo: Path) -> None:
+    _stored_item(repo)
+    edit(
+        Layout(repo).item("p01"),
+        lambda d: d["source"]["baseline"].update(content_digest=SHA),
+    )
 
 
 def _replaced_by_a_file(directory: Path) -> None:
@@ -722,10 +772,36 @@ def _judgment(repo: Path) -> Path:
         ),
         (
             lambda r: write_item(
-                Layout(r).item("r02"), ReviewItem("r02", "scored", SOURCE, "run-1", "claude")
+                Layout(r).item("r02"),
+                ReviewItem("r02", "scored", RunSource(SOURCE, "run-1"), "claude"),
             ),
             "items/r02/item.json",
             "same run as r01",
+        ),
+        (
+            lambda r: _stored_item(r).write_bytes(b"damaged"),
+            "items/p01/item.json",
+            "cannot be rebuilt: workspace_patch_digest_mismatch",
+        ),
+        (
+            lambda r: _stored_item(r).unlink(),
+            "items/p01/item.json",
+            "cannot be rebuilt: review_item_change_unavailable",
+        ),
+        (
+            _other_baseline,
+            "items/p01/item.json",
+            "does not start from the locked Workspace",
+        ),
+        (
+            lambda r: (_stored_item(r), _stored_item(r, 2)),
+            "items/p02/item.json",
+            "same change as p01",
+        ),
+        (
+            lambda r: Layout(r).change("r01").write_text("x"),
+            "items/r01/change.patch",
+            "unexpected file",
         ),
         (
             lambda r: Layout(r).item_dir("r01").joinpath("answers.md").write_text("x"),

@@ -23,10 +23,11 @@ from .accuracy import read_labels
 from .defects import DefectList, read_item_defects
 from .documents import CANDIDATE_HASH, ReviewFormatError
 from .findings import validate_review_block
-from .items import ReviewItem, read_item, read_test_results
+from .items import ReviewItem, RunSource, Source, StoredChange, read_item, read_test_results
 from .judgments import Judgments, misplaced, read_judges, read_judgments
 from .layout import (
     BENCHMARK_ID,
+    CHANGE,
     DEFECTS,
     ITEM,
     ITEM_ID,
@@ -34,6 +35,7 @@ from .layout import (
     TEST_RESULTS,
     Layout,
 )
+from .stored_change import rebuild_stored
 
 Read = TypeVar("Read")
 REBUILDS_AT_ONCE = 4
@@ -72,7 +74,8 @@ class _Check:
         self.layout = Layout(self.repo)
         self.report = CheckReport()
         self.lists: dict[str, DefectList] = {}
-        self.sources: dict[Path, KarnRunRecord] = {}
+        self.rebuilds: dict[Path, Callable[[Path], object]] = {}
+        """How to rebuild each item's implementation into a directory, by the item's file."""
         self.locked: str | None = None
 
     def problem(self, path: Path, message: str) -> None:
@@ -119,18 +122,21 @@ class _Check:
             return
         if self.layout.item_ids():
             self.locked = locked_workspace_digest(self.bench_root)
-        sources: dict[tuple[str, str], str] = {}
+        sources: dict[Source | str, str] = {}
         for directory in sorted(self.layout.items.iterdir()):
             if not directory.is_dir() or not ITEM_ID.fullmatch(directory.name):
                 self.problem(directory, "not a Review Item directory")
                 continue
             self.report.items += 1
-            self.unexpected(directory, {directory / n for n in (ITEM, TEST_RESULTS, DEFECTS)})
             item = self.check_item(directory.name)
+            stored = item is not None and isinstance(item.source, StoredChange)
+            names = (ITEM, TEST_RESULTS, DEFECTS, *([CHANGE] if stored else []))
+            self.unexpected(directory, {directory / name for name in names})
             if item is not None:
-                source = item.candidate_hash, item.run_id
+                source = item.source.tree if stored else item.source
                 if source in sources:
-                    self.problem(directory / ITEM, f"reviews the same run as {sources[source]}")
+                    what = "change" if stored else "run"
+                    self.problem(directory / ITEM, f"reviews the same {what} as {sources[source]}")
                 sources.setdefault(source, item.id)
             self.check_test_results(directory.name)
             self.check_defects(directory.name)
@@ -145,13 +151,22 @@ class _Check:
             return None
         if item.id != item_id:
             self.problem(path, f"names {item.id} in the directory of {item_id}")
-        self.check_source(path, item)
+        if isinstance(item.source, StoredChange):
+            if item.source.baseline_digest != self.locked:
+                self.problem(path, "the stored change does not start from the locked Workspace")
+            self.rebuilds[path] = lambda into: rebuild_stored(
+                self.repo, item, into, baseline=into.with_name("baseline")
+            )
+        else:
+            self.check_run(path, item.source)
         return item
 
-    def check_source(self, path: Path, item: ReviewItem) -> None:
+    def check_run(self, path: Path, source: RunSource) -> None:
         """The source must be a completed run of the reviewed benchmark on its locked Workspace."""
         try:
-            record = read_record(self.repo / RESULTS_DIRNAME / item.candidate_hash / item.run_id)
+            record = read_record(
+                self.repo / RESULTS_DIRNAME / source.candidate_hash / source.run_id
+            )
         except InvalidRunRecordError:
             self.problem(path, "the source has no readable Run Record")
             return
@@ -165,7 +180,7 @@ class _Check:
         elif staged.get("workspace_digest") != self.locked:
             self.problem(path, "the source did not start from the locked Workspace")
         try:
-            archive = archive_dir(self.repo, item.candidate_hash, item.run_id)
+            archive = archive_dir(self.repo, source.candidate_hash, source.run_id)
             baseline = read_metadata(archive)["baseline"]
         except KarnError:
             self.problem(path, "the source has no readable Workspace Archive")
@@ -174,22 +189,22 @@ class _Check:
             self.problem(
                 path, "the source's archive has a baseline other than the locked Workspace"
             )
-        self.sources[path] = record
+        self.rebuilds[path] = lambda into: materialize(self.repo, record, into)
 
     def check_rebuilds(self) -> None:
         """Rebuild each source, which verifies its patch, baseline and graded content."""
 
-        def refusal(record: KarnRunRecord) -> str | None:
+        def refusal(rebuild: Callable[[Path], object]) -> str | None:
             with tempfile.TemporaryDirectory(prefix="sq-review-check-") as scratch:
                 try:
-                    materialize(self.repo, record, Path(scratch) / "workspace")
+                    rebuild(Path(scratch) / "workspace")
                 except (KarnError, OSError) as error:
                     return str(error) if isinstance(error, KarnError) else type(error).__name__
             return None
 
         with ThreadPoolExecutor(REBUILDS_AT_ONCE) as pool:
-            refusals = pool.map(refusal, self.sources.values())
-            for path, reason in zip(self.sources, refusals, strict=True):
+            refusals = pool.map(refusal, self.rebuilds.values())
+            for path, reason in zip(self.rebuilds, refusals, strict=True):
                 if reason is not None:
                     self.problem(path, "the source cannot be rebuilt: " + reason)
 

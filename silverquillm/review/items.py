@@ -1,10 +1,13 @@
-"""Review Items: which archived implementation each one is, and its frozen pytest results."""
+"""Review Items: which implementation each one is, and its frozen pytest results."""
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+
+from silverquillm.karn.workspace_archive import OBJECT_ID
 
 from .documents import (
     CANDIDATE_HASH,
@@ -31,15 +34,77 @@ FAMILIES = ("claude", "gpt")
 OUTCOMES = {"pass": "passed", "fail": "failed", "skip": "skipped", "error": "errors"}
 WITH_MESSAGE = ("fail", "error")
 MAX_MESSAGE = 4000
+PYTHON_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+
+
+@dataclass(frozen=True)
+class RunSource:
+    """A finished run, whose Workspace Archive holds the implementation."""
+
+    candidate_hash: str
+    run_id: str
+
+    def to_document(self) -> dict:
+        return {"candidate_hash": self.candidate_hash, "run_id": self.run_id}
+
+
+@dataclass(frozen=True)
+class StoredChange:
+    """A change no run made, kept beside the item as a diff from an archived baseline.
+
+    Its digests stand in for what a Run Record states about a run's Workspace.
+    """
+
+    baseline_tree: str
+    baseline_digest: str
+    tree: str
+    content_digest: str
+    patch_digest: str
+    python: str
+    """The Python its tests run on, which a run's record would tell."""
+
+    def to_document(self) -> dict:
+        return {
+            "baseline": {"tree": self.baseline_tree, "content_digest": self.baseline_digest},
+            "change": {"tree": self.tree, "content_digest": self.content_digest},
+            "patch_sha256": self.patch_digest,
+            "python": self.python,
+        }
+
+
+Source = RunSource | StoredChange
+
+
+def _source(value: object) -> Source:
+    if not isinstance(value, dict) or "change" not in value:
+        run = fields(value, "source", {"candidate_hash", "run_id"})
+        return RunSource(
+            matching(run["candidate_hash"], "source.candidate_hash", CANDIDATE_HASH),
+            matching(run["run_id"], "source.run_id", RUN_ID),
+        )
+    stored = fields(value, "source", {"baseline", "change", "patch_sha256", "python"})
+    trees = []
+    for name in ("baseline", "change"):
+        where = "source." + name
+        tree = fields(stored[name], where, {"tree", "content_digest"})
+        trees += [
+            matching(tree["tree"], where + ".tree", OBJECT_ID),
+            sha256(tree["content_digest"], where + ".content_digest"),
+        ]
+    return StoredChange(
+        *trees,
+        sha256(stored["patch_sha256"], "source.patch_sha256"),
+        matching(stored["python"], "source.python", PYTHON_VERSION),
+    )
 
 
 @dataclass(frozen=True)
 class ReviewItem:
     id: str
     role: str
-    candidate_hash: str
-    run_id: str
-    implementer_family: str
+    source: Source
+    implementer_family: str | None
+    """None when it is not known, which only a stored change may say."""
     omitted_paths: tuple[str, ...] = ()
 
     @property
@@ -51,7 +116,7 @@ class ReviewItem:
             "format_version": FORMAT_VERSION,
             "id": self.id,
             "role": self.role,
-            "source": {"candidate_hash": self.candidate_hash, "run_id": self.run_id},
+            "source": self.source.to_document(),
             "implementer_family": self.implementer_family,
             "omitted_paths": list(self.omitted_paths),
         }
@@ -61,13 +126,19 @@ def item_from_document(document: dict) -> ReviewItem:
     item_id = matching(document["id"], "id", ITEM_ID)
     # The id keeps its letter when an item changes role, since records name the item by it.
     role = one_of(document["role"], "role", ROLES)
-    source = fields(document["source"], "source", {"candidate_hash", "run_id"})
+    source = _source(document["source"])
+    stored = isinstance(source, StoredChange)
+    # The Review Set is made of recorded runs, whose origin and grade can be traced.
+    if stored and role == "scored":
+        refuse("role", "must be practice for a stored change")
+    family = document["implementer_family"]
+    if family is not None or not stored:
+        family = one_of(family, "implementer_family", FAMILIES)
     return ReviewItem(
         id=item_id,
         role=role,
-        candidate_hash=matching(source["candidate_hash"], "source.candidate_hash", CANDIDATE_HASH),
-        run_id=matching(source["run_id"], "source.run_id", RUN_ID),
-        implementer_family=one_of(document["implementer_family"], "implementer_family", FAMILIES),
+        source=source,
+        implementer_family=family,
         omitted_paths=tuple(
             sorted_unique(
                 rows(document["omitted_paths"], "omitted_paths", relative_path), "omitted_paths"

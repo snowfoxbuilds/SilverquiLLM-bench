@@ -35,6 +35,7 @@ from silverquillm.review.findings import (
 from silverquillm.review.items import (
     PytestResults,
     ReviewItem,
+    RunSource,
     read_test_results,
     write_item,
     write_test_results,
@@ -45,6 +46,7 @@ from silverquillm.review.results_page import render_test_results
 from silverquillm.review.staging import (
     findings_path,
     load_review_benchmark,
+    rebuilt_change,
     stage_review,
 )
 from silverquillm.review.suites import Reproduction, freeze_test_results, reproduce
@@ -113,8 +115,8 @@ def staged(template, tmp_path):
 
     def item(omitted=("tasks/plan.md",), item_id="r01"):
         layout = Layout(tmp_path / "records")
-        source = record.candidate.hash, record.run_id
-        write_item(layout.item(item_id), ReviewItem(item_id, "scored", *source, "gpt", omitted))
+        source = RunSource(record.candidate.hash, record.run_id)
+        write_item(layout.item(item_id), ReviewItem(item_id, "scored", source, "gpt", omitted))
         return item_id
 
     item()
@@ -161,6 +163,65 @@ def test_the_change_is_one_commit_on_the_code_it_started_from(staged):
     ).stdout
     assert blob == b"one\r\ntwo\r\n" == (code / "cards/fdn/fdn_1/windows.txt").read_bytes()
     assert git(code, "show", "HEAD~1:engine/old.py") == "value = 0\n"
+
+
+@pytest.fixture
+def stored(staged, template, tmp_path):
+    """The implementation of ``r01`` with nothing omitted, and the same one stored as ``p01``."""
+    staged.item(omitted=())
+    final = tmp_path / "final"
+    with rebuilt_change(staged.bench, staged.repo, "r01") as change:
+        python = change.python
+        shutil.copytree(change.after, final)
+    layout = Layout(staged.repo)
+    arguments = ["store-change", "p01", str(final), "--python", python or "3.13.0"]
+    roots = ["--bench-root", str(staged.bench_root), "--results-repo", str(staged.repo)]
+
+    def store():
+        return CliRunner().invoke(main, ["review", *arguments, *roots])
+
+    assert store().exit_code == 0
+    shutil.copyfile(layout.test_results("r01"), layout.test_results("p01"))
+    return SimpleNamespace(layout=layout, final=final, store=store)
+
+
+def test_a_stored_change_is_staged_as_the_run_with_the_same_code(staged, stored, tmp_path):
+    prompt, run = staged.stage()
+    stage = tmp_path / "stored"
+    same_prompt, facts = stage_review(staged.bench, staged.repo, "p01", stage, FINDINGS)
+    assert same_prompt == prompt
+    assert facts == {**run, "review_item": "p01"}
+    assert git(stage / "implementation", "log", "-p", "--format=raw") == git(
+        staged.path / "implementation", "log", "-p", "--format=raw"
+    )
+
+
+def test_a_change_is_stored_once(staged, stored):
+    kept = stored.layout.change("p01").read_bytes()
+    (stored.final / "engine/card.py").write_text("value = 2\n")
+    again = stored.store()
+    assert again.exit_code == 1 and "review_item_exists:p01" in again.output
+    assert stored.layout.change("p01").read_bytes() == kept
+
+
+def test_a_stored_change_that_does_not_match_its_item_is_not_staged(staged, stored, tmp_path):
+    stored.layout.change("p01").write_bytes(b"")
+    with pytest.raises(ArchiveRefused, match="workspace_patch_digest_mismatch"):
+        stage_review(staged.bench, staged.repo, "p01", tmp_path / "stored", FINDINGS)
+    assert not (tmp_path / "stored").exists()
+
+
+def test_a_stored_change_runs_its_tests_on_the_python_it_names(staged, stored):
+    path = stored.layout.item("p01")
+    document = json.loads(path.read_text())
+    document["source"]["python"] = "3.14.4"
+    path.write_text(json.dumps(document))
+    stored.layout.test_results("p01").unlink()
+    asked = []
+    freeze_test_results(
+        staged.bench, staged.repo, "p01", lambda python: asked.append(python) or Grader()
+    )
+    assert asked == ["3.14.4"]
 
 
 def test_nothing_in_the_repository_names_the_author_or_the_archive(staged):
@@ -372,13 +433,13 @@ def test_the_frozen_results_come_from_the_trees_a_reviewer_sees_and_are_written_
     path = Layout(staged.repo).test_results("r01")
     path.unlink()
     grader = Grader()
-    freeze_test_results(staged.bench, staged.repo, "r01", lambda record: grader)
+    freeze_test_results(staged.bench, staged.repo, "r01", lambda python: grader)
     assert grader.seen == [(False, False), (True, False)], "before, then after, without the notes"
     written = read_test_results(path)
     assert written.before["summary"]["passed"] == 1 and written.after["summary"]["failed"] == 1
     assert written.after["tests"][0]["message"] == "wrong"
     with pytest.raises(KarnError, match="review_test_results_exist:r01"):
-        freeze_test_results(staged.bench, staged.repo, "r01", lambda record: grader)
+        freeze_test_results(staged.bench, staged.repo, "r01", lambda python: grader)
     assert read_test_results(path) == written
 
 
@@ -391,7 +452,7 @@ def test_of_two_freezes_at_once_one_wins_and_the_other_is_refused(staged):
         grader = Grader()
         grader.image_id = "sha256:" + image * 64
 
-        def choose(record):
+        def choose(python):
             both.wait()  # Each is past the early check before either writes.
             return grader
 
@@ -426,9 +487,9 @@ def test_a_failed_freeze_writes_nothing_and_can_be_retried(staged):
             raise GraderError("tests_incomplete:timeout")
 
     with pytest.raises(GraderError):
-        freeze_test_results(staged.bench, staged.repo, "r01", lambda record: Broken())
+        freeze_test_results(staged.bench, staged.repo, "r01", lambda python: Broken())
     assert [p.name for p in path.parent.iterdir()] == ["item.json"]
-    freeze_test_results(staged.bench, staged.repo, "r01", lambda record: Grader())
+    freeze_test_results(staged.bench, staged.repo, "r01", lambda python: Grader())
     assert path.is_file()
 
 
@@ -440,7 +501,7 @@ def oracle(staged):
 
 
 def test_a_reproduction_shows_every_test_on_all_three_trees(staged, oracle, tmp_path):
-    shown = reproduce(staged.bench, staged.repo, "r01", tmp_path / "t.py", lambda record: Grader())
+    shown = reproduce(staged.bench, staged.repo, "r01", tmp_path / "t.py", lambda python: Grader())
     assert shown.lines() == [
         "t.py::test_a: implementation fail, baseline pass, oracle pass",
         "  implementation: wrong",
@@ -450,7 +511,7 @@ def test_a_reproduction_shows_every_test_on_all_three_trees(staged, oracle, tmp_
 @pytest.mark.parametrize("reason", ["tests_incomplete:timeout", "timeout"])
 def test_a_tree_that_hangs_is_unfinished_and_never_a_failure(staged, oracle, tmp_path, reason):
     grader = Grader({"after": reason})
-    shown = reproduce(staged.bench, staged.repo, "r01", tmp_path / "t.py", lambda record: grader)
+    shown = reproduce(staged.bench, staged.repo, "r01", tmp_path / "t.py", lambda python: grader)
     assert shown.unfinished == {"implementation": "timeout"}
     assert shown.lines()[0].startswith("implementation: did not finish (timeout)")
     assert "implementation did not finish, baseline pass" in shown.lines()[1]
@@ -459,7 +520,7 @@ def test_a_tree_that_hangs_is_unfinished_and_never_a_failure(staged, oracle, tmp
 def test_a_grader_that_failed_is_no_reproduction(staged, oracle, tmp_path):
     grader = Grader({"before": "exit_1"})
     with pytest.raises(GraderError, match="exit_1"):
-        reproduce(staged.bench, staged.repo, "r01", tmp_path / "t.py", lambda record: grader)
+        reproduce(staged.bench, staged.repo, "r01", tmp_path / "t.py", lambda python: grader)
 
 
 def test_a_test_missing_on_one_tree_is_shown_as_not_run():

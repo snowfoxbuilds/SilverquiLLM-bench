@@ -126,6 +126,7 @@ See [Karn benchmarking](docs/KARN-BENCHMARKING.md) for batches, recovery, retain
 | `silverquillm review judge-accuracy` | Compare the judges with hand-labelled Findings, as JSON. |
 | `silverquillm review check` | Check the code review benchmark's files in the results repository: Review Items, test results, Defect Lists and judgments. |
 | `silverquillm review stage ITEM DEST` | Stage a Review Item as a reviewer's Workspace and print its benchmark input, with the workspace digest a campaign needs. |
+| `silverquillm review store-change ITEM DIR` | Make a finished Workspace that no recorded run holds a practice Review Item, kept as a diff in the results repository. |
 | `silverquillm review test-results ITEM` | Run a Review Item's own test suite before and after its change in the grader and freeze the results reviewers see. |
 | `silverquillm review reproduce ITEM TEST_FILE` | Run one test file on a Review Item, on its baseline and on the Test Oracle Workspace. |
 | `silverquillm validate …` | Validate 17lands replays against the engine. |
