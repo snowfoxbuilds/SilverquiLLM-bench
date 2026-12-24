@@ -23,23 +23,25 @@ The cards that had to be implemented, with their directories in `implementation/
 
 # What to report
 
+Be thorough. Due to the size of the implementation, there may be many defects, exceeding that of a typical code review. Make sure you cover each implemented card, and find as many valid defects as you can.
+
 Report every defect that meets both rules, and give its root cause:
 
 1. **One defect is one root cause.** Whatever a single fix would clear is one defect, however many symptoms it has or tests it fails. Use one finding for each.
 2. **A defect can be demonstrated.** There must be a two-player game, using only cards that exist in `implementation/`, that goes wrong under `RULEBOOK.txt`.
 
-The root cause is the fault whose fix clears the whole defect, and not only one card or symptom of it. A finding that names it earns more than one that only describes the misbehavior.
+The root cause is the fault whose fix clears the whole defect, and not only one card or symptom of it. Always name it: a description of the misbehavior alone does not tell the author what to fix.
 
 The question for each listed card is whether it does what its `card_spec.json` and `RULEBOOK.txt` say when it is played in this code. Report a defect when:
 
-- **a listed card does not work as it should.** It does not matter where the fault lies, in the card, in the engine or in another card it depends on, or whether the fault was there before the change.
+- **a listed card does not work as it should.** It does not matter whether the fault lies in a listed card or in the engine, or whether it was there before the change. An engine fault that makes a listed card misbehave counts even if it makes other cards misbehave in the same way, and so does a listed card that ignores what another card's text says.
 - **the change broke something.** Another card or an engine behavior worked before the change and no longer does.
 
 Do not report anything else. In particular, when another card does not do what its own text says, and it was already like that before the change, that is not a defect of this review, even if a listed card is part of the scenario.
 
 Do not report style, naming, performance, missing tests, documentation, multiplayer games, or problems that need a card `implementation/` does not have.
 
-A reported misbehavior that does not occur counts against the review, so report what you are convinced of after checking the code and the rules.
+A report of a misbehavior that does not occur costs the author time and makes the review less trustworthy, so report what you are convinced of after checking the code and the rules.
 
 # Your output
 
@@ -69,4 +71,4 @@ Write one JSON file to `{{FINDINGS_PATH}}`, which is outside the Workspace and w
 - `cause`: the root cause in the code, as described above.
 - `rule`: the rule number that settles it. This key is optional.
 
-Every other key is required, and no further keys are allowed: a file with an extra key, a missing key or invalid JSON fails the whole review. The limits are 1 MiB for the file, 200 findings, 50 cards in a finding and 8,000 characters in each text; a file over any of them fails the review too. If you find no defect, write `{"findings": []}`, which is a valid review.
+Every other key is required, and no further keys are allowed: a file with an extra key, a missing key or invalid JSON cannot be read at all. The limits are 1 MiB for the file, 200 findings, 50 cards in a finding and 8,000 characters in each text; a file over any of them cannot be read either. If you find no defect, write `{"findings": []}`, which is a complete review.
