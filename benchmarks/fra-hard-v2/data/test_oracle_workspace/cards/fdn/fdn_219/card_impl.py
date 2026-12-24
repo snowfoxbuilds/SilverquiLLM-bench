@@ -38,6 +38,12 @@ def _is_on_battlefield(game: Any, card: Any) -> bool:
             return True
     return False
 
+def _is_elf(card: Any) -> bool:
+    return CardType.CREATURE in getattr(card, "card_types", set()) and (
+        "Elf" in getattr(card, "subtypes", set()) or getattr(card, "all_creature_types", False)
+    )
+
+
 class ElvishArchdruid(Creature):
     """Elvish Archdruid — {1}{G}{G} — 2/2 — Elf Druid
 
@@ -68,8 +74,7 @@ class ElvishArchdruid(Creature):
             if source.controller is None:
                 return 0
             return sum(
-                CardType.CREATURE in getattr(card, "card_types", set())
-                and "Elf" in getattr(card, "subtypes", set())
+                _is_elf(card)
                 for card in game.get_battlefield(source.controller).get_all()
             )
 
@@ -111,12 +116,9 @@ class ElvishArchdruid(Creature):
             for card in bf.get_all():
                 if card is source:
                     continue
-                if (
-                    CardType.CREATURE in getattr(card, "card_types", set())
-                    and "Elf" in getattr(card, "subtypes", set())
-                ):
-                    card.modified_power = card.base_power + 1
-                    card.modified_toughness = card.base_toughness + 1
+                if _is_elf(card):
+                    card.modified_power += 1
+                    card.modified_toughness += 1
 
         # Lord effect at Layer 7c (P/T modification). The prior construction
         # crashed three ways: ``SubLayer.MODIFICATION`` is not a member (the

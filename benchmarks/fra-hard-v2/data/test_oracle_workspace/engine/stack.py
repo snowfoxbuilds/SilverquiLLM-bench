@@ -104,8 +104,8 @@ class StackObject:
         printed: For an activated, loyalty or triggered ability, the predefined
             class of the printed ability it comes from (see ADR-017); ``None``
             otherwise.
-        target_requirements: For a cast spell, the target requirements its
-            caster chose targets for — fixed by the choices made while casting
+        target_requirements: For a cast spell, the target requirement each of
+            its ``targets`` was chosen for — fixed by the choices made while casting
             (a modal spell's mode decides them). A copy keeps those choices
             (rule 707.10), so choosing new targets for a copy reads these rather
             than asking the card again. ``None`` when not captured.
@@ -173,7 +173,7 @@ def copyable_occurrence(stack_obj: StackObject) -> StackObject:
 
 def _requirement_rebound(requirement: Any, card: Any, snapshot: Any) -> Any:
     """*requirement* with its ``filter_fn`` reading *snapshot* wherever it read
-    *card*; the requirement itself is returned when its filter never refers to
+    *card* (or one player for another); the requirement itself is returned when its filter never refers to
     the card. Shared callbacks are never mutated."""
     filter_fn = getattr(requirement, "filter_fn", None)
     rebound = _rebound(filter_fn, card, snapshot)
@@ -423,18 +423,31 @@ def stint_checked_targets(
 def targets_on_resolution(game: GameState, stack_obj: StackObject) -> list[Any]:
     """The targets of the spell *stack_obj* as it resolves, with ``None`` in the
     place of each one that is illegal now: it left its zone stint
-    (:func:`stint_checked_targets`), or protection or hexproof stops the spell
-    (rule 608.2b)."""
+    (:func:`stint_checked_targets`), it is no longer what the requirement it was
+    chosen for asks, or protection or hexproof stops the spell (rule 608.2b)."""
     from engine.protection import has_hexproof_from, has_protection_from
 
+    remaining = stint_checked_targets(game, stack_obj.activation_context, stack_obj.targets)
     return [
         None
         if target is None
+        or not _still_fulfils(stack_obj, index, remaining)
         or has_protection_from(target, stack_obj.source)
         or has_hexproof_from(game, target, stack_obj.controller)
         else target
-        for target in stint_checked_targets(game, stack_obj.activation_context, stack_obj.targets)
+        for index, target in enumerate(remaining)
     ]
+
+
+def _still_fulfils(stack_obj: StackObject, index: int, remaining: list[Any]) -> bool:
+    """Whether the target at *index* of *remaining* is still what its requirement
+    asks. One that depends on earlier targets is judged by them while they are
+    the objects chosen, legal now or not."""
+    from engine.casting import _safe_filter
+
+    requirements = stack_obj.target_requirements or ()
+    filter_fn = getattr(requirements[index], "filter_fn", None) if index < len(requirements) else None
+    return filter_fn is None or _safe_filter(filter_fn, remaining[index], remaining[:index])
 
 
 def has_lost_its_targets(stack_obj: StackObject, targets: list[Any]) -> bool:
@@ -714,7 +727,13 @@ def copy_spell(
         # targeted/countered like the original. Its departure_zone stays None —
         # a copy is not a flashback cast even when the original was.
         is_spell=True,
-        target_requirements=original.target_requirements,
+        # "You" in a requirement is the copy's controller.
+        target_requirements=tuple(
+            _requirement_rebound(
+                _requirement_rebound(requirement, original.source, copied_card), original.controller, controller
+            )
+            for requirement in original.target_requirements or ()
+        ),
     )
 
     def _copy_resolve(g: GameState) -> None:

@@ -69,16 +69,20 @@ class ClawsOut(Instant):
         if controller is None:
             return
 
+        # Only the creatures there are now get the bonus (rule 611.2c).
+        creatures = [
+            obj for obj in game.controlled_permanents(controller)
+            if CardType.CREATURE in getattr(obj, "card_types", set())
+        ]
+
         def _apply_buff(game: Any) -> None:
-            battlefield = game.get_battlefield(controller)
-            for obj in battlefield.get_all():
-                if CardType.CREATURE not in getattr(obj, "card_types", set()):
-                    continue
+            for obj in creatures:
                 obj.modified_power += 2
                 obj.modified_toughness += 2
 
         game.effect_manager.add(ContinuousEffect(
             source=self,
+            bound_to=creatures,
             layer=Layer.POWER_TOUGHNESS,
             sublayer=SubLayer.MODIFY_PT,
             apply=_apply_buff,

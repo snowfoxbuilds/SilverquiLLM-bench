@@ -1,5 +1,5 @@
 diff --git a/cards/fdn/fdn_156/card_impl.py b/cards/fdn/fdn_156/card_impl.py
-index d466c22..5b7e19c 100644
+index 9d3587d..5b7e19c 100644
 --- a/cards/fdn/fdn_156/card_impl.py
 +++ b/cards/fdn/fdn_156/card_impl.py
 @@ -2,17 +2,15 @@
@@ -142,9 +142,9 @@ index d466c22..5b7e19c 100644
 -    #   mana and loyalty abilities, and has "{T}: Add {C}".
 +    # Layer 6 (ABILITY): The permanent loses all abilities.
      #
--    # ENGINE LIMITATION: triggered and static abilities are registered by the
--    # card itself rather than read from its characteristics, so the engine
--    # cannot take them away; an imprisoned permanent keeps them.
+-    # ENGINE LIMITATION: static abilities are registered by the card itself
+-    # rather than read from its characteristics, so the engine cannot take
+-    # them away; an imprisoned permanent keeps them.
 -
 -    def _imprisons(self, game: GameState, perm: Any) -> bool:
 -        return (

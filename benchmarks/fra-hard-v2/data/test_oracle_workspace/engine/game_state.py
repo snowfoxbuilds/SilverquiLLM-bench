@@ -119,6 +119,7 @@ class GameState:
         self.refs: GameRefsRegistry = GameRefsRegistry()
         for seat, player in enumerate(players):
             self.refs.register_player(player, seat)
+            player.zones.share_battlefield(player, self)
         self.active_player_index: int = 0
         # Where the current step is in its lifecycle (see StepState), and its
         # open priority window, which holds the priority round.
@@ -180,7 +181,7 @@ class GameState:
         return [
             obj
             for holder in self.players
-            for obj in self.get_battlefield(holder).get_all()
+            for obj in holder.zones[Zone.BATTLEFIELD].stored()
             if (getattr(obj, "controller", None) or holder) is player
         ]
 

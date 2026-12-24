@@ -378,6 +378,8 @@ class EffectManager:
             for obj in game.get_battlefield(player).get_all():
                 if _CONTROLLER_BEFORE_EFFECTS in obj.__dict__:
                     obj.controller = obj.__dict__.pop(_CONTROLLER_BEFORE_EFFECTS)
+        # Only now does each permanent count for the player it is reset for.
+        for player in game.players:
             for obj in game.get_battlefield(player).get_all():
                 reset = getattr(obj, "_reset_characteristics", None)
                 if callable(reset):

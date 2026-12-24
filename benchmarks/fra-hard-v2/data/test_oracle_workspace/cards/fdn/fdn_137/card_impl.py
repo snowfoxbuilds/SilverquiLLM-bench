@@ -2,10 +2,10 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-from engine.card import ActivatedAbility, Creature, Enchantment
-from engine.continuous_effects import ContinuousEffect, DURATION_PERMANENT, Layer, SubLayer
+from engine.card import Enchantment
 from engine.types import CardType, Keyword, ManaCost, TargetRequirement, Zone
-from engine.events import EntersBattlefieldTriggeredEvent
+from engine.events import EntersBattlefieldReplacementEvent, EntersBattlefieldTriggeredEvent
+from engine.replacement_effects import ReplacementEffect
 if TYPE_CHECKING:
     from engine.game_state import GameState
     from cards.registry import CardRegistry
@@ -45,29 +45,6 @@ class AuthorityOfTheConsuls(Enchantment):
         kwargs.setdefault('mana_cost', ManaCost.parse('{W}'))
         kwargs.setdefault('rules_text', 'Creatures your opponents control enter tapped.\nWhenever a creature an opponent controls enters, you gain 1 life.')
         super().__init__(**kwargs)
-        self._effect_ref: ContinuousEffect | None = None
-
-    def on_resolve(self, game: GameState) -> None:
-        self._register_effect(game)
-
-    def _register_effect(self, game: GameState) -> None:
-        enchantment_ref = self
-
-        def _apply(game: GameState) -> None:
-            controller = enchantment_ref.controller
-            if controller is None:
-                return
-            if not _is_on_battlefield(game, enchantment_ref):
-                return
-            for player in game.players:
-                if player is controller:
-                    continue
-                for obj in game.get_battlefield(player).get_all():
-                    if CardType.CREATURE in getattr(obj, 'card_types', set()):
-                        if getattr(obj, 'summoning_sick', False):
-                            obj.is_tapped = True
-        effect = ContinuousEffect(source=enchantment_ref, layer=Layer.ABILITY, sublayer=None, apply=_apply, duration=DURATION_PERMANENT)
-        self._effect_ref = game.effect_manager.add(effect)
 
     def register_triggers(self, game: GameState) -> None:
         from engine.triggers import TriggerRegistration
@@ -95,5 +72,23 @@ class AuthorityOfTheConsuls(Enchantment):
         game.trigger_manager.register(TriggerRegistration(event_type=EntersBattlefieldTriggeredEvent, condition=_condition, effect=_effect, source=self, controller=controller, printed=AuthorityOfTheConsulsAbility2))
 
     def register_replacement_effects(self, game: GameState) -> None:
-        if self._effect_ref is None:
-            self._register_effect(game)
+        source = self
+
+        def _condition(game: Any, event: Any) -> bool:
+            return (
+                CardType.CREATURE in getattr(event.permanent, 'card_types', set())
+                and event.controller is not source.controller
+            )
+
+        def _enters_tapped(game: Any, event: Any) -> Any:
+            event.permanent.is_tapped = True
+            return event
+
+        game.replacement_manager.register(ReplacementEffect(
+            event_type=EntersBattlefieldReplacementEvent,
+            source=self,
+            condition=_condition,
+            replacement=_enters_tapped,
+            controller=self.controller,
+            printed=AuthorityOfTheConsulsAbility1,
+        ))

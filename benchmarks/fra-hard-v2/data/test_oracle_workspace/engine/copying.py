@@ -72,13 +72,17 @@ def copied_object(original):
     """A new object with the copiable values of *original* and nothing it has
     been through since it was made (rule 707.2)."""
     result = copy(original)
-    result.__dict__ = {key: copy(value) if isinstance(value, (dict, list, set)) else value
-                       for key, value in original.__dict__.items()
-                       if not key.startswith(("_printed_", "_copy_")) and key not in (*CHARACTERISTICS, *OBJECT_STATE)}
-    result.__dict__.update(copiable_values(original))
     new = _unused_object(original)
     # A printed card's own class has its printed values; a token's has not.
     printed = printed_class(original) is type(original) is type(new)
+    # What a creature has besides its characteristics is this object's own, also
+    # on a permanent that an effect has made a creature.
+    own = {*CHARACTERISTICS, *OBJECT_STATE, *PERMANENT_STATE, *Creature().__dict__} - set(KEPT_BY_A_COPY)
+    result.__dict__ = {key: copy(value) if isinstance(value, (dict, list, set)) else value
+                       for key, value in original.__dict__.items()
+                       if not key.startswith(("_printed_", "_copy_")) and key not in own
+                       and (not printed or key in KEPT_BY_A_COPY or key == "_grp_id")}
+    result.__dict__.update(copiable_values(original))
     for key, value in new.__dict__.items():
         if key not in KEPT_BY_A_COPY and (printed or key not in CHARACTERISTICS):
             result.__dict__[key] = value

@@ -205,9 +205,9 @@ class ImprisonedInTheMoon(Aura):
     # Layer 6 (ABILITY): The permanent loses its keywords and its activated,
     #   mana and loyalty abilities, and has "{T}: Add {C}".
     #
-    # ENGINE LIMITATION: triggered and static abilities are registered by the
-    # card itself rather than read from its characteristics, so the engine
-    # cannot take them away; an imprisoned permanent keeps them.
+    # ENGINE LIMITATION: static abilities are registered by the card itself
+    # rather than read from its characteristics, so the engine cannot take
+    # them away; an imprisoned permanent keeps them.
 
     def _imprisons(self, game: GameState, perm: Any) -> bool:
         return (

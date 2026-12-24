@@ -258,8 +258,11 @@ class TriggerManager:
         for trigger in self._triggers:
             if not isinstance(event, trigger.event_type):
                 continue
+            left = self._last_known(game, trigger, event)
+            if _is_lost(trigger, left):
+                continue
             if trigger.condition is not None:
-                with _as_it_left(trigger.source, self._last_known(game, trigger, event)):
+                with _as_it_left(trigger.source, left):
                     if not trigger.condition(game, event):
                         continue
             matching.append(trigger)
@@ -532,6 +535,17 @@ def _resolve_targeted(game: GameState, obj: StackObject, trigger: TriggerRegistr
         trigger.effect(game, targets, obj.activation_context, obj.event_state)
     else:
         trigger.effect(game, targets, obj.activation_context)
+
+
+def _is_lost(trigger: TriggerRegistration, left: Any) -> bool:
+    """Whether *trigger* is an ability its source has printed on it and has lost
+    to an effect, now or as it *left* the battlefield (rules 113.10b, 603.10a).
+    A delayed ability, or one that another card set up, is not the source's to lose."""
+    return (
+        trigger.marker is None
+        and getattr(left if left is not None else trigger.source, "lost_abilities", False)
+        and getattr(trigger.printed, "__module__", None) == type(trigger.source).__module__
+    )
 
 
 @contextmanager

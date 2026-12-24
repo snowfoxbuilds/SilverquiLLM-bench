@@ -108,7 +108,10 @@ class FieryAnnihilation(Instant):
             equip_target is not None
             and _is_equipment(equip_target)
             and _on_battlefield(game, equip_target)
-            and getattr(equip_target, "attached_to", None) is target
+            and getattr(equip_target, "attached_to", None) is not None
+            # With the creature an illegal target, the engine has judged the
+            # Equipment by the creature that was chosen.
+            and (target is None or equip_target.attached_to is target)
         )
 
         # Instruction order: deal the 5 damage, then exile the Equipment.

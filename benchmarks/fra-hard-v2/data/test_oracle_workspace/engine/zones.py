@@ -111,6 +111,47 @@ class ZoneContainer:
         return f"ZoneContainer({self._objects!r})"
 
 
+class Battlefield(ZoneContainer):
+    """One player's part of the battlefield, which is one zone that all players
+    share (rule 400.1). A permanent is stored where it entered and stays there
+    when its control changes, but it is listed with what its controller controls.
+    """
+
+    def __init__(self, stored: ZoneContainer, player: Any, game: GameState) -> None:
+        super().__init__()
+        self._objects = stored._objects
+        self._player = player
+        self._game = game
+
+    def stored(self) -> list[Any]:
+        """The permanents that are kept here, whoever controls them."""
+        return list(self._objects)
+
+    def remove(self, obj: Any) -> None:
+        """Remove *obj*, wherever on the battlefield it is stored."""
+        for player in self._game.players:
+            if any(item is obj for item in player.zones[Zone.BATTLEFIELD].stored()):
+                ZoneContainer.remove(player.zones[Zone.BATTLEFIELD], obj)
+                return
+        raise ValueError(f"{obj!r} not in zone")
+
+    def contains(self, obj: Any) -> bool:
+        """Whether *obj* is stored here or controlled by this player."""
+        return super().contains(obj) or any(item is obj for item in self.get_all())
+
+    def get_all(self) -> list[Any]:
+        return self._game.controlled_permanents(self._player)
+
+    def top(self, n: int) -> list[Any]:
+        return self.get_all()[-n:] if n > 0 else []
+
+    def bottom(self, n: int) -> list[Any]:
+        return self.get_all()[:n] if n > 0 else []
+
+    def __len__(self) -> int:
+        return len(self.get_all())
+
+
 class Zones:
     """Per-player collection mapping each :class:`Zone` to a :class:`ZoneContainer`."""
 
@@ -127,6 +168,10 @@ class Zones:
 
     def __contains__(self, zone: Zone) -> bool:
         return zone in self._zones
+
+    def share_battlefield(self, player: Any, game: GameState) -> None:
+        """Make this player's battlefield part of the one the game's players share."""
+        self._zones[Zone.BATTLEFIELD] = Battlefield(self._zones[Zone.BATTLEFIELD], player, game)
 
     def __repr__(self) -> str:
         return f"Zones({self._zones!r})"
