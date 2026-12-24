@@ -412,8 +412,9 @@ def rebuild(
 
 
 @contextlib.contextmanager
-def _lock(results_repo: Path):
-    directory = Path(results_repo) / WORKSPACES
+def locked_directory(directory: Path, refusal: str):
+    """Hold the only writer's place in *directory*, itself the lock, so no lock file ever enters
+    the results repository; :class:`ArchiveRefused` with *refusal* when it stays taken."""
     directory.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -424,11 +425,15 @@ def _lock(results_repo: Path):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise ArchiveRefused("workspace_archive_locked") from None
+                    raise ArchiveRefused(refusal) from None
                 time.sleep(0.1)
         yield
     finally:
         os.close(descriptor)
+
+
+def _lock(results_repo: Path):
+    return locked_directory(Path(results_repo) / WORKSPACES, "workspace_archive_locked")
 
 
 def archive_run(results_repo: Path, record, run_dir: Path, *, dry_run: bool = False) -> dict:
@@ -510,32 +515,39 @@ def archive_run(results_repo: Path, record, run_dir: Path, *, dry_run: bool = Fa
     }
 
 
-def store_diff(results_repo: Path, baseline: Path, final: Path, patch: Path) -> dict:
-    """Write the diff from *baseline* to *final* as the new file *patch*, and the baseline
-    bundle if the results repository lacks it. Returns what :func:`rebuild` verifies."""
-    with tempfile.TemporaryDirectory(prefix="sq-store-") as scratch_root:
+def make_diff(baseline: Path, final: Path, patch: Path, bundle: Path) -> dict:
+    """Write the diff from *baseline* to *final* as the new file *patch*, readable by its owner
+    alone, and the baseline's *bundle*. Returns what :func:`rebuild` verifies."""
+    with tempfile.TemporaryDirectory(prefix="sq-diff-") as scratch_root:
         scratch_root = Path(scratch_root)
         writer = Scratch(scratch_root / "writer")
         base_tree, final_tree = writer.tree(baseline), writer.tree(final)
         writer.baseline_commit(base_tree)
-        made, bundle = scratch_root / PATCH, scratch_root / "baseline.bundle"
-        made.write_bytes(writer.diff(base_tree, final_tree))
-        if made.stat().st_size > MAX_PATCH_BYTES:
+        made = writer.diff(base_tree, final_tree)
+        if len(made) > MAX_PATCH_BYTES:
             raise ArchiveRefused("workspace_patch_too_large")
+        descriptor = os.open(patch, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(made)
         writer.bundle(bundle)
         metadata = {
             "baseline": {"tree": base_tree, "content_digest": content_digest(baseline)},
             "graded": {"tree": final_tree, "content_digest": content_digest(final)},
-            "patch": {"sha256": digest(made.read_bytes())},
+            "patch": {"sha256": digest(made)},
         }
-        # Rebuild from exactly the bytes that would be written, in a fresh repository.
-        _rebuild(Scratch(scratch_root / "reader"), bundle, made, metadata, scratch_root / "rebuilt")
-        with _lock(results_repo):
-            _write_baseline(results_repo, base_tree, bundle, scratch_root)
-        patch.parent.mkdir(parents=True, exist_ok=True)
-        with patch.open("xb") as stream:
-            stream.write(made.read_bytes())
+        # Rebuild from the very files that were written, in a fresh repository.
+        reader = Scratch(scratch_root / "reader")
+        _rebuild(reader, bundle, patch, metadata, scratch_root / "rebuilt")
     return metadata
+
+
+def store_baseline(results_repo: Path, tree: str, bundle: Path) -> None:
+    """Add the baseline *tree* to the shared ones, if the results repository lacks it."""
+    with (
+        tempfile.TemporaryDirectory(prefix="sq-baseline-") as scratch_root,
+        _lock(results_repo),
+    ):
+        _write_baseline(Path(results_repo).absolute(), tree, bundle, Path(scratch_root))
 
 
 def _write_baseline(results_repo: Path, tree: str, bundle: Path, scratch_root: Path) -> None:

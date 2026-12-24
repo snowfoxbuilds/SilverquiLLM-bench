@@ -791,7 +791,7 @@ def _judgment(repo: Path) -> Path:
         (
             _other_baseline,
             "items/p01/item.json",
-            "does not start from the locked Workspace",
+            "review_item_not_from_the_locked_workspace",
         ),
         (
             lambda r: (_stored_item(r), _stored_item(r, 2)),

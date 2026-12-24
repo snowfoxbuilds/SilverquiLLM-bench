@@ -6,6 +6,7 @@ Every implementation here is invented (ADR-027).
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -24,7 +25,7 @@ from silverquillm.karn.execution import run_benchmark
 from silverquillm.karn.grader import GraderError, NodeOutcome, SuiteOutcome
 from silverquillm.karn.workspace_archive import ArchiveRefused, content_digest
 from silverquillm.net_card_score import benchmark_scoring_data, benchmark_scoring_targets
-from silverquillm.review import staging
+from silverquillm.review import staging, stored_change
 from silverquillm.review.documents import MAX_TEXT
 from silverquillm.review.findings import (
     MAX_CARDS,
@@ -49,6 +50,7 @@ from silverquillm.review.staging import (
     rebuilt_change,
     stage_review,
 )
+from silverquillm.review.stored_change import store_change
 from silverquillm.review.suites import Reproduction, freeze_test_results, reproduce
 
 from .retained_runs import building, clone_tree
@@ -174,10 +176,11 @@ def stored(staged, template, tmp_path):
         python = change.python
         shutil.copytree(change.after, final)
     layout = Layout(staged.repo)
-    arguments = ["store-change", "p01", str(final), "--python", python or "3.13.0"]
+    version = python or "3.13.0"
     roots = ["--bench-root", str(staged.bench_root), "--results-repo", str(staged.repo)]
 
-    def store():
+    def store(item_id="p01", python=version, final=final):
+        arguments = ["store-change", item_id, str(final), "--python", python]
         return CliRunner().invoke(main, ["review", *arguments, *roots])
 
     assert store().exit_code == 0
@@ -196,12 +199,117 @@ def test_a_stored_change_is_staged_as_the_run_with_the_same_code(staged, stored,
     )
 
 
-def test_a_change_is_stored_once(staged, stored):
-    kept = stored.layout.change("p01").read_bytes()
+def files(directory: Path) -> dict:
+    return {
+        str(path.relative_to(directory)): (path.stat().st_mode, path.read_bytes())
+        for path in sorted(directory.rglob("*"))
+        if path.is_file()
+    }
+
+
+@pytest.mark.parametrize("item_id", ["r01", "p01"])
+def test_an_existing_item_is_left_alone(staged, stored, item_id):
+    before = files(stored.layout.items)
     (stored.final / "engine/card.py").write_text("value = 2\n")
-    again = stored.store()
-    assert again.exit_code == 1 and "review_item_exists:p01" in again.output
-    assert stored.layout.change("p01").read_bytes() == kept
+    again = stored.store(item_id)
+    assert again.exit_code == 1 and f"review_item_exists:{item_id}" in again.output
+    assert files(stored.layout.items) == before
+
+
+def test_an_empty_directory_is_not_taken_for_a_free_id(staged, stored):
+    stored.layout.item_dir("p02").mkdir()
+    assert "review_item_exists:p02" in stored.store("p02").output
+    assert list(stored.layout.item_dir("p02").iterdir()) == []
+
+
+def test_of_two_stores_at_once_one_wins_whole_and_the_other_is_refused(
+    staged, stored, tmp_path, monkeypatch
+):
+    both = threading.Barrier(2, timeout=60)
+    make = stored_change.make_diff
+
+    def make_together(*arguments):
+        made = make(*arguments)
+        both.wait()  # Each is past the early check before either publishes.
+        return made
+
+    monkeypatch.setattr(stored_change, "make_diff", make_together)
+
+    def store(number):
+        final = tmp_path / f"final-{number}"
+        shutil.copytree(stored.final, final)
+        (final / "engine/card.py").write_text(f"value = {number}\n")
+        try:
+            store_change(staged.bench.reviewed, staged.repo, "p02", final, "3.13.0")
+        except KarnError as error:
+            return str(error)
+        return number
+
+    with ThreadPoolExecutor(2) as pool:
+        ends = list(pool.map(store, (2, 3)))
+    assert ends.count("review_item_exists:p02") == 1
+    winner = next(end for end in ends if isinstance(end, int))
+    assert sorted(p.name for p in stored.layout.items.iterdir()) == ["p01", "p02", "r01"]
+    with rebuilt_change(staged.bench, staged.repo, "p02") as change:
+        assert (change.after / "engine/card.py").read_text() == f"value = {winner}\n"
+
+
+def test_a_failed_store_leaves_nothing_and_can_be_retried(staged, stored, monkeypatch):
+    def broken(*_):
+        raise OSError("no space")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(stored_change, "write_item", broken)
+        with pytest.raises(OSError, match="no space"):
+            store_change(staged.bench.reviewed, staged.repo, "p02", stored.final, "3.13.0")
+    assert sorted(p.name for p in stored.layout.items.iterdir()) == ["p01", "r01"]
+    assert "source.python" in stored.store("p02", "3.13").output
+    assert sorted(p.name for p in stored.layout.items.iterdir()) == ["p01", "r01"]
+    assert stored.store("p02").exit_code == 0
+    with rebuilt_change(staged.bench, staged.repo, "p02") as change:
+        assert content_digest(change.after) == content_digest(stored.final)
+
+
+def test_a_workspace_nobody_changed_is_not_stored(staged, stored, tmp_path):
+    with rebuilt_change(staged.bench, staged.repo, "p01") as change:
+        shutil.copytree(change.before, tmp_path / "unchanged")
+    refused = stored.store("p02", final=tmp_path / "unchanged")
+    assert "review_item_changes_nothing:p02" in refused.output
+    assert sorted(p.name for p in stored.layout.items.iterdir()) == ["p01", "r01"]
+
+
+def test_a_stored_change_is_readable_by_its_owner_alone(staged, stored):
+    before = os.umask(0o022)
+    try:
+        assert stored.store("p02").exit_code == 0
+    finally:
+        os.umask(before)
+    modes = {p.name: p.stat().st_mode & 0o777 for p in stored.layout.item_dir("p02").iterdir()}
+    assert modes == {"item.json": 0o600, "change.patch": 0o600}
+    assert stored.layout.item_dir("p02").stat().st_mode & 0o777 == 0o700
+
+
+def test_a_stored_change_from_another_workspace_is_neither_staged_nor_frozen(
+    staged, stored, tmp_path
+):
+    """The item agrees with itself; only the locked Workspace tells that its baseline is wrong."""
+    clone_tree(staged.bench_root, tmp_path / "bench")
+    old = tmp_path / "bench/benchmarks/example/workspace/engine/old.py"
+    old.write_text("value = 7\n")
+    other = load_review_benchmark(tmp_path / "bench")
+    store_change(other.reviewed, staged.repo, "p02", stored.final, "3.13.0")
+    with rebuilt_change(other, staged.repo, "p02") as change:
+        assert (change.before / "engine/old.py").read_text() == "value = 7\n"
+
+    refusal = "review_item_not_from_the_locked_workspace:p02"
+    results = stored.layout.test_results("p02")
+    with pytest.raises(KarnError, match=refusal):
+        freeze_test_results(staged.bench, staged.repo, "p02", lambda python: Grader())
+    assert not results.exists()
+    shutil.copyfile(stored.layout.test_results("r01"), results)
+    with pytest.raises(KarnError, match=refusal):
+        stage_review(staged.bench, staged.repo, "p02", tmp_path / "stored", FINDINGS)
+    assert not (tmp_path / "stored").exists()
 
 
 def test_a_stored_change_that_does_not_match_its_item_is_not_staged(staged, stored, tmp_path):

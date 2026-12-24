@@ -57,6 +57,7 @@ The Review Set is made of completed fra-hard-v2 runs on its locked Workspace, pi
 
 A practice item may instead be a stored change: an implementation that no recorded run holds, kept beside the item as a diff from the same locked Workspace.
 The item's own file states the digests a Run Record would, and the change is rebuilt and refused by the rules of a Workspace Archive.
+Every rebuild also refuses a change whose baseline is not the locked Workspace, since no record vouches for it.
 It is staged, reviewed and judged as any other item, but never scored, since no record traces where it came from.
 
 ### Review runs

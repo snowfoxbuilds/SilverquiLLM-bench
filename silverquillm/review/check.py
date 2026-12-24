@@ -12,7 +12,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeVar
 
-from silverquillm.karn.baseline import stage_baseline
 from silverquillm.karn.benchmark import load_benchmark
 from silverquillm.karn.definition import KarnError
 from silverquillm.karn.records import KarnRunRecord, read_record
@@ -35,7 +34,7 @@ from .layout import (
     TEST_RESULTS,
     Layout,
 )
-from .stored_change import rebuild_stored
+from .stored_change import locked_digest, rebuild_stored
 
 Read = TypeVar("Read")
 REBUILDS_AT_ONCE = 4
@@ -59,9 +58,7 @@ class CheckReport:
 def locked_workspace_digest(bench_root: Path) -> str:
     """The digest of the Workspace every reviewed run must have started from."""
     try:
-        with tempfile.TemporaryDirectory(prefix="sq-review-locked-") as scratch:
-            benchmark = load_benchmark(bench_root, REVIEWED_BENCHMARK)
-            return stage_baseline(benchmark, Path(scratch)).digest
+        return locked_digest(load_benchmark(bench_root, REVIEWED_BENCHMARK))
     except (KarnError, OSError) as error:
         raise KarnError(
             f"no usable {REVIEWED_BENCHMARK} Workspace in the bench checkout {bench_root}: {error}"
@@ -152,10 +149,8 @@ class _Check:
         if item.id != item_id:
             self.problem(path, f"names {item.id} in the directory of {item_id}")
         if isinstance(item.source, StoredChange):
-            if item.source.baseline_digest != self.locked:
-                self.problem(path, "the stored change does not start from the locked Workspace")
             self.rebuilds[path] = lambda into: rebuild_stored(
-                self.repo, item, into, baseline=into.with_name("baseline")
+                self.repo, item, self.locked, into, into.with_name("baseline")
             )
         else:
             self.check_run(path, item.source)

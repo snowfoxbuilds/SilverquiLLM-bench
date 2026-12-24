@@ -39,7 +39,7 @@ from .items import ReviewItem, StoredChange, read_item, read_test_results
 from .layout import BENCHMARK_ID, Layout
 from .neutral_wording import check, reword
 from .results_page import render_test_results
-from .stored_change import rebuild_stored
+from .stored_change import locked_digest, rebuild_stored
 
 IMPLEMENTATION = "implementation"
 TEST_RESULTS_PAGE = "test-results/results.md"
@@ -141,7 +141,7 @@ def rebuilt_change(
     with tempfile.TemporaryDirectory(prefix="sq-review-") as root:
         before, after = Path(root) / "before", Path(root) / "after"
         if isinstance(item.source, StoredChange):
-            rebuild_stored(repo, item, after, baseline=before)
+            rebuild_stored(repo, item, locked_digest(benchmark.reviewed), after, before)
             python = item.source.python
         else:
             python = _rebuild_run(benchmark, repo, item, before, after)
