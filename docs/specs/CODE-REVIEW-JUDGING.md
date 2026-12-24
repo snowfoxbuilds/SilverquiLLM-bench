@@ -1,6 +1,6 @@
 Status: DRAFT
 
-Last updated: 2026-12-23
+Last updated: 2026-12-24
 
 # Code Review Judging
 
@@ -35,6 +35,9 @@ Reporting a defect and naming its root cause are two tests (grilling 2026-12-23)
 | "Shock still damages a creature with protection from red, because Shock never checks for it" | Yes | No |
 | "Nothing that deals damage checks for protection" | Yes | Yes |
 | "Protection is broken" | No | No |
+
+In this table and in the judges' questions, a listed defect is one Defect List entry: a root cause with every card it affects.
+No judge is asked which of those cards a review found; that follows from the cards its Findings name ([Net Review Score](CODE-REVIEW-BENCHMARK.md#net-review-score)).
 
 A Finding with the right misbehaviour and a wrong explanation reports the defect, and the explanation is no False Claim; a separate claim in it is judged as any other.
 A Finding names the root cause of the entry its own claim became, so a claim with a wrong or narrower cause is merged into an entry that words it rightly before that is confirmed.
@@ -71,7 +74,7 @@ Their answers are kept beside the Run Record as Regrades are, and the Findings i
 
 About 100 hand-labelled Findings from the pilot check the judges, which must be at least 95% accurate where they agree; otherwise stronger judges replace them.
 A label names every entry the Finding reports and those whose root cause it names, and says whether it also claims something no entry covers, so a claim that both judges leave out counts against them.
-Naming root causes is the finer call, so its accuracy is measured apart, against the same 95%, over the entries that both judges matched and the label confirms, where they agree on the naming.
+Naming root causes is the finer call, and it alone can earn every card an entry affects, so its accuracy is measured apart, against the same 95%, over the entries that both judges matched and the label confirms, where they agree on the naming.
 Findings in which both state a separate claim are counted apart and are no part of the accuracy, since nothing shows whether the two mean the same claim; with no other labelled Finding there is no result.
 After an entry is split, only a person can say which part a Finding reports, so a label naming it must be made again.
 
@@ -91,7 +94,7 @@ The baseline tells a defect the change introduced from an older one, which the o
 | Any | Any | Fails or does not finish | The scenario or the oracle is wrong: still pending |
 
 - Before a claim is confirmed or ruled neutral, someone who did not propose the ruling tries to refute it: the rule cited, what the test shows, where the fix lies, whether the change caused it where that matters, and whether it is a defect of its own. A wrong confirmed entry charges every reviewer for not reporting something untrue, so the lists aim to hold no false entry and accept that they are never complete.
-- Confirmed: it becomes a listed defect when it counts, and a neutral entry when it is unrelated to the implementation task ([What is reviewed](CODE-REVIEW-BENCHMARK.md#what-is-reviewed)).
+- Confirmed: it becomes a confirmed entry, naming the cards its root cause affects, when it counts, and a neutral entry when it is unrelated to the implementation task ([What is reviewed](CODE-REVIEW-BENCHMARK.md#what-is-reviewed)).
 - Pending: a claim not shown to be true, and one whose origin decides whether it counts while that origin is unknown. Neutral is for what is known to be unrelated.
   For example, another card fails in the reviewed Workspace and passes in the oracle, the baseline does not finish, and the code does not tell: the claim stays pending. Once its origin is shown, it is confirmed if the change broke the card and neutral if the card was already wrong.
   When a target card misbehaves and the fix lies in a target card or the engine, the origin does not matter and the claim is confirmed.
@@ -120,7 +123,8 @@ What each event does to an entry (grilling 2026-12-22):
 - Once the Defect Lists are locked, a claim that no entry covers opens none: it stays in that review's judge answers, which name the version of the list they were made on, and counts as pending there.
 - Reviews judged at the same time may each open a pending entry for one claim; the entries are merged when either is adjudicated.
   `silverquillm review judge` makes this rare: it opens entries for one review of an item at a time, then asks the item's other reviews about them first.
-- An entry others were merged into is shown to the judges with their wording beside its own.
+- An entry others were merged into is shown to the judges with their wording beside its own, and names the affected cards of them all.
+- Giving a confirmed entry its affected cards or changing them is part of its ruling, so it re-scores every review and asks no judge anything.
 - Rulings, merges and splits are edits to the Defect List file, which `silverquillm review check` validates.
 - Judge answers name the version of the Defect List they were made on, and an answer made on an older one is brought up to date before a score is derived.
 - A judge call that fails is retried; until it succeeds the review has no Review Counts, never zeros.

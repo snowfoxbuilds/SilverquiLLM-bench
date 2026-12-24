@@ -1,6 +1,6 @@
 Status: DRAFT
 
-Last updated: 2026-12-23
+Last updated: 2026-12-24
 
 # Code Review Benchmark
 
@@ -26,19 +26,28 @@ A small effect does not make a defect neutral, and neither does none: a departur
 
 ### What one defect is
 
-Four rules decide what the hidden defect lists hold; the reviewer's prompt states the first two (grilling 2026-12-22, 2026-12-23):
+A defect is one card that one root cause makes misbehave (grilling 2026-12-24).
+A card that fails in several situations for one cause is one defect.
+A cause that affects several implemented cards is one defect for each of them, since an implementer can make one card work without clearing the cause.
+An existing card that worked before the change and no longer does counts in the same way.
 
-- One defect is one root cause: whatever a single fix would clear is one defect, however many Audited Tests it fails.
+The hidden Defect List has one entry for each root cause, naming the cards it affects.
+Four rules decide what is an entry (grilling 2026-12-22, 2026-12-23); the reviewer's prompt states the first two, and calls "one defect" what is one entry here:
+
+- An entry is one root cause: whatever a single fix would clear is one entry, however many cards it affects and Audited Tests it fails.
 - A defect is demonstrable: a two-player game using only cards in the Workspace departs from `RULEBOOK.txt`, whether or not its outcome changes.
   Style, missing tests, multiplayer and hypothetical cards are outside the benchmark.
-- A defect is small: when it is unclear whether one fix or two would be needed, it is split.
-- A defect is independent: one that shows only after another is fixed is not listed beside it.
+- An entry is small: when it is unclear whether one fix or two would be needed, it is split.
+- An entry is independent: one that shows only after another is fixed is not listed beside it.
 
-The same root cause can lie behind defects of several Review Items, as when the implementers inherited one fault of the engine.
-Each of those defects counts in its own item, since each implementation really misbehaves and each review has to find it afresh, and naming the root cause itself earns one point more ([Net Review Score](#net-review-score)).
+Each affected card is shown by a test of its own, never by reading alone (grilling 2026-12-24).
+Every target card a cause may affect is tested; an existing card is named when a test has shown that the change broke it, without a search through the hundreds of others.
+
+The same root cause can lie behind entries of several Review Items, as when the implementers inherited one fault of the engine.
+Its defects count in each item, since each implementation really misbehaves and each review has to find them afresh, and naming the root cause itself earns one point more ([Net Review Score](#net-review-score)).
 
 The hidden list alone sets how many defects there are, whatever way a reviewer groups its findings (grilling 2026-12-22).
-Several findings covering one listed defect count as that one defect, and one finding covering several listed defects counts as each of them.
+Several findings covering one entry never count a defect twice, and one finding covering several entries counts for each of them.
 
 ### Review Items
 
@@ -122,6 +131,9 @@ Everything private is under `reviews/fra-review/` in the Results Repo:
 
 - A Review Item's id is opaque (`r01`, `p01`), so it says nothing about the implementation in a queue or a Run Record.
 - A confirmed entry gives its root cause an opaque id (`c01`), shared by the entries of other Review Items with the same cause and by none of its own (grilling 2026-12-23).
+- A confirmed entry lists in `affected_cards` the cards its root cause affects, sorted, each once and by its whole `card_spec.json` name, both faces included.
+  It may be missing while the cards are still being tested: `silverquillm review check` then names the entry, and no score is derived.
+  No other entry has it, since a neutral or pending entry earns nothing, a false one costs once whatever cards it is about, and the entry that others were merged into names the cards of them all.
 - A Defect List entry keeps its id for good: one that is merged or split stays, naming what replaced it.
 - A merged entry says in `names_root_cause` whether its claim names the root cause of the entry it went into.
 - A judge's answer is tied to an entry's claim and not to its ruling, so a ruling never needs new judging.
@@ -147,18 +159,32 @@ Net Review Score = (Defects Found + Root Causes Named − False Claims) / (liste
 The score is the aggregate over the Review Set (grilling 2026-12-22).
 Defects Found and False Claims are averaged over the candidate's reviews of each Review Item, then summed over the ten.
 Root Causes Named is averaged for each distinct cause instead: the share of the item's reviews that name it, averaged over the scored items that have it, then summed over the causes (grilling 2026-12-23).
-A single review has only Review Counts, its defects found and missed, root causes named, False Claims and pending claims, because a clean Review Item has no defects to divide by.
+A single review has only Review Counts, its defects found, entries missed, root causes named, False Claims and pending claims, because a clean Review Item has no defects to divide by.
 
 | Count | Meaning |
 | --- | --- |
-| Defects Found | Distinct listed defects a review reports |
+| Listed defects | Affected cards of the confirmed entries, summed over the entries |
+| Defects Found | Distinct listed defects a review finds, as below |
 | Root Causes Named | Distinct root causes of listed defects that a review names |
 | False Claims | Distinct refuted claims a review makes; repeating one costs once |
 
+Judges say which entries a review reports and which of their root causes it names; the cards then follow from the entry and the Findings alone (grilling 2026-12-24):
+
+- A review that names the root cause finds every defect of the entry.
+  The prompt asks for one finding for each root cause, so a reviewer who follows it would otherwise lose the cards it did not repeat, and whoever clears the cause repairs them all.
+- A review that only describes the misbehaviour finds the affected cards that its Findings of the entry name in `cards`, all of them together and each once.
+  One face names the whole card, and case, spacing and the kind of apostrophe do not matter.
+- A review that reports the entry and names neither the cause nor an affected card finds one defect.
+  The judges did match the entry, so counting nothing would call it missed, and it has shown no more than one card misbehaving; it earns as much as naming one affected card and never more.
+- Naming a card the entry does not affect earns and costs nothing.
+
+For example, one cause affects three cards and is the only entry.
+A review that names the cause scores (3 + 1) / (3 + 1) = 1; one that only describes the misbehaviour scores 3/4 when it names all three cards, 2/4 for two, and 1/4 for one or none.
+
 - Reporting nothing scores 0, a perfect review scores 1, and there is no floor.
-- All defects weigh the same, and each distinct root cause behind them adds one point, so a cause behind defects of n Review Items is worth n + 1 (grilling 2026-12-23).
-  With one cause behind defects of two items, both always found and no False Claims, naming the cause in every review scores (2 + 1) / 3 = 1, and only in the reviews of one item (2 + ½) / 3 = 5/6, however many reviews each item has.
-- Recall and precision are shown beside it; a candidate that made no judged claim has no precision.
+- All defects weigh the same, and each distinct root cause behind them adds one point, so a cause behind n listed defects, over all items, is worth n + 1 (grilling 2026-12-23, 2026-12-24).
+  With one cause behind one defect in each of two items, both always found and no False Claims, naming the cause in every review scores (2 + 1) / 3 = 1, and only in the reviews of one item (2 + ½) / 3 = 5/6, however many reviews each item has.
+- Recall and precision are about defects and shown beside it, with the number of entries listed and found; a candidate that made no judged claim has no precision.
 - Pending claims are left out but counted, and make a score provisional until the benchmark is Released; then none can be adjudicated any more, so the score is final and shows their number (grilling 2026-12-23).
 - Results also show each reviewer on implementations from its own model family and from the other.
 
@@ -168,6 +194,7 @@ The prompt is compared as each reviewer got it, with its own findings path fille
 There is no score, and the line says why, because a number over part of the Review Set would read as one over all of it, while:
 
 - the Results Repo does not hold exactly the ten scored Review Items, or one of them has no Defect List or no review;
+- a confirmed entry of a scored item does not name its affected cards, since its number of defects is then unknown;
 - a review is not fully judged, or its stored judgments cannot be used;
 - a review's record does not name the Workspace and prompt it was given;
 - an item's reviews were given different Workspaces, or the candidate's reviews were given different prompts.

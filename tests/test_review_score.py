@@ -46,10 +46,13 @@ def item(item_id: str, family: str = "claude") -> ReviewItem:
 
 
 def reported(
-    item_id: str, *entries: str, run="run", workspace="w", prompt="p", unlisted=(), roots=(), **more
-):
-    """A review of *entries* that names the root cause of those in *roots*."""
-    review = Review(run, "h", item_id, [finding("a")], record=Record(workspace, prompt))
+    item_id: str, *entries: str, run="run", workspace="w", prompt="p", unlisted=(), roots=(),
+    cards=("Paper Golem",), **more
+):  # fmt: skip
+    """A review of *entries*, in one Finding about *cards*, that names the root cause of those
+    in *roots*."""
+    findings = [{**finding("a"), "cards": list(cards)}]
+    review = Review(run, "h", item_id, findings, record=Record(workspace, prompt))
     names = {entry_id: (0,) for entry_id in entries}
     named = {entry_id: (0,) for entry_id in roots}
     return review, Resolution(names, named, unlisted=tuple(unlisted), **more)
@@ -98,7 +101,7 @@ def test_a_hand_worked_score():
     assert row["precision"] == pytest.approx(2 / 3)
     assert row["root_cause_recall"] == 0.5
     assert row["neutral"] == {"inherited": 0.5, "out_of_scope": 0.0}
-    assert row["in_test_results"] == {"listed_defects": 1, "defects_found": 0.5}
+    assert row["in_test_results"] == {"listed_entries": 1, "entries_found": 0.5}
     assert (row["items"], row["reviews"], row["uneven_repeats"]) == (3, 6, False)
     assert (row["pending_claims"], row["provisional"]) == (0.0, False)
     # Own family: r01, (1.5 + 1.5 - 0.5) / (2 + 2). The other: r02 and r03, (0.5 - 0.5) / 2.
@@ -172,6 +175,110 @@ def test_a_root_cause_is_averaged_over_items_whatever_their_repeats():
         1,
         1.0,
     )
+
+
+# Affected cards
+
+GOLEM, MOTH, SAGE = "Paper Golem", "Ink Moth", "Folded Sage // Crease"
+
+
+def affecting(*cards: str, **more) -> DefectList:
+    return DefectList("r01", [entry("d01", "a", affected_cards=sorted(cards), **more)])
+
+
+def saying_cards(*each) -> list[dict]:
+    return [{**finding("a"), "cards": list(cards)} for cards in each]
+
+
+@pytest.mark.parametrize(
+    ("cards", "roots", "found", "score"),
+    [
+        ((MOTH,), ("d01",), 3, 1.0),
+        ((GOLEM, MOTH, SAGE), (), 3, 3 / 4),
+        ((GOLEM, MOTH, "Quill"), (), 2, 2 / 4),
+        ((GOLEM,), (), 1, 1 / 4),
+        (("Quill",), (), 1, 1 / 4),
+    ],
+    ids=["names-the-cause", "names-every-card", "names-two", "names-one", "names-another-card"],
+)
+def test_the_specs_example_of_one_cause_affecting_three_cards(cards, roots, found, score):
+    items, lists = {"r01": item("r01")}, {"r01": affecting(GOLEM, MOTH, SAGE)}
+    review = reported("r01", "d01", cards=cards, roots=roots)
+    row = net_review_score(items, lists, [review], "claude")
+    assert (row["listed_defects"], row["defects_found"]) == (3, found)
+    assert (row["listed_entries"], row["entries_found"], row["listed_root_causes"]) == (1, 1.0, 1)
+    assert row["recall"] == pytest.approx(found / 3)
+    assert row["score"] == pytest.approx(score)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [SAGE, "Folded Sage", "Crease", "folded sage//crease", " CREASE  // Folded  Sage "],
+)
+def test_a_card_is_found_under_any_of_its_faces(name):
+    defects = affecting(GOLEM, SAGE)
+    counts = review_counts(saying_cards([name]), Resolution({"d01": (0,)}), defects)
+    assert counts.found[0].cards == (SAGE,)
+
+
+def test_an_apostrophe_may_be_typed_either_way():
+    defects = affecting(GOLEM, "Scribe's Folly")
+    said = saying_cards(["Scribe\N{RIGHT SINGLE QUOTATION MARK}s Folly"])
+    assert review_counts(said, Resolution({"d01": (0,)}), defects).found[0].cards == (
+        "Scribe's Folly",
+    )
+
+
+def test_findings_of_one_entry_add_their_cards_and_never_count_one_twice():
+    defects = affecting(GOLEM, MOTH, SAGE)
+    findings = saying_cards([GOLEM], ["Quill"], [GOLEM, MOTH], [SAGE])
+    # The last Finding reports something else, so the card it names is not found by it.
+    counts = review_counts(findings, Resolution({"d01": (0, 1, 2)}), defects)
+    assert (counts.found[0].cards, counts.defects_found) == ((MOTH, GOLEM), 2)
+
+
+def test_only_affected_cards_of_confirmed_entries_count():
+    defects = DefectList("r01", [
+        entry("d01", "a", affected_cards=[MOTH, GOLEM]),
+        entry("d02", "b", affected_cards=[SAGE]),
+        entry("d03", "c", "neutral"),
+        entry("d04", "d", "false"),
+        entry("d05", "a", "merged", into=["d01"], names_root_cause=False),
+    ])  # fmt: skip
+    resolution = Resolution({e: (0,) for e in ("d01", "d03", "d04")})
+    counts = review_counts(saying_cards([GOLEM, SAGE]), resolution, defects)
+    assert (counts.defects_found, counts.listed_defects) == (1, 3)
+    assert (counts.missed, counts.false) == (("d02",), ("d04",))
+
+
+def test_defects_found_are_averaged_over_reviews_and_not_pooled():
+    items, lists = {"r01": item("r01")}, {"r01": affecting(GOLEM, MOTH, SAGE)}
+    reviews = [reported("r01", "d01", cards=(card,)) for card in (GOLEM, MOTH)]
+    assert net_review_score(items, lists, reviews, "claude")["defects_found"] == 1.0
+
+
+def test_no_score_is_derived_while_an_entry_does_not_say_which_cards_it_affects():
+    items, lists = example()
+    lists["p01"] = DefectList("p01", [entry("d01", "a")])
+    for item_id in ("r01", "p01"):
+        del lists[item_id].entries[0]["affected_cards"]
+    reviews = [reported("r01", "d01"), reported("r02"), reported("r03")]
+    reason = "entries_without_affected_cards"
+    row = net_review_score(items, lists, reviews, "claude")
+    assert row == {"available": False, "reason": reason, "problems": {reason: ["r01: d01"]}}
+
+
+def test_counts_of_a_review_say_nothing_of_defects_while_an_entry_lacks_its_cards():
+    defects = affecting(GOLEM)
+    defects = DefectList("r01", [*defects.entries, entry("d02", "b")])
+    del defects.entries[1]["affected_cards"]
+    for reports in (("d01",), ("d01", "d02")):
+        row = review_counts(
+            saying_cards([GOLEM]), Resolution({e: (0,) for e in reports}), defects
+        ).to_dict()
+        assert (row["defects_found"], row["listed_defects"]) == (None, None)
+        assert list(row["entries_found"]) == list(reports)
+    assert row["entries_found"]["d02"] == {"defects": None, "of": None, "cards": []}
 
 
 def test_only_the_cause_of_a_confirmed_defect_earns_anything():
@@ -311,9 +418,11 @@ def test_counts_follow_the_current_ruling_and_skip_tombstones():
         causes_named={e: (0,) for e in ("d01", "d03", "d04", "d05")},
         unlisted=((0, "new"),),
     )
-    assert review_counts(resolution, defects).to_dict() == {
-        "defects_found": ["d01"],
-        "defects_missed": ["d06"],
+    assert review_counts([finding("a")], resolution, defects).to_dict() == {
+        "defects_found": 1,
+        "listed_defects": 2,
+        "entries_found": {"d01": {"defects": 1, "of": 1, "cards": ["Paper Golem"]}},
+        "entries_missed": ["d06"],
         "root_causes_named": ["c07"],
         "false_claims": ["d04"],
         "pending_claims": ["d05"],
@@ -467,7 +576,7 @@ def test_the_command_scores_each_candidate_at_each_budget_apart(repo):
     assert rows[first, 1200]["problems"] == {"items_without_review": ["r02"]}
 
     each = [row for row in repo.score("--reviews", "--run", "one-") if row["kind"] == "review"]
-    counts = [(row["defects_found"], row["root_causes_named"]) for row in each]
+    counts = [(list(row["entries_found"]), row["root_causes_named"]) for row in each]
     assert {(row["item"], row["role"]): count for row, count in zip(each, counts, strict=True)} == {
         ("r01", "scored"): (["d01"], ["c01"]),
         ("r02", "scored"): ([], []),
@@ -546,6 +655,19 @@ def test_release_ends_a_provisional_score_and_changes_no_other_figure(repo, clai
 def test_an_unknown_tier_is_refused_even_with_nothing_to_score(repo):
     with pytest.raises(KarnError, match="review_tier_unknown"):
         score_reviews(repo.root, "released")
+
+
+def test_affected_cards_change_the_score_and_need_no_judging(repo):
+    repo.record("one-r01", "r01", finding("a"))
+    repo.record("one-r02", "r02")
+    repo.judge()
+    before = repo.score()[0]
+    repo.edit(lambda e: e["d01"].pop("affected_cards"))
+    assert repo.score()[0]["reason"] == "entries_without_affected_cards"
+    repo.edit(lambda e: e["d01"].update(affected_cards=["Ink Moth", "Paper Golem"]))
+    after = repo.score()[0]
+    assert (before["score"], after["score"]) == (1 / 2, 1 / 3)
+    assert before["comparable"] != after["comparable"]
 
 
 def test_merging_two_entries_counts_their_defect_once(repo):

@@ -6,7 +6,8 @@ claim alone: a ruling changes what the entry is worth, never what a judge was as
 root cause a confirmed entry names is part of its ruling: no judge sees the id, so giving or
 changing one asks nothing again, but like any ruling it makes another version of the list.
 So does a merge's ``names_root_cause``, by which the operator says whether the merged claim
-names the root cause of the entry it went into.
+names the root cause of the entry it went into, and so do the ``affected_cards`` of a confirmed
+entry. An entry is one root cause, and a listed defect for each card that cause affects.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from pathlib import Path
 
 from silverquillm.karn.definition import canonical, digest
 
+from .cards import faces
 from .documents import (
     CANDIDATE_HASH,
     FORMAT_VERSION,
@@ -34,6 +36,7 @@ from .documents import (
     read_document,
     refuse,
     rows,
+    sorted_unique,
     text,
     write_document,
 )
@@ -50,7 +53,7 @@ REFUTING_EVIDENCE = ("reproduction", "rule")
 CLAIM_TEXTS = ("scenario", "expected", "actual", "cause")
 #: The key each status adds to the ones every entry has; a confirmed one also has its
 #: ``root_cause``, which :func:`_check_root_causes` checks over the whole list, and a merged
-#: one its ``names_root_cause``.
+#: one its ``names_root_cause``. ``affected_cards`` may be missing until the cards are known.
 STATUS_KEY = {
     "confirmed": "in_test_results",
     "neutral": "neutral_reason",
@@ -107,6 +110,13 @@ def _ruling(value: object, where: str) -> dict:
     return ruling
 
 
+def _affected_cards(value: object, where: str) -> list[str]:
+    cards = sorted_unique(rows(value, where, text, minimum=1), where)
+    if sum(len(faces(card)) for card in cards) != len(frozenset().union(*map(faces, cards))):
+        refuse(where, "names one card twice")
+    return cards
+
+
 def _check_evidence(status: str, reason: str | None, kinds: list[str], where: str) -> None:
     if status == "false" and not set(kinds) & set(REFUTING_EVIDENCE):
         refuse(where, "a false claim needs a reproduction or a rule")
@@ -125,7 +135,7 @@ def _entry(value: object, where: str) -> dict:
         common
         | ({STATUS_KEY[status]} if status in STATUS_KEY else set())
         | ({"names_root_cause"} if status == "merged" else set()),
-        {"root_cause"},
+        {"root_cause"} | ({"affected_cards"} if status == "confirmed" else set()),
     )
     matching(entry["id"], where + ".id", ENTRY_ID)
     _claim(entry["claim"], where + ".claim")
@@ -133,6 +143,8 @@ def _entry(value: object, where: str) -> dict:
     _origin(entry["origin"], where + ".origin")
     if status == "confirmed":
         boolean(entry["in_test_results"], where + ".in_test_results")
+        if "affected_cards" in entry:
+            _affected_cards(entry["affected_cards"], where + ".affected_cards")
     elif status == "neutral":
         one_of(entry["neutral_reason"], where + ".neutral_reason", NEUTRAL_REASONS)
     elif status in TOMBSTONES:
@@ -202,6 +214,10 @@ class DefectList:
         """The entries judges are asked about, or those of one status."""
         wanted = ACTIVE if status is None else (status,)
         return [entry for entry in self.entries if entry["status"] in wanted]
+
+    def without_affected_cards(self) -> list[str]:
+        """The confirmed entries that do not say yet how many defects they are."""
+        return [e["id"] for e in self.active("confirmed") if "affected_cards" not in e]
 
     @cached_property
     def listed(self) -> dict[str, Listed]:

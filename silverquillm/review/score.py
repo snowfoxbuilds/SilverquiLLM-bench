@@ -3,6 +3,11 @@
     Net Review Score = (Defects Found + Root Causes Named - False Claims)
                        / (listed defects + root causes)
 
+A confirmed entry is one root cause and a listed defect for each card it affects. Naming the
+cause finds every one of them, since whoever fixes it fixes them all. Otherwise a review finds
+the affected cards that its Findings of the entry name, and one when they name none: it did
+find a defect, and it showed no more than one.
+
 One review has counts only. The score is a candidate's over the whole Review Set: each scored
 Review Item's counts are averaged over the candidate's reviews of it, then summed. A root
 cause may lie behind defects of several items and is one point all the same: the share of an
@@ -22,6 +27,7 @@ from pathlib import Path
 
 from silverquillm.karn.definition import DIGEST, KarnError, canonical, digest
 
+from .cards import named_among
 from .defects import NEUTRAL_REASONS, DefectList, read_item_defects
 from .items import ReviewItem, read_placed_item
 from .judging import Review, scan_reviews
@@ -49,11 +55,28 @@ def model_family(model: str | None) -> str:
 
 
 @dataclass(frozen=True)
+class FoundEntry:
+    """A confirmed entry that a review reports, and which of its defects that finds."""
+
+    id: str
+    cards: tuple[str, ...]
+    """The affected cards found; none when the review names neither one of them nor the cause."""
+    affected: int | None
+    """How many cards the entry affects; None while its list does not say."""
+
+    @property
+    def defects(self) -> int | None:
+        return None if self.affected is None else max(len(self.cards), 1)
+
+
+@dataclass(frozen=True)
 class ReviewCounts:
     """What one review came to. Every id is a distinct Defect List entry, or root cause."""
 
-    found: tuple[str, ...]
+    found: tuple[FoundEntry, ...]
     missed: tuple[str, ...]
+    listed_defects: int | None
+    """None, as are the defects found, while an entry does not say which cards it affects."""
     causes_named: tuple[str, ...]
     """The root causes, of found defects only, that the review names."""
     false: tuple[str, ...]
@@ -62,12 +85,27 @@ class ReviewCounts:
     """Pending claims no entry can be opened for, because release locked the list."""
     neutral: Mapping[str, tuple[str, ...]]
     in_test_results: tuple[str, ...]
-    """The found defects that the test results shown to the reviewer already expose."""
+    """The found entries that the test results shown to the reviewer already expose."""
+
+    @property
+    def defects_found(self) -> int | None:
+        if self.listed_defects is None:
+            return None
+        return sum(entry.defects for entry in self.found)
 
     def to_dict(self) -> dict:
         return {
-            "defects_found": list(self.found),
-            "defects_missed": list(self.missed),
+            "defects_found": self.defects_found,
+            "listed_defects": self.listed_defects,
+            "entries_found": {
+                entry.id: {
+                    "defects": entry.defects,
+                    "of": entry.affected,
+                    "cards": list(entry.cards),
+                }
+                for entry in self.found
+            },
+            "entries_missed": list(self.missed),
             "root_causes_named": list(self.causes_named),
             "false_claims": list(self.false),
             "pending_claims": list(self.pending),
@@ -77,7 +115,27 @@ class ReviewCounts:
         }
 
 
-def review_counts(resolution: Resolution, defects: DefectList) -> ReviewCounts:
+def _found_entry(entry: dict, findings: Sequence[dict], resolution: Resolution) -> FoundEntry:
+    affected = entry.get("affected_cards")
+    if affected is None:
+        return FoundEntry(entry["id"], (), None)
+    if entry["id"] in resolution.causes_named:
+        found = affected
+    else:
+        reporting = (findings[index] for index in resolution.reported[entry["id"]])
+        found = named_among(affected, (card for finding in reporting for card in finding["cards"]))
+    return FoundEntry(entry["id"], tuple(sorted(found)), len(affected))
+
+
+def _listed_defects(defects: DefectList) -> int | None:
+    if defects.without_affected_cards():
+        return None
+    return sum(len(entry["affected_cards"]) for entry in defects.active("confirmed"))
+
+
+def review_counts(
+    findings: Sequence[dict], resolution: Resolution, defects: DefectList
+) -> ReviewCounts:
     def reported(status: str) -> list[dict]:
         return [entry for entry in defects.active(status) if entry["id"] in resolution.reported]
 
@@ -86,8 +144,9 @@ def review_counts(resolution: Resolution, defects: DefectList) -> ReviewCounts:
 
     found, neutral = reported("confirmed"), reported("neutral")
     return ReviewCounts(
-        found=ids(found),
+        found=tuple(_found_entry(entry, findings, resolution) for entry in found),
         missed=ids(e for e in defects.active("confirmed") if e["id"] not in resolution.reported),
+        listed_defects=_listed_defects(defects),
         causes_named=tuple(e["root_cause"] for e in found if e["id"] in resolution.causes_named),
         false=ids(reported("false")),
         pending=ids(reported("pending")),
@@ -106,8 +165,10 @@ class _Sum:
 
     items: int = 0
     listed: int = 0
+    listed_entries: int = 0
     listed_in_test_results: int = 0
     found: Fraction = Fraction(0)
+    entries_found: Fraction = Fraction(0)
     false: Fraction = Fraction(0)
     pending: Fraction = Fraction(0)
     in_test_results: Fraction = Fraction(0)
@@ -121,9 +182,11 @@ class _Sum:
 
         confirmed = defects.active("confirmed")
         self.items += 1
-        self.listed += len(confirmed)
+        self.listed += _listed_defects(defects)
+        self.listed_entries += len(confirmed)
         self.listed_in_test_results += sum(entry["in_test_results"] for entry in confirmed)
-        self.found += mean(lambda r: len(r.found))
+        self.found += mean(lambda r: r.defects_found)
+        self.entries_found += mean(lambda r: len(r.found))
         self.false += mean(lambda r: len(r.false))
         self.pending += mean(lambda r: len(r.pending) + r.unlisted)
         self.in_test_results += mean(lambda r: len(r.in_test_results))
@@ -150,6 +213,8 @@ class _Sum:
             "items": self.items,
             "listed_defects": self.listed,
             "defects_found": float(self.found),
+            "listed_entries": self.listed_entries,
+            "entries_found": float(self.entries_found),
             "listed_root_causes": len(self.causes),
             "root_causes_named": float(self.causes_named),
             "false_claims": float(self.false),
@@ -231,6 +296,11 @@ def net_review_score(
         if set_size in (None, len(scored))
         else [f"{len(scored)} instead of {set_size}"],
         "items_without_defect_list": [item.id for item in scored if item.id not in lists],
+        "entries_without_affected_cards": [
+            f"{item.id}: {', '.join(lacking)}"
+            for item in scored
+            if item.id in lists and (lacking := lists[item.id].without_affected_cards())
+        ],
         "items_without_review": [item.id for item in scored if not by_item[item.id]],
         "items_with_several_workspaces": [
             item.id
@@ -264,7 +334,9 @@ def net_review_score(
     judged = []
     for item in scored:
         defects = lists[item.id]
-        counts = [review_counts(outcome, defects) for _, outcome in by_item[item.id]]
+        counts = [
+            review_counts(review.findings, outcome, defects) for review, outcome in by_item[item.id]
+        ]
         total.add(defects, counts)
         (own if item.implementer_family == family else other).add(defects, counts)
         judged += [(review, outcome, defects) for review, outcome in by_item[item.id]]
@@ -278,8 +350,8 @@ def net_review_score(
         "claims_never_ruled_on" if final else "pending_claims": float(total.pending),
         "neutral": {reason: float(count) for reason, count in total.neutral.items()},
         "in_test_results": {
-            "listed_defects": total.listed_in_test_results,
-            "defects_found": float(total.in_test_results),
+            "listed_entries": total.listed_in_test_results,
+            "entries_found": float(total.in_test_results),
         },
         "implementations": {
             "own_family": own.to_dict() if known else None,
@@ -435,5 +507,5 @@ def _review_row(
         **row,
         "available": True,
         "defect_list_version": defects.version,
-        **review_counts(outcome, defects).to_dict(),
+        **review_counts(review.findings, outcome, defects).to_dict(),
     }

@@ -44,7 +44,7 @@ from silverquillm.review.prompts import (
 )
 from silverquillm.review.resolution import TIERS, Incomplete, Resolution, resolve
 
-from .review_fixtures import as_review, invented_bench
+from .review_fixtures import add_card, as_review, invented_bench
 from .test_monitor import valid_record
 
 RULING = {"by": "operator", "date": "2026-12-22", "note": "Settled."}
@@ -55,7 +55,11 @@ ROOT = re.compile(r"root-of-(\w+)")
 def own(entry_id: str, status: str) -> dict:
     """The keys only an entry of *status* has."""
     if status == "confirmed":
-        return {"in_test_results": False, "root_cause": "c" + entry_id[1:]}
+        return {
+            "in_test_results": False,
+            "root_cause": "c" + entry_id[1:],
+            "affected_cards": ["Paper Golem"],
+        }
     return {"neutral_reason": "inherited"} if status == "neutral" else {}
 
 
@@ -683,7 +687,7 @@ def test_stopping_between_the_list_and_the_answers_opens_no_second_entry(
 
 
 def merge(entries: dict, entry_id: str, into: str, names_root_cause: bool = True) -> None:
-    for key in ("in_test_results", "root_cause", "neutral_reason"):
+    for key in ("in_test_results", "root_cause", "affected_cards", "neutral_reason"):
         entries[entry_id].pop(key, None)
     entries[entry_id].update(
         status="merged", into=[into], names_root_cause=names_root_cause, ruling=dict(RULING)
@@ -1054,7 +1058,9 @@ def test_a_split_asks_every_review_about_the_new_entries(repo, status):
     repo.judge(TokenJudges(first_finding=_no_more, second_finding=_no_more))
     before = {e["id"]: e for e in repo.list().entries}
     tombstone = {
-        k: v for k, v in before["d01"].items() if k not in ("in_test_results", "root_cause")
+        k: v
+        for k, v in before["d01"].items()
+        if k not in ("in_test_results", "root_cause", "affected_cards")
     }
     tombstone.pop("neutral_reason", None)
     tombstone.update(status="split", into=["d08", "d09"], ruling=dict(RULING))
@@ -1494,7 +1500,9 @@ def test_the_command_says_how_many_reviews_it_left_out_and_why(repo, monkeypatch
 
 
 def test_the_check_accepts_what_judging_writes(judged, tmp_path):
-    report = check_reviews(judged.root, invented_bench(tmp_path / "bench"))
+    bench = invented_bench(tmp_path / "bench")
+    add_card(bench, 1, "Paper Golem")
+    report = check_reviews(judged.root, bench)
     problems = [p for p in report.problems if "item.json" not in p.path]
     assert problems == []
 
@@ -1639,7 +1647,8 @@ def test_a_label_follows_a_merge_and_is_refused_after_a_split(repo):
     assert measure_accuracy(repo.root, row, "Beta")["finding_to_list"]["accuracy"] == 1
 
     def split(entries):
-        del entries["d01"]["in_test_results"], entries["d01"]["root_cause"]
+        for key in ("in_test_results", "root_cause", "affected_cards"):
+            del entries["d01"][key]
         entries["d01"].update(status="split", into=["d03", "d04"], ruling=dict(RULING))
         entries.update(d03=entry("d03", "a"), d04=entry("d04", "b"))
 

@@ -53,7 +53,7 @@ from silverquillm.review.judgments import (
 )
 from silverquillm.review.layout import Layout
 
-from .review_fixtures import as_review, invented_bench
+from .review_fixtures import add_card, as_review, invented_bench
 from .test_monitor import CANDIDATE_HASH as SOURCE
 from .test_monitor import IDENTITY, OTHER_HASH, OTHER_IDENTITY, valid_record
 
@@ -340,6 +340,39 @@ def test_every_entry_with_a_wrong_root_cause_is_named_at_once():
     )
 
 
+def test_affected_cards_change_the_list_version_and_nothing_a_judge_was_asked():
+    before = defect_list(entry("d01"), entry("d02", "false"))
+    after = defect_list(entry("d01", affected_cards=["Ink Moth", "Paper Golem"]), before.entries[1])
+    assert before.listed["d01"].digest == after.listed["d01"].digest
+    assert before.version != after.version
+    assert (before.without_affected_cards(), after.without_affected_cards()) == (["d01"], [])
+
+
+@pytest.mark.parametrize(
+    "cards",
+    [
+        None,
+        [],
+        [""],
+        [7],
+        "Paper Golem",
+        ["Paper Golem", "Ink Moth"],
+        ["Ink Moth", "Ink Moth"],
+        ["Folded Sage // Crease", "folded  sage // crease"],
+        ["Crease", "Folded Sage // Crease"],
+    ],
+)
+def test_affected_cards_are_names_in_order_each_card_once(cards):
+    with pytest.raises(ReviewFormatError, match=r"entries\[0\]\.affected_cards"):
+        defect_list(entry("d01", affected_cards=cards))
+
+
+@pytest.mark.parametrize("status", [status for status in OWN if status != "confirmed"])
+def test_only_a_confirmed_entry_affects_cards(status):
+    with pytest.raises(ReviewFormatError, match="unknown key 'affected_cards'"):
+        defect_list(entry("d01"), entry("d02", status, affected_cards=["Paper Golem"]))
+
+
 def test_replaced_entries_stay_and_lead_to_the_active_ones(tmp_path):
     defects = defect_list(
         entry("d01"),
@@ -563,6 +596,29 @@ def test_an_item_still_being_prepared_is_reported_and_no_problem(results_repo):
     result = check(results_repo)
     assert result.exit_code == 0
     assert "incomplete reviews/fra-review/items/r01/test-results.json" in result.output
+
+
+def test_confirmed_entries_without_affected_cards_are_named_and_no_problem(results_repo):
+    entries = [entry("d01"), entry("d02", "pending"), entry("d03")]
+    write_defects(Layout(results_repo).defects("r01"), defect_list(*entries))
+    result = check(results_repo)
+    assert result.exit_code == 0, result.output
+    assert (
+        "incomplete reviews/fra-review/items/r01/defects.json: "
+        "confirmed entries without affected_cards: d01, d03\n"
+    ) in result.output
+
+
+def test_an_affected_card_is_spelled_as_the_workspace_spells_it(results_repo):
+    for number, name in ((1, "Folded Sage // Crease"), (2, "Paper Golem")):
+        add_card(results_repo.parent / "bench", number, name)
+    listed = [["Folded Sage // Crease", "Paper Golem"], ["Crease", "paper golem"], ["Paper Golem"]]
+    entries = [entry(f"d0{n}", affected_cards=cards) for n, cards in enumerate(listed, 1)]
+    path = Layout(results_repo).defects("r01")
+    write_defects(path, defect_list(*entries))
+    assert [p.message for p in problems_in(results_repo) if p.path.endswith(path.name)] == [
+        "d02 affects no card of the Workspace: Crease; paper golem"
+    ]
 
 
 def test_a_repository_without_the_benchmark_is_refused(tmp_path):
