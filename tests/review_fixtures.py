@@ -35,3 +35,11 @@ def invented_bench(root: Path) -> Path:
         json.dumps({"draft_set": {"primary_set_code": "XYZ"}, "cards": ["1"]})
     )
     return root
+
+
+def add_card(bench: Path, number: int, name: str) -> None:
+    """Give the Workspace of an :func:`invented_bench` a card."""
+    cards = bench / "benchmarks" / "fra-hard-v2" / "workspace" / "cards"
+    spec = cards / "xyz" / f"xyz_{number}" / "card_spec.json"
+    spec.parent.mkdir(parents=True)
+    spec.write_text(json.dumps({"name": name}))

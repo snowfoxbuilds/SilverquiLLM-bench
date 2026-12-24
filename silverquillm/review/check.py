@@ -9,6 +9,7 @@ import tempfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import TypeVar
 
@@ -19,6 +20,7 @@ from silverquillm.karn.workspace_archive import archive_dir, materialize, read_m
 from silverquillm.results_repo import RESULTS_DIRNAME, InvalidRunRecordError
 
 from .accuracy import read_labels
+from .cards import workspace_card_names
 from .defects import DefectList, read_item_defects
 from .documents import CANDIDATE_HASH, ReviewFormatError
 from .findings import validate_review_block
@@ -50,7 +52,7 @@ class Problem:
 class CheckReport:
     problems: list[Problem] = field(default_factory=list)
     incomplete: list[Problem] = field(default_factory=list)
-    """Files a Review Item still lacks: expected while a benchmark is being prepared."""
+    """What a Review Item still lacks: expected while a benchmark is being prepared."""
     items: int = 0
     judgments: int = 0
 
@@ -212,8 +214,8 @@ class _Check:
         else:
             self.lacks(path)
 
-    def lacks(self, path: Path) -> None:
-        self.report.incomplete.append(Problem(str(path.relative_to(self.repo)), "not yet written"))
+    def lacks(self, path: Path, what: str = "not yet written") -> None:
+        self.report.incomplete.append(Problem(str(path.relative_to(self.repo)), what))
 
     def check_defects(self, item_id: str) -> None:
         path = self.layout.defects(item_id)
@@ -227,6 +229,22 @@ class _Check:
         for entry in defects.entries:
             if entry["origin"]["kind"] == "finding":
                 self.check_origin(path, item_id, entry)
+        self.check_affected_cards(path, defects)
+
+    def check_affected_cards(self, path: Path, defects: DefectList) -> None:
+        for entry in defects.active("confirmed"):
+            unknown = sorted(set(entry.get("affected_cards", ())) - self.card_names)
+            if unknown:
+                self.problem(
+                    path, f"{entry['id']} affects no card of the Workspace: {'; '.join(unknown)}"
+                )
+        lacking = defects.without_affected_cards()
+        if lacking:
+            self.lacks(path, "confirmed entries without affected_cards: " + ", ".join(lacking))
+
+    @cached_property
+    def card_names(self) -> frozenset[str]:
+        return workspace_card_names(self.bench_root, REVIEWED_BENCHMARK)
 
     def check_origin(self, path: Path, item_id: str, entry: dict) -> None:
         origin = entry["origin"]

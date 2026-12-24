@@ -21,6 +21,13 @@ The ruling on a Finding's claim that no Defect List entry covers: confirmed or r
 
 _Avoid_: "judging" (judges only match Findings with the Defect List), "triage"
 
+**Affected Card** *(analysis)*
+
+A card that a confirmed Defect List entry's Root Cause makes misbehave: a target card, or an existing card that worked before the reviewed change (grilling 2026-12-24).
+Each Affected Card of an entry is one listed defect.
+
+_Avoid_: "broken card" (a Net Card Score count), a card that only takes part in the scenario
+
 **Agent Container** *(legacy image-based candidate)*
 
 Docker image packaging a single coding agent with its CLI, entrypoint, mode (blind/tested), strategy, model selection, and prompt — the full benchmark configuration. The runner launches it with mounted volumes and API key env vars. The runner has zero knowledge of agent internals. Image name encodes the variant (e.g. `silverquillm-pi-blind:latest`).
@@ -271,7 +278,9 @@ _Avoid_: "login schedule", "slot schedule", "reservations"
 
 The hidden record of what is wrong with one Review Item: its confirmed defects, neutral entries that neither earn nor cost, false claims, and claims still pending Adjudication (grilling 2026-12-22).
 A claim first made after release never joins it and stays pending with its review.
-It alone sets how many defects there are, one per root cause in that Review Item; entries of several Review Items may share a Root Cause.
+It alone sets how many defects there are: a confirmed entry is one Root Cause, and one defect for each Affected Card (grilling 2026-12-24).
+A fault that affects no card is neutral, even when the change caused it (grilling 2026-12-24).
+Entries of several Review Items may share a Root Cause.
 
 _Avoid_: "answer key", "rubric", Known Defects (those belong to a benchmark's baseline, not to an implementation)
 
@@ -704,7 +713,7 @@ _Avoid_: "resume notice", "resume header"
 
 **Review Counts** *(analysis)*
 
-What one review came to: listed defects found and missed, root causes named, false claims, and claims still pending (grilling 2026-12-22).
+What one review came to: defects found, Defect List entries found and missed, root causes named, false claims, and claims still pending (grilling 2026-12-22).
 
 _Avoid_: "review score" (only the whole Review Set has one)
 
@@ -723,8 +732,8 @@ _Avoid_: "Card Pool", "Cohort"
 
 **Root Cause** *(analysis)*
 
-The one fault whose fix would clear a listed defect; defects of several Review Items share it when the same fault lies behind each (grilling 2026-12-23).
-A review that names it, and not only the misbehaviour it leads to, earns more than one that does not.
+The one fault whose fix would clear a confirmed Defect List entry, whichever cards it affects; entries of several Review Items share it when the same fault lies behind each (grilling 2026-12-23).
+A review that names it, and not only the misbehaviour it leads to, finds every defect of the entry and earns more than one that does not.
 
 _Avoid_: "symptom" for it, "bug" for a defect or its cause without saying which
 
