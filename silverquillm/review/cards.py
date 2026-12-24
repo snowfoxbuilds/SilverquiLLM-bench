@@ -23,9 +23,14 @@ def faces(name: str) -> frozenset[str]:
 
 
 def named_among(cards: Iterable[str], names: Iterable[str]) -> frozenset[str]:
-    """Those of *cards* that one of *names* means."""
-    said = frozenset().union(*map(faces, names))
-    return frozenset(card for card in cards if faces(card) & said)
+    """Those of *cards* that one of *names* means: a name is one face of a card or all of them,
+    so a string of several cards' names means none."""
+    said = set(map(faces, names))
+    return frozenset(
+        card
+        for card in cards
+        if faces(card) in said or any(frozenset([face]) in said for face in faces(card))
+    )
 
 
 def workspace_card_names(bench_root: Path, benchmark_id: str) -> frozenset[str]:

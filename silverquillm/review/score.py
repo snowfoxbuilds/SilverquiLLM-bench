@@ -6,7 +6,8 @@
 A confirmed entry is one root cause and a listed defect for each card it affects. Naming the
 cause finds every one of them, since whoever fixes it fixes them all. Otherwise a review finds
 the affected cards that its Findings of the entry name, and one when they name none: it did
-find a defect, and it showed no more than one.
+find a defect, and it showed no more than one. An engine regression that affects no single card
+is one defect, which any review that reports it finds.
 
 One review has counts only. The score is a candidate's over the whole Review Set: each scored
 Review Item's counts are averaged over the candidate's reviews of it, then summed. A root
@@ -28,7 +29,7 @@ from pathlib import Path
 from silverquillm.karn.definition import DIGEST, KarnError, canonical, digest
 
 from .cards import named_among
-from .defects import NEUTRAL_REASONS, DefectList, read_item_defects
+from .defects import NEUTRAL_REASONS, DefectList, defects_of, read_item_defects
 from .items import ReviewItem, read_placed_item
 from .judging import Review, scan_reviews
 from .judgments import read_judges
@@ -61,12 +62,12 @@ class FoundEntry:
     id: str
     cards: tuple[str, ...]
     """The affected cards found; none when the review names neither one of them nor the cause."""
-    affected: int | None
-    """How many cards the entry affects; None while its list does not say."""
+    listed: int | None
+    """How many defects the entry is; None while its list does not say."""
 
     @property
     def defects(self) -> int | None:
-        return None if self.affected is None else max(len(self.cards), 1)
+        return None if self.listed is None else max(len(self.cards), 1)
 
 
 @dataclass(frozen=True)
@@ -100,7 +101,7 @@ class ReviewCounts:
             "entries_found": {
                 entry.id: {
                     "defects": entry.defects,
-                    "of": entry.affected,
+                    "of": entry.listed,
                     "cards": list(entry.cards),
                 }
                 for entry in self.found
@@ -124,13 +125,13 @@ def _found_entry(entry: dict, findings: Sequence[dict], resolution: Resolution) 
     else:
         reporting = (findings[index] for index in resolution.reported[entry["id"]])
         found = named_among(affected, (card for finding in reporting for card in finding["cards"]))
-    return FoundEntry(entry["id"], tuple(sorted(found)), len(affected))
+    return FoundEntry(entry["id"], tuple(sorted(found)), defects_of(entry))
 
 
 def _listed_defects(defects: DefectList) -> int | None:
     if defects.without_affected_cards():
         return None
-    return sum(len(entry["affected_cards"]) for entry in defects.active("confirmed"))
+    return sum(map(defects_of, defects.active("confirmed")))
 
 
 def review_counts(

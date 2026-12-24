@@ -229,6 +229,39 @@ def test_an_apostrophe_may_be_typed_either_way():
     )
 
 
+@pytest.mark.parametrize(
+    ("names", "found"),
+    [
+        ([f"{MOTH} // {GOLEM} // Quill"], ()),
+        ([f"{MOTH} // {GOLEM}"], ()),
+        (["Crease // Quill"], ()),
+        ([f"{SAGE} // Quill"], ()),
+        ([MOTH, GOLEM, "Quill"], (MOTH, GOLEM, "Quill")),
+        ([SAGE], (SAGE,)),
+        ([SAGE, "Crease"], (SAGE,)),
+    ],
+)
+def test_one_name_never_means_several_cards(names, found):
+    defects = affecting(GOLEM, MOTH, SAGE, "Quill")
+    counts = review_counts(saying_cards(names), Resolution({"d01": (0,)}), defects)
+    assert (counts.found[0].cards, counts.defects_found) == (found, len(found) or 1)
+
+
+@pytest.mark.parametrize(
+    ("entries", "roots", "found", "score"),
+    [((), (), 0, 0.0), (("d01",), (), 1, 1 / 2), (("d01",), ("d01",), 1, 1.0)],
+    ids=["missed", "misbehaviour-only", "names-the-cause"],
+)
+def test_an_engine_regression_is_one_defect_whether_or_not_its_cause_is_named(
+    entries, roots, found, score
+):
+    items = {"r01": item("r01")}
+    lists = {"r01": affecting(engine_regression="Drawing never loses.")}
+    row = net_review_score(items, lists, [reported("r01", *entries, roots=roots)], "claude")
+    assert (row["listed_defects"], row["defects_found"]) == (1, found)
+    assert row["score"] == score
+
+
 def test_findings_of_one_entry_add_their_cards_and_never_count_one_twice():
     defects = affecting(GOLEM, MOTH, SAGE)
     findings = saying_cards([GOLEM], ["Quill"], [GOLEM, MOTH], [SAGE])
