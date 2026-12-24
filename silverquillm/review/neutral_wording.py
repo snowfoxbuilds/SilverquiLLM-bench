@@ -47,7 +47,8 @@ TELLING = re.compile(
 
 def check(where: str, content: bytes) -> None:
     """Refuse *content*, something a reviewer sees, when it tells what it is part of."""
-    if TELLING.search(content):
+    # An underscore joins words in a name, and would hide them from the word boundaries.
+    if TELLING.search(content.replace(b"_", b" ")):
         raise KarnError("review_tells_of_benchmark:" + where)
 
 
