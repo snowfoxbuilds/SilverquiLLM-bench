@@ -437,6 +437,15 @@ def targets_on_resolution(game: GameState, stack_obj: StackObject) -> list[Any]:
     ]
 
 
+def has_lost_its_targets(stack_obj: StackObject, targets: list[Any]) -> bool:
+    """Whether *stack_obj* has targets and *targets*, what
+    :func:`targets_on_resolution` made of them, has no legal one left, so that
+    it doesn't resolve (rule 608.2b)."""
+    return any(target is not None for target in stack_obj.targets or ()) and all(
+        target is None for target in targets
+    )
+
+
 class Stack:
     """The game stack — a LIFO structure for spells and abilities.
 
@@ -529,6 +538,7 @@ def move_spell_off_stack(
     to_zone: Zone = Zone.GRAVEYARD,
     *,
     resolving: bool = False,
+    fizzled: bool = False,
 ) -> bool:
     """Move the spell represented by *stack_obj* off the stack.
 
@@ -544,6 +554,8 @@ def move_spell_off_stack(
     * **Countering** (``resolving=False``, the default) — a counterspell effect,
       with *stack_obj* still on the stack. The default *to_zone* sends an
       ordinary countered spell to its owner's graveyard (rule 701.5a).
+    * **Not resolving** (``resolving=True, fizzled=True``) — the resolver popped
+      *stack_obj*, but every target it had is illegal (rule 608.2b).
 
     Contract:
 
@@ -591,7 +603,7 @@ def move_spell_off_stack(
 
         destination = stack_obj.departure_zone or to_zone
         # CR 715.4: a resolving Adventure is exiled instead of going anywhere else.
-        adventure = resolving and is_adventure(card)
+        adventure = resolving and not fizzled and is_adventure(card)
         if adventure:
             destination = Zone.EXILE
         if destination == Zone.GRAVEYARD and stack_obj.graveyard_departure_zone:
@@ -708,6 +720,8 @@ def copy_spell(
     def _copy_resolve(g: GameState) -> None:
         # The same check _resolve_spell applies to a normal cast.
         copied_card.chosen_targets = targets_on_resolution(g, copy_obj)
+        if has_lost_its_targets(copy_obj, copied_card.chosen_targets):
+            return
         copied_card.on_resolve(g)
         from engine.types import CardType
         if copied_card.card_types & {CardType.CREATURE, CardType.ARTIFACT,

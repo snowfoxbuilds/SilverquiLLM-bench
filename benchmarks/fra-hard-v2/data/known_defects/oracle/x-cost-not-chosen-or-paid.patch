@@ -1,8 +1,8 @@
 diff --git a/engine/casting.py b/engine/casting.py
-index af8d302..2147f9d 100644
+index 12a41a5..3c16819 100644
 --- a/engine/casting.py
 +++ b/engine/casting.py
-@@ -602,12 +602,6 @@ def _announce_x(
+@@ -603,12 +603,6 @@ def _announce_x(
      from engine.card_queries import choose_number
  
      card.x_value = 0  # type: ignore[attr-defined]

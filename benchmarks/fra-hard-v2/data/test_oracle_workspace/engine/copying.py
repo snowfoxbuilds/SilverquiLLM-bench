@@ -58,6 +58,16 @@ def _printed_object(card):
         return None
 
 
+def _unused_object(card):
+    """A new object of *card*'s class or, when that needs arguments, of its
+    nearest parent class that needs none."""
+    for parent in type(card).__mro__:
+        try:
+            return parent()
+        except TypeError:
+            continue
+
+
 def copied_object(original):
     """A new object with the copiable values of *original* and nothing it has
     been through since it was made (rule 707.2)."""
@@ -66,13 +76,12 @@ def copied_object(original):
                        for key, value in original.__dict__.items()
                        if not key.startswith(("_printed_", "_copy_")) and key not in (*CHARACTERISTICS, *OBJECT_STATE)}
     result.__dict__.update(copiable_values(original))
-    new = _printed_object(original)
-    if new is not None:
-        # A printed card's own class has its printed values; a token's has not.
-        printed = printed_class(original) is type(original)
-        for key, value in new.__dict__.items():
-            if key not in KEPT_BY_A_COPY and (printed or key not in CHARACTERISTICS):
-                result.__dict__[key] = value
+    new = _unused_object(original)
+    # A printed card's own class has its printed values; a token's has not.
+    printed = printed_class(original) is type(original) is type(new)
+    for key, value in new.__dict__.items():
+        if key not in KEPT_BY_A_COPY and (printed or key not in CHARACTERISTICS):
+            result.__dict__[key] = value
     result.object_id = GameObject._next_id
     GameObject._next_id += 1
     result._generic_counters = {}

@@ -100,8 +100,16 @@ def last_known_info(game: GameState, card: Any) -> LastKnownInformation | None:
 def damage_source(game: GameState, source: Any) -> Any:
     """*source* as the object that deals damage: *source* itself, or its
     last-known information once it has left the battlefield (rule 608.2h). A
-    card that has become a spell since is that spell."""
+    card that has become a spell since is that spell. For the ability that is
+    resolving, its own source is the object it was when the ability triggered
+    or was activated, not what the card has become since."""
     from engine.stack import object_current_zone
+
+    ability = game.resolving
+    if ability is not None and ability.source is source and not ability.is_spell and ability.activation_context is not None:
+        origin = as_it_exists(game, source, ability.activation_context.source_instance_id)
+        if origin is not None:
+            return origin
 
     info = last_known_info(game, source)
     if info is None or object_current_zone(game, source) in (Zone.BATTLEFIELD.value, Zone.STACK.value):

@@ -154,6 +154,8 @@ class GameState:
         # The snapshots of permanents that are leaving at once, by identity
         # (see engine.zones.leaving_together).
         self.leaving_together: dict[int, LastKnownInformation] = {}
+        # The stack object whose effect is running, if any.
+        self.resolving: Any = None
         # Whether a creature died this turn (morbid, rule 700.4); cleared in
         # the cleanup step.
         self.creature_died_this_turn: bool = False

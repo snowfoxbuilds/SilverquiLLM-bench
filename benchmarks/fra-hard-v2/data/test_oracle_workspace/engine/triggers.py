@@ -259,8 +259,9 @@ class TriggerManager:
             if not isinstance(event, trigger.event_type):
                 continue
             if trigger.condition is not None:
-                if not trigger.condition(game, event):
-                    continue
+                with _as_it_left(trigger.source, self._last_known(game, trigger, event)):
+                    if not trigger.condition(game, event):
+                        continue
             matching.append(trigger)
 
         if not matching:
@@ -275,19 +276,28 @@ class TriggerManager:
         # target selection, and the ActivationContext — so a source that changed
         # hands after registration triggers, orders, and resolves under its new
         # controller.
-        # A leaves-the-battlefield ability's source is already a new object
+        # The source of an ability that looks back may already be a new object
         # (rule 400.7), so its controller is read as it last existed (603.10a).
-        last_known = getattr(event, "last_known", None)
-
         def _fire_controller(trigger: TriggerRegistration) -> Any:
             if trigger.marker is not None:
                 return trigger.controller
-            if last_known is not None and last_known.card is trigger.source:
-                return last_known.controller or trigger.controller
+            left = self._last_known(game, trigger, event)
+            if left is not None:
+                return left.controller or trigger.controller
             return getattr(trigger.source, "controller", None) or trigger.controller
 
         for trigger in matching:
             self._wait(game, trigger, _fire_controller(trigger), event)
+
+    def _last_known(self, game: GameState, trigger: TriggerRegistration, event: TriggeredEvent) -> Any:
+        """The source of *trigger* as it last existed on the battlefield, if it is
+        what left in *event* or left together with it; otherwise ``None``."""
+        left = getattr(event, "last_known", None)
+        if left is not None and left.card is trigger.source:
+            return left
+        if any(source is trigger.source for source in self._held or ()):
+            return game.leaving_together.get(id(trigger.source))
+        return None
 
     def trigger_now(self, game: GameState, trigger: TriggerRegistration, controller: Player) -> None:
         """*trigger* — an ability no event registration watches, such as a
@@ -522,6 +532,20 @@ def _resolve_targeted(game: GameState, obj: StackObject, trigger: TriggerRegistr
         trigger.effect(game, targets, obj.activation_context, obj.event_state)
     else:
         trigger.effect(game, targets, obj.activation_context)
+
+
+@contextmanager
+def _as_it_left(source: Any, left: Any) -> Iterator[None]:
+    """For a condition that looks back: *source* has the controller it had as it
+    *left* the battlefield, if it did (rule 603.10a)."""
+    if left is None or not hasattr(source, "controller"):
+        yield
+        return
+    controller, source.controller = source.controller, left.controller
+    try:
+        yield
+    finally:
+        source.controller = controller
 
 
 class _Occurrence(NamedTuple):

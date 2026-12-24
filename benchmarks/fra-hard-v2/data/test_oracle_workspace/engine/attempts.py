@@ -203,7 +203,11 @@ def resolve(game: Any, obj: Any) -> None:
     context = AttemptContext(
         game, "resolution", actor=getattr(obj, "controller", None), action=obj
     )
-    _run(context, lambda: obj.on_resolve(game), (obj,))
+    outer, game.resolving = game.resolving, obj
+    try:
+        _run(context, lambda: obj.on_resolve(game), (obj,))
+    finally:
+        game.resolving = outer
 
 
 def attempt(game: Any, operation: Callable[[], Any]) -> Any:

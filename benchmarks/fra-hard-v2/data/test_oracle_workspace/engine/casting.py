@@ -35,6 +35,7 @@ from engine.faces import whole_card
 from engine.stack import (
     StackObject,
     capture_activation_context,
+    has_lost_its_targets,
     move_spell_off_stack,
     targets_on_resolution,
 )
@@ -1432,6 +1433,9 @@ def _resolve_spell(
     # are revalidated the same way (see :func:`~engine.stack.copy_spell`).
     if stack_obj.targets is not None:
         card.chosen_targets = targets_on_resolution(game, stack_obj)  # type: ignore[attr-defined]
+        if has_lost_its_targets(stack_obj, card.chosen_targets):
+            move_spell_off_stack(game, stack_obj, Zone.GRAVEYARD, resolving=True, fizzled=True)
+            return
 
     card.on_resolve(game)
 
