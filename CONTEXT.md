@@ -278,7 +278,8 @@ _Avoid_: "login schedule", "slot schedule", "reservations"
 
 The hidden record of what is wrong with one Review Item: its confirmed defects, neutral entries that neither earn nor cost, false claims, and claims still pending Adjudication (grilling 2026-12-22).
 A claim first made after release never joins it and stays pending with its review.
-It alone sets how many defects there are: a confirmed entry is one Root Cause, and one defect for each Affected Card, or one defect when the change broke an engine behavior and no single card (grilling 2026-12-24).
+It alone sets how many defects there are: a confirmed entry is one Root Cause, and one defect for each Affected Card (grilling 2026-12-24).
+A fault that affects no card is neutral, even when the change caused it (grilling 2026-12-24).
 Entries of several Review Items may share a Root Cause.
 
 _Avoid_: "answer key", "rubric", Known Defects (those belong to a benchmark's baseline, not to an implementation)

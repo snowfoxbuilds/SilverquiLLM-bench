@@ -21,7 +21,6 @@ from silverquillm.review import documents
 from silverquillm.review.check import check_reviews
 from silverquillm.review.defects import (
     defects_from_document,
-    defects_of,
     entry_digest,
     read_defects,
     write_defects,
@@ -369,34 +368,9 @@ def test_affected_cards_are_names_in_order_each_card_once(cards):
 
 
 @pytest.mark.parametrize("status", [status for status in OWN if status != "confirmed"])
-@pytest.mark.parametrize(
-    "own", [{"affected_cards": ["Paper Golem"]}, {"engine_regression": "Drawing never loses."}]
-)
-def test_only_a_confirmed_entry_affects_anything(status, own):
-    with pytest.raises(ReviewFormatError, match=f"unknown key '{next(iter(own))}'"):
-        defect_list(entry("d01"), entry("d02", status, **own))
-
-
-def test_an_engine_regression_is_a_finished_ruling_without_a_card(tmp_path):
-    ruled = entry("d01", affected_cards=[], engine_regression="Drawing never loses.")
-    defects = defect_list(ruled, entry("d02"))
-    write_defects(tmp_path / "defects.json", defects)
-    assert read_defects(tmp_path / "defects.json").without_affected_cards() == ["d02"]
-    assert [defects_of(e) for e in defects.entries] == [1, None]
-
-
-@pytest.mark.parametrize(
-    "own",
-    [
-        {"engine_regression": "Drawing never loses."},
-        {"affected_cards": ["Paper Golem"], "engine_regression": "Drawing never loses."},
-        {"affected_cards": [], "engine_regression": " "},
-        {"affected_cards": [], "engine_regression": None},
-    ],
-)
-def test_an_engine_regression_states_its_reason_beside_an_empty_list(own):
-    with pytest.raises(ReviewFormatError, match=r"entries\[0\]\.engine_regression"):
-        defect_list(entry("d01", **own))
+def test_only_a_confirmed_entry_affects_cards(status):
+    with pytest.raises(ReviewFormatError, match="unknown key 'affected_cards'"):
+        defect_list(entry("d01"), entry("d02", status, affected_cards=["Paper Golem"]))
 
 
 def test_replaced_entries_stay_and_lead_to_the_active_ones(tmp_path):
@@ -633,14 +607,6 @@ def test_confirmed_entries_without_affected_cards_are_named_and_no_problem(resul
         "incomplete reviews/fra-review/items/r01/defects.json: "
         "confirmed entries without affected_cards: d01, d03\n"
     ) in result.output
-
-
-def test_an_engine_regression_is_not_waiting_for_cards(results_repo):
-    ruled = entry("d01", affected_cards=[], engine_regression="Drawing never loses.")
-    write_defects(Layout(results_repo).defects("r01"), defect_list(ruled))
-    result = check(results_repo)
-    assert result.exit_code == 0, result.output
-    assert "affected_cards" not in result.output
 
 
 def test_an_affected_card_is_spelled_as_the_workspace_spells_it(results_repo):

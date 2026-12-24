@@ -279,8 +279,7 @@ def net_review_score_command(candidates, runs, each, bench_root, results_repo):
     The score is (defects found + root causes named - false claims) / (listed defects +
     root causes). A listed defect is one affected card of one confirmed entry: a review that
     names the entry's root cause finds all of them, and one that does not finds those its
-    findings name, or one if they name none. An entry with an `engine_regression` affects no
-    single card and is one defect. `recall` and `precision` are about defects alone;
+    findings name, or one if they name none. `recall` and `precision` are about defects alone;
     `listed_entries` and `entries_found` count the entries behind them, and
     `root_cause_recall` is the share of the root causes that were named. A root cause behind defects of several
     Review Items counts once, averaged over them, in the score and again within each of

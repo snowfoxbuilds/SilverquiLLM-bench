@@ -19,9 +19,11 @@ The benchmark measures reviewer capability only; gaps it exposes in the Audited 
 The reviewer judges the implementer's change, presented as a pull request is: the staged fra-hard-v2 baseline as one commit and the implementation as one commit on top (grilling 2026-12-22).
 The prompt names the target cards and asks one question of each: does it do what its card text and the rules say in this code, wherever the fault lies and whether or not it was there before.
 That is the boundary of the implementation benchmark too, where an engine fault a target card depends on fails the card.
-A defect counts when it makes a target card misbehave and its fix lies in a target card or the engine, or when the change broke another card or an engine behavior that worked before (grilling 2026-12-23).
+A defect counts when it makes a target card misbehave and its fix lies in a target card or the engine, or when the change broke another card that worked before (grilling 2026-12-23, 2026-12-24).
 Whether the fault is older than the change makes no difference to a target card, and neither does whether an Audited Test fails because of it: the Audited Tests miss most of what reviewers find.
 A correct report is neutral, neither rewarded nor penalised, only when it is about cards or mechanics unrelated to the implementation task, such as another card whose own code was already wrong, even when a target card is in the scenario (grilling 2026-12-23).
+An engine behavior that the change broke is neutral too when no card misbehaves because of it, such as losing the game for drawing from an empty library, since the review is about the newly implemented cards (grilling 2026-12-24).
+The prompt asks for every engine behavior the change broke, so such a report is not punished; it is not rewarded either.
 A small effect does not make a defect neutral, and neither does none: a departure from a rule counts even when no game is known to turn out differently, since nobody can show that none ever does (grilling 2026-12-23).
 
 ### What one defect is
@@ -30,7 +32,6 @@ A defect is one card that one root cause makes misbehave (grilling 2026-12-24).
 A card that fails in several situations for one cause is one defect.
 A cause that affects several implemented cards is one defect for each of them, since an implementer can make one card work without clearing the cause.
 An existing card that worked before the change and no longer does counts in the same way.
-A change can also break an engine behavior and no single card, such as losing the game for drawing from an empty library; that is one defect (grilling 2026-12-24).
 
 The hidden Defect List has one entry for each root cause, naming the cards it affects.
 Four rules decide what is an entry (grilling 2026-12-22, 2026-12-23); the reviewer's prompt states the first two, and calls "one defect" what is one entry here:
@@ -134,8 +135,8 @@ Everything private is under `reviews/fra-review/` in the Results Repo:
 - A confirmed entry gives its root cause an opaque id (`c01`), shared by the entries of other Review Items with the same cause and by none of its own (grilling 2026-12-23).
 - A confirmed entry lists in `affected_cards` the cards its root cause affects, sorted, each once and by its whole `card_spec.json` name, both faces included.
   It may be missing while the cards are still being tested: `silverquillm review check` then names the entry, and no score is derived.
-  It is empty only when the change broke an engine behavior and no single card; the entry then says in `engine_regression` which behavior, so a finished ruling is told from one that waits for its cards.
-  No other entry has either, since a neutral or pending entry earns nothing, a false one costs once whatever cards it is about, and the entry that others were merged into names the cards of them all.
+  It is never empty: a fault that affects no card is a neutral entry.
+  No other entry has it, since a neutral or pending entry earns nothing, a false one costs once whatever cards it is about, and the entry that others were merged into names the cards of them all.
 - A Defect List entry keeps its id for good: one that is merged or split stays, naming what replaced it.
 - A merged entry says in `names_root_cause` whether its claim names the root cause of the entry it went into.
 - A judge's answer is tied to an entry's claim and not to its ruling, so a ruling never needs new judging.
@@ -165,7 +166,7 @@ A single review has only Review Counts, its defects found, entries missed, root 
 
 | Count | Meaning |
 | --- | --- |
-| Listed defects | Affected cards of the confirmed entries, summed over the entries; an engine regression that affects no single card is one |
+| Listed defects | Affected cards of the confirmed entries, summed over the entries |
 | Defects Found | Distinct listed defects a review finds, as below |
 | Root Causes Named | Distinct root causes of listed defects that a review names |
 | False Claims | Distinct refuted claims a review makes; repeating one costs once |
@@ -178,7 +179,6 @@ Judges say which entries a review reports and which of their root causes it name
   A name is one face or the whole card, and case, spacing and the kind of apostrophe do not matter; one string naming several cards names none.
 - A review that reports the entry and names neither the cause nor an affected card finds one defect.
   The judges did match the entry, so counting nothing would call it missed, and it has shown no more than one card misbehaving; it earns as much as naming one affected card and never more.
-- A review that reports an engine regression that affects no single card finds its one defect, whether or not it names the cause.
 - Naming a card the entry does not affect earns and costs nothing.
 
 For example, one cause affects three cards and is the only entry.
@@ -197,7 +197,7 @@ The prompt is compared as each reviewer got it, with its own findings path fille
 There is no score, and the line says why, because a number over part of the Review Set would read as one over all of it, while:
 
 - the Results Repo does not hold exactly the ten scored Review Items, or one of them has no Defect List or no review;
-- a confirmed entry of a scored item names neither its affected cards nor an engine regression, since its number of defects is then unknown;
+- a confirmed entry of a scored item does not name its affected cards, since its number of defects is then unknown;
 - a review is not fully judged, or its stored judgments cannot be used;
 - a review's record does not name the Workspace and prompt it was given;
 - an item's reviews were given different Workspaces, or the candidate's reviews were given different prompts.

@@ -247,19 +247,17 @@ def test_one_name_never_means_several_cards(names, found):
     assert (counts.found[0].cards, counts.defects_found) == (found, len(found) or 1)
 
 
-@pytest.mark.parametrize(
-    ("entries", "roots", "found", "score"),
-    [((), (), 0, 0.0), (("d01",), (), 1, 1 / 2), (("d01",), ("d01",), 1, 1.0)],
-    ids=["missed", "misbehaviour-only", "names-the-cause"],
-)
-def test_an_engine_regression_is_one_defect_whether_or_not_its_cause_is_named(
-    entries, roots, found, score
-):
+def test_a_regression_that_affects_no_card_neither_earns_nor_costs():
+    regression = entry("d02", "b", "neutral", neutral_reason="out_of_scope")
     items = {"r01": item("r01")}
-    lists = {"r01": affecting(engine_regression="Drawing never loses.")}
-    row = net_review_score(items, lists, [reported("r01", *entries, roots=roots)], "claude")
-    assert (row["listed_defects"], row["defects_found"]) == (1, found)
-    assert row["score"] == score
+    lists = {"r01": DefectList("r01", [entry("d01", "a"), regression])}
+    silent, reporting = (
+        net_review_score(items, lists, [reported("r01", *found, roots=found)], "claude")
+        for found in (("d01",), ("d01", "d02"))
+    )
+    assert reporting["neutral"]["out_of_scope"] == 1.0
+    assert reporting == {**silent, "neutral": reporting["neutral"]}
+    assert (silent["score"], silent["precision"], silent["listed_defects"]) == (1.0, 1.0, 1)
 
 
 def test_findings_of_one_entry_add_their_cards_and_never_count_one_twice():
