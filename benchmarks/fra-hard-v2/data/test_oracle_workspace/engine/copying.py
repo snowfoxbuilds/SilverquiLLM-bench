@@ -23,6 +23,12 @@ KEPT_BY_A_COPY = ("owner", "controller", "attached_to")
 
 
 def copiable_values(card):
+    """The values a copy of *card* takes: those printed on it, or those it was
+    made with if it is no printed card, whatever effects have made of them
+    since (rule 707.2)."""
+    new = _printed_object(card) if printed_class(card) is type(card) else None
+    if new is not None:
+        return {key: getattr(new, key) for key in CHARACTERISTICS if hasattr(new, key)}
     values = {key: copy(getattr(card, key)) for key in CHARACTERISTICS if hasattr(card, key)}
     values["card_types"] = set(card._original_card_types)
     values["keywords"] = card._original_keywords
@@ -34,7 +40,14 @@ def copiable_values(card):
             values.pop("colors", None)
         else:
             values["colors"] = set(colors)
+    values.update({key: copy(value) for key, value in getattr(card, "_made_with", {}).items()})
     return values
+
+
+def note_made_with(card):
+    """Keep what an effect may write over on *card*, a permanent that is no
+    printed card, as it was made."""
+    card._made_with = {key: copy(getattr(card, key)) for key in ("name", "subtypes", "colors") if hasattr(card, key)}
 
 
 def _printed_object(card):
@@ -51,7 +64,7 @@ def copied_object(original):
     result = copy(original)
     result.__dict__ = {key: copy(value) if isinstance(value, (dict, list, set)) else value
                        for key, value in original.__dict__.items()
-                       if not key.startswith(("_printed_", "_copy_")) and key not in OBJECT_STATE}
+                       if not key.startswith(("_printed_", "_copy_")) and key not in (*CHARACTERISTICS, *OBJECT_STATE)}
     result.__dict__.update(copiable_values(original))
     new = _printed_object(original)
     if new is not None:
@@ -106,6 +119,7 @@ def become_copy(game, card, target):
     _end_copied_object(game, card)
     card.__class__ = copied_class
     card.__dict__.update(values)
+    note_made_with(card)
     for source in (new, Creature() if CardType.CREATURE in card.card_types else None):
         for key, value in (source.__dict__ if source is not None else {}).items():
             if key not in card.__dict__:

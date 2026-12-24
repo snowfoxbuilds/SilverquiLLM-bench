@@ -134,6 +134,9 @@ class TriggerRegistration:
             ``effect`` is called ``effect(game, targets, context, event_state)``.
         printed: The predefined class of the printed ability this trigger
             comes from (see ADR-017); its stack objects carry it.
+        marker: For a delayed triggered ability, an object of its own that it
+            is registered under: it does not end as *source* leaves, and it
+            stays under *controller*, whoever controls *source* (rule 603.7d).
     """
 
     event_type: type[TriggeredEvent]
@@ -144,6 +147,7 @@ class TriggerRegistration:
     targeting: Callable[..., Any] | None = None
     capture: Callable[..., Any] | None = None
     printed: type | None = None
+    marker: Any = None
 
 
 @dataclass(frozen=True)
@@ -238,7 +242,7 @@ class TriggerManager:
         if self._held is not None:
             self._held.append(source)
             return
-        self._triggers = [t for t in self._triggers if t.source is not source]
+        self._triggers = [t for t in self._triggers if (t.marker or t.source) is not source]
 
     def fire_event(self, game: GameState, event: TriggeredEvent) -> None:
         """Fire an event: every matching trigger's occurrence waits, with the
@@ -276,6 +280,8 @@ class TriggerManager:
         last_known = getattr(event, "last_known", None)
 
         def _fire_controller(trigger: TriggerRegistration) -> Any:
+            if trigger.marker is not None:
+                return trigger.controller
             if last_known is not None and last_known.card is trigger.source:
                 return last_known.controller or trigger.controller
             return getattr(trigger.source, "controller", None) or trigger.controller
@@ -450,23 +456,22 @@ def register_delayed_trigger(
     controller: Player,
     effect: Callable[..., None],
     *,
+    source: Any,
     condition: Callable[..., bool] | None = None,
-    name: str = "Delayed trigger",
     printed: type | None = None,
 ) -> None:
     """Create a delayed triggered ability (rule 603.7).
 
     It triggers only once, the next time an *event_type* event satisfies
-    *condition* (603.7b), and is controlled by *controller* (603.7d-e). It is
-    registered under a marker object of its own, so it survives the creating
-    object leaving the battlefield. *effect* follows the untargeted
+    *condition* (603.7b), and is controlled by *controller* (603.7d-e). Its
+    source is *source*, the spell or the source of the ability that creates it
+    (603.7d-e). It is registered under a marker of its own, so it survives
+    *source* leaving the battlefield. *effect* follows the untargeted
     :class:`TriggerRegistration`
     contract: ``effect(game)`` or ``effect(game, controller)``. *printed* is
     the predefined class of the printed ability that creates it.
     """
-    from engine.card import CardImpl
-
-    marker = CardImpl(name=name, owner=controller)
+    marker = object()
 
     def _once(game: GameState, event: TriggeredEvent) -> bool:
         if condition is not None and not condition(game, event):
@@ -479,9 +484,10 @@ def register_delayed_trigger(
             event_type=event_type,
             condition=_once,
             effect=effect,
-            source=marker,
+            source=source,
             controller=controller,
             printed=printed,
+            marker=marker,
         )
     )
 

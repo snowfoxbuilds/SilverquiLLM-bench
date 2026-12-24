@@ -665,7 +665,7 @@ def copy_spell(
         # (CR 707.10); only the original keeps its link to the card.
         copied_card.whole_card = None
     copied_card.controller = controller
-    copied_card.owner = getattr(original.source, "owner", controller)
+    copied_card.owner = controller  # rule 707.10
     game.created_copies.append(copied_card)
     copied_card.was_cast = False
     copied_card.is_card_copy = True

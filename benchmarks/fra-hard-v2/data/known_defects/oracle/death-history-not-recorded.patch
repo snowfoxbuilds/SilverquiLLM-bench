@@ -1,8 +1,8 @@
 diff --git a/engine/zones.py b/engine/zones.py
-index 1e275a0..da86682 100644
+index 338bdeb..72c6875 100644
 --- a/engine/zones.py
 +++ b/engine/zones.py
-@@ -412,8 +412,6 @@ def move_to_zone(
+@@ -419,8 +419,6 @@ def move_to_zone(
          )
          if dest_zone == Zone.GRAVEYARD:
              # "Dies" means put into a graveyard from the battlefield (700.4).

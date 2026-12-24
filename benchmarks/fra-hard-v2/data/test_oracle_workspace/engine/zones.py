@@ -22,10 +22,14 @@ class ZoneContainer:
     Internal list convention: index 0 is the *bottom*, index -1 is the *top*.
     This matches the intuitive model where ``add(obj, position="top")``
     appends, and ``top(n)`` returns the last *n* items.
+
+    A face of a multi-face card stands for the card only where *holds_faces*,
+    on the stack; any other zone takes the card itself (rule 715.4).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, holds_faces: bool = False) -> None:
         self._objects: list[Any] = []
+        self._holds_faces = holds_faces
 
     # ------------------------------------------------------------------
     # Mutators
@@ -39,6 +43,9 @@ class ZoneContainer:
             position: ``"top"`` (default) appends to the end of the internal
                 list; ``"bottom"`` inserts at position 0.
         """
+        if not self._holds_faces and getattr(obj, "whole_card", None) is not None:
+            face, obj = obj, obj.whole_card
+            face.whole_card = None
         if position == "top":
             self._objects.append(obj)
         elif position == "bottom":
@@ -113,7 +120,7 @@ class Zones:
     @classmethod
     def new_player(cls) -> Zones:
         """Create a fresh set of empty zones for a player."""
-        return cls({zone: ZoneContainer() for zone in Zone})
+        return cls({zone: ZoneContainer(holds_faces=zone is Zone.STACK) for zone in Zone})
 
     def __getitem__(self, zone: Zone) -> ZoneContainer:
         return self._zones[zone]

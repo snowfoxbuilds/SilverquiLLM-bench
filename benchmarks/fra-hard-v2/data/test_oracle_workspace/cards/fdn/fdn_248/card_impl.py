@@ -121,7 +121,7 @@ class ThousandYearStorm(Enchantment):
             spell = getattr(event, 'spell', None) or getattr(event, 'card', None)
             original_so: "StackObject | None" = None
             for so in game.stack._items:
-                if so.source is spell:
+                if so.is_spell and so.source is spell:
                     original_so = so
                     break
             # The copy count is the prior-cast count the casting pipeline stamped

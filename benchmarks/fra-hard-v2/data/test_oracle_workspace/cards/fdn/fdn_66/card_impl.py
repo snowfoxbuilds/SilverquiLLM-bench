@@ -93,7 +93,7 @@ class NineLivesFamiliar(Creature):
             # "at the beginning of the next end step" (rule 603.7a).
             register_delayed_trigger(
                 game, EndStepTriggeredEvent, controller, _return,
-                name='Nine-Lives Familiar return', printed=NineLivesFamiliarAbility2,
+                source=source, printed=NineLivesFamiliarAbility2,
             )
 
         controller = getattr(self, 'controller', None) or game.active_player

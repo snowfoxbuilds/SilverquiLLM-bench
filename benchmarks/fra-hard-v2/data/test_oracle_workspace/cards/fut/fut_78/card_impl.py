@@ -68,5 +68,5 @@ class SlaughterPact(Instant):
         register_delayed_trigger(
             game, BeginningOfUpkeepTriggeredEvent, controller, pay_or_lose,
             condition=lambda state, _event: state.active_player is controller,
-            name='Slaughter Pact upkeep', printed=SlaughterPactAbility2,
+            source=self, printed=SlaughterPactAbility2,
         )

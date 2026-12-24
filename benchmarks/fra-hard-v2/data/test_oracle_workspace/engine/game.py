@@ -487,6 +487,9 @@ def discard(game: GameState, player: Player, card: Any) -> None:
 
 def _place_token(game: GameState, player: Player, token: Any, grp_id: Any) -> None:
     """Place a single already-built token on *player*'s battlefield + fire hooks."""
+    from engine.copying import note_made_with
+
+    note_made_with(token)
     token.is_token = True
     token.owner = player
     token.controller = player

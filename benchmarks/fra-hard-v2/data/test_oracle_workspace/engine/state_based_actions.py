@@ -161,13 +161,17 @@ def _creatures_destroyed_by_damage(game: GameState) -> list[tuple[Player, Any]]:
     """The creatures with lethal damage marked on them.
 
     Lethal damage means ``damage_marked >= toughness`` (rule 704.5g) or the
-    creature has been dealt damage by a source with deathtouch and has any
-    damage marked on it (rule 704.5h).  Creatures with the ``indestructible``
+    creature has been dealt damage by a source with deathtouch since the last
+    check and has any damage marked on it (rule 704.5h).  Creatures with the ``indestructible``
     keyword are skipped.
     """
     to_remove: list[tuple[Player, Any]] = []
     for player in game.players:
         for obj in _battlefield(game, player).get_all():
+            # Only since the last check (rule 704.5h).
+            dealt_deathtouch_damage = getattr(obj, "dealt_deathtouch_damage", False)
+            if dealt_deathtouch_damage:
+                obj.dealt_deathtouch_damage = False
             if CardType.CREATURE not in getattr(obj, "card_types", {CardType.CREATURE}) or not hasattr(obj, "toughness") or not hasattr(obj, "damage_marked"):
                 continue
             if obj.toughness <= 0:
@@ -184,7 +188,7 @@ def _creatures_destroyed_by_damage(game: GameState) -> list[tuple[Player, Any]]:
             lethal = obj.damage_marked >= obj.toughness
             # Rule 704.5h: creature dealt damage by a deathtouch source
             deathtouch_lethal = (
-                getattr(obj, "dealt_deathtouch_damage", False)
+                dealt_deathtouch_damage
                 and obj.damage_marked > 0
             )
 

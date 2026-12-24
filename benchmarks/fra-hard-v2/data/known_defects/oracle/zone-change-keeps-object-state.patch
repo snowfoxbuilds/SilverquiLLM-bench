@@ -1,8 +1,8 @@
 diff --git a/engine/zones.py b/engine/zones.py
-index 1e275a0..bd31cbf 100644
+index 338bdeb..cfa4b4b 100644
 --- a/engine/zones.py
 +++ b/engine/zones.py
-@@ -285,13 +285,9 @@ def move_to_zone(
+@@ -292,13 +292,9 @@ def move_to_zone(
      # --- Last-known information: the object as it last existed (603.10a) ---
      lki = None
      if leaving_battlefield:
@@ -17,7 +17,7 @@ index 1e275a0..bd31cbf 100644
  
      leaving_types = set(getattr(card, 'card_types', ()))
      if leaving_battlefield:
-@@ -362,10 +358,6 @@ def move_to_zone(
+@@ -369,10 +365,6 @@ def move_to_zone(
          assert lki is not None
          is_creature = CardType.CREATURE in lki.card_types
  
@@ -28,7 +28,7 @@ index 1e275a0..bd31cbf 100644
          # An Equipment that itself leaves the battlefield detaches: clear
          # attached_to, clear its internal effect references, and run its detach
          # hook exactly once (rule 704.5q keeps it attached only while both are
-@@ -395,19 +387,13 @@ def move_to_zone(
+@@ -402,19 +394,13 @@ def move_to_zone(
                      continue
                  effect_manager.remove(effect)
                  removed_source_effects = True
@@ -49,7 +49,7 @@ index 1e275a0..bd31cbf 100644
              ),
          )
          if dest_zone == Zone.GRAVEYARD:
-@@ -417,7 +403,7 @@ def move_to_zone(
+@@ -424,7 +410,7 @@ def move_to_zone(
              died = CreatureDiesTriggeredEvent if is_creature else DiesTriggeredEvent
              game.trigger_manager.fire_event(
                  game,
