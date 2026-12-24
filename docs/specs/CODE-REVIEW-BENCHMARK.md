@@ -46,7 +46,7 @@ Each implementation under review is a Review Item.
 Ten are scored, together the Review Set (grilling 2026-12-22).
 Any other is for practice and never counted; an item's own file says which it is, whatever its id.
 An item may move between the two until the benchmark leaves Beta, and its reviews count with it if they were made with the prompt in force; those made with another are excluded first, since a score refuses a mix.
-All are completed fra-hard-v2 runs on its locked Workspace, picked by hand (grilling 2026-12-22):
+The Review Set is made of completed fra-hard-v2 runs on its locked Workspace, picked by hand (grilling 2026-12-22):
 
 - their defects are natural, never planted;
 - nine of the scored ten have defects in their target cards and, by the Audited Tests, broke no existing card, chosen for breadth of root causes rather than of failing tests;
@@ -54,6 +54,11 @@ All are completed fra-hard-v2 runs on its locked Workspace, picked by hand (gril
 - none is there for being clean: passing every Audited Test does not show that an implementation is, and False Claims count on every item;
 - implementers are split evenly between the Claude and GPT families, since a reviewer may share blind spots with its own family;
 - none leaves most target cards unimplemented.
+
+A practice item may instead be a stored change: an implementation that no recorded run holds, kept beside the item as a diff from the same locked Workspace.
+The item's own file states the digests a Run Record would, and the change is rebuilt and refused by the rules of a Workspace Archive.
+Every rebuild also refuses a change whose baseline is not the locked Workspace, since no record vouches for it.
+It is staged, reviewed and judged as any other item, but never scored, since no record traces where it came from.
 
 ### Review runs
 
@@ -113,7 +118,8 @@ Everything private is under `reviews/fra-review/` in the Results Repo:
 
 | File | What it is for |
 | --- | --- |
-| `items/<item>/item.json` | Which Workspace Archive the Review Item is, whether it is scored or for practice, and what is stripped from it |
+| `items/<item>/item.json` | Which Workspace Archive or stored change the Review Item is, whether it is scored or for practice, and what is stripped from it |
+| `items/<item>/change.patch` | The implementation, for an item that is a stored change and no run |
 | `items/<item>/test-results.json` | The frozen `pytest` results before and after its change |
 | `items/<item>/defects.json` | Its Defect List |
 | `judgments/<candidate-hash>/<run-id>.json` | The judges' answers about one review |

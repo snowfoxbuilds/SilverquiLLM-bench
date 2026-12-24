@@ -14,7 +14,7 @@ from silverquillm.karn.exclusions import exclude
 from silverquillm.karn.records import KarnIdentity, write_record
 from silverquillm.review import score as score_module
 from silverquillm.review.defects import DefectList
-from silverquillm.review.items import ReviewItem, write_item
+from silverquillm.review.items import ReviewItem, RunSource, write_item
 from silverquillm.review.judging import Review, select_reviews
 from silverquillm.review.resolution import Incomplete, Question, Resolution
 from silverquillm.review.score import (
@@ -42,7 +42,7 @@ class Record:
 
 def item(item_id: str, family: str = "claude") -> ReviewItem:
     role = "scored" if item_id[0] == "r" else "practice"
-    return ReviewItem(item_id, role, "c" * 64, "source-" + item_id, family)
+    return ReviewItem(item_id, role, RunSource("c" * 64, "source-" + item_id), family)
 
 
 def reported(

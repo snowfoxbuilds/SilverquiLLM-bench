@@ -371,6 +371,27 @@ def materialize(
         or metadata["graded"]["content_digest"] != graded_digest(record)
     ):
         raise ArchiveRefused("workspace_archive_does_not_match_record")
+    patch = directory / PATCH
+    if baseline is None:
+        return rebuild(results_repo, metadata, patch, destination)
+    staged = record.run_metadata["benchmark_input"].get("workspace_digest")
+    return rebuild(
+        results_repo, metadata, patch, destination, baseline=baseline, baseline_digest=staged
+    )
+
+
+def rebuild(
+    results_repo: Path,
+    metadata: dict,
+    patch: Path,
+    destination: Path,
+    *,
+    baseline: Path | None = None,
+    baseline_digest: str | None = None,
+) -> Path:
+    """Rebuild the final tree *metadata* describes from its shared baseline and *patch*, and
+    the baseline itself, which must have *baseline_digest*, into *baseline* when given."""
+    results_repo = Path(results_repo).absolute()
     destination = Path(destination).absolute()
     if destination.exists() or (baseline is not None and Path(baseline).exists()):
         raise ArchiveRefused("materialize_destination_exists")
@@ -379,21 +400,21 @@ def materialize(
         _rebuild(
             scratch,
             baseline_path(results_repo, metadata["baseline"]["tree"]),
-            directory / PATCH,
+            patch,
             metadata,
             destination,
         )
         if baseline is not None:
             scratch.write_tree(metadata["baseline"]["tree"], Path(baseline).absolute())
-            staged = record.run_metadata["benchmark_input"].get("workspace_digest")
-            if content_digest(baseline) != staged:
+            if content_digest(baseline) != baseline_digest:
                 raise ArchiveRefused("baseline_content_mismatch")
     return destination
 
 
 @contextlib.contextmanager
-def _lock(results_repo: Path):
-    directory = Path(results_repo) / WORKSPACES
+def locked_directory(directory: Path, refusal: str):
+    """Hold the only writer's place in *directory*, itself the lock, so no lock file ever enters
+    the results repository; :class:`ArchiveRefused` with *refusal* when it stays taken."""
     directory.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -404,11 +425,15 @@ def _lock(results_repo: Path):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise ArchiveRefused("workspace_archive_locked") from None
+                    raise ArchiveRefused(refusal) from None
                 time.sleep(0.1)
         yield
     finally:
         os.close(descriptor)
+
+
+def _lock(results_repo: Path):
+    return locked_directory(Path(results_repo) / WORKSPACES, "workspace_archive_locked")
 
 
 def archive_run(results_repo: Path, record, run_dir: Path, *, dry_run: bool = False) -> dict:
@@ -488,6 +513,41 @@ def archive_run(results_repo: Path, record, run_dir: Path, *, dry_run: bool = Fa
         "path": str(target.relative_to(results_repo)),
         "bytes": metadata["patch"]["bytes"],
     }
+
+
+def make_diff(baseline: Path, final: Path, patch: Path, bundle: Path) -> dict:
+    """Write the diff from *baseline* to *final* as the new file *patch*, readable by its owner
+    alone, and the baseline's *bundle*. Returns what :func:`rebuild` verifies."""
+    with tempfile.TemporaryDirectory(prefix="sq-diff-") as scratch_root:
+        scratch_root = Path(scratch_root)
+        writer = Scratch(scratch_root / "writer")
+        base_tree, final_tree = writer.tree(baseline), writer.tree(final)
+        writer.baseline_commit(base_tree)
+        made = writer.diff(base_tree, final_tree)
+        if len(made) > MAX_PATCH_BYTES:
+            raise ArchiveRefused("workspace_patch_too_large")
+        descriptor = os.open(patch, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(made)
+        writer.bundle(bundle)
+        metadata = {
+            "baseline": {"tree": base_tree, "content_digest": content_digest(baseline)},
+            "graded": {"tree": final_tree, "content_digest": content_digest(final)},
+            "patch": {"sha256": digest(made)},
+        }
+        # Rebuild from the very files that were written, in a fresh repository.
+        reader = Scratch(scratch_root / "reader")
+        _rebuild(reader, bundle, patch, metadata, scratch_root / "rebuilt")
+    return metadata
+
+
+def store_baseline(results_repo: Path, tree: str, bundle: Path) -> None:
+    """Add the baseline *tree* to the shared ones, if the results repository lacks it."""
+    with (
+        tempfile.TemporaryDirectory(prefix="sq-baseline-") as scratch_root,
+        _lock(results_repo),
+    ):
+        _write_baseline(Path(results_repo).absolute(), tree, bundle, Path(scratch_root))
 
 
 def _write_baseline(results_repo: Path, tree: str, bundle: Path, scratch_root: Path) -> None:

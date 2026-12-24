@@ -30,15 +30,16 @@ from silverquillm.karn.benchmark import (
     selected_directories,
 )
 from silverquillm.karn.definition import KarnError, canonical, digest, inside
-from silverquillm.karn.records import KarnRunRecord, read_record
+from silverquillm.karn.records import read_record
 from silverquillm.karn.workspace_archive import Scratch, materialize
 from silverquillm.results_repo import RESULTS_DIRNAME, InvalidRunRecordError
 
 from .findings import FINDINGS_FILE
-from .items import ReviewItem, read_item, read_test_results
+from .items import ReviewItem, StoredChange, read_item, read_test_results
 from .layout import BENCHMARK_ID, Layout
 from .neutral_wording import check, reword
 from .results_page import render_test_results
+from .stored_change import locked_workspace, rebuild_stored
 
 IMPLEMENTATION = "implementation"
 TEST_RESULTS_PAGE = "test-results/results.md"
@@ -114,7 +115,8 @@ class Change:
     """A Review Item's two trees, the second without the item's omitted paths."""
 
     item: ReviewItem
-    record: KarnRunRecord
+    python: str | None
+    """The Python the implementation was made on; None for a run from before that was recorded."""
     before: Path
     after: Path
 
@@ -131,22 +133,35 @@ def _omit(before: Path, after: Path, omitted: tuple[str, ...]) -> None:
 def rebuilt_change(
     benchmark: ReviewBenchmark, results_repo: Path, item_id: str
 ) -> Iterator[Change]:
-    """The item's trees as a reviewer sees them, verified against the archive and the record."""
+    """The item's trees as a reviewer sees them, verified against what the item's source states."""
     repo = Path(results_repo).absolute()
     item = read_item(Layout(repo).item(item_id))
     if item.id != item_id:
         raise KarnError("review_item_names_another:" + item_id)
-    try:
-        record = read_record(repo / RESULTS_DIRNAME / item.candidate_hash / item.run_id)
-    except InvalidRunRecordError:
-        raise KarnError("review_item_record_unavailable:" + item_id) from None
-    if record.benchmark != benchmark.reviewed.id:
-        raise KarnError("review_item_is_of_another_benchmark:" + item_id)
     with tempfile.TemporaryDirectory(prefix="sq-review-") as root:
         before, after = Path(root) / "before", Path(root) / "after"
-        materialize(repo, record, after, baseline=before)
+        if isinstance(item.source, StoredChange):
+            rebuild_stored(repo, item, locked_workspace(benchmark.reviewed), after, before)
+            python = item.source.python
+        else:
+            python = _rebuild_run(benchmark, repo, item, before, after)
         _omit(before, after, item.omitted_paths)
-        yield Change(item, record, before, after)
+        yield Change(item, python, before, after)
+
+
+def _rebuild_run(
+    benchmark: ReviewBenchmark, repo: Path, item: ReviewItem, before: Path, after: Path
+) -> str | None:
+    """Rebuild the item's run into the two directories; the Python it was graded on."""
+    source = item.source
+    try:
+        record = read_record(repo / RESULTS_DIRNAME / source.candidate_hash / source.run_id)
+    except InvalidRunRecordError:
+        raise KarnError("review_item_record_unavailable:" + item.id) from None
+    if record.benchmark != benchmark.reviewed.id:
+        raise KarnError("review_item_is_of_another_benchmark:" + item.id)
+    materialize(repo, record, after, baseline=before)
+    return (record.run_metadata.get("grading_isolation") or {}).get("candidate_python")
 
 
 def _commit(change: Change, repository: Path) -> tuple[str, str]:

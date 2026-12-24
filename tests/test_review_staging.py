@@ -6,6 +6,7 @@ Every implementation here is invented (ADR-027).
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -24,7 +25,7 @@ from silverquillm.karn.execution import run_benchmark
 from silverquillm.karn.grader import GraderError, NodeOutcome, SuiteOutcome
 from silverquillm.karn.workspace_archive import ArchiveRefused, content_digest
 from silverquillm.net_card_score import benchmark_scoring_data, benchmark_scoring_targets
-from silverquillm.review import staging
+from silverquillm.review import staging, stored_change
 from silverquillm.review.documents import MAX_TEXT
 from silverquillm.review.findings import (
     MAX_CARDS,
@@ -35,6 +36,7 @@ from silverquillm.review.findings import (
 from silverquillm.review.items import (
     PytestResults,
     ReviewItem,
+    RunSource,
     read_test_results,
     write_item,
     write_test_results,
@@ -45,8 +47,10 @@ from silverquillm.review.results_page import render_test_results
 from silverquillm.review.staging import (
     findings_path,
     load_review_benchmark,
+    rebuilt_change,
     stage_review,
 )
+from silverquillm.review.stored_change import store_change
 from silverquillm.review.suites import Reproduction, freeze_test_results, reproduce
 
 from .retained_runs import building, clone_tree
@@ -113,8 +117,8 @@ def staged(template, tmp_path):
 
     def item(omitted=("tasks/plan.md",), item_id="r01"):
         layout = Layout(tmp_path / "records")
-        source = record.candidate.hash, record.run_id
-        write_item(layout.item(item_id), ReviewItem(item_id, "scored", *source, "gpt", omitted))
+        source = RunSource(record.candidate.hash, record.run_id)
+        write_item(layout.item(item_id), ReviewItem(item_id, "scored", source, "gpt", omitted))
         return item_id
 
     item()
@@ -161,6 +165,216 @@ def test_the_change_is_one_commit_on_the_code_it_started_from(staged):
     ).stdout
     assert blob == b"one\r\ntwo\r\n" == (code / "cards/fdn/fdn_1/windows.txt").read_bytes()
     assert git(code, "show", "HEAD~1:engine/old.py") == "value = 0\n"
+
+
+@pytest.fixture
+def stored(staged, template, tmp_path):
+    """The implementation of ``r01`` with nothing omitted, and the same one stored as ``p01``."""
+    staged.item(omitted=())
+    final = tmp_path / "final"
+    with rebuilt_change(staged.bench, staged.repo, "r01") as change:
+        python = change.python
+        shutil.copytree(change.after, final)
+    layout = Layout(staged.repo)
+    version = python or "3.13.0"
+    roots = ["--bench-root", str(staged.bench_root), "--results-repo", str(staged.repo)]
+
+    def store(item_id="p01", python=version, final=final):
+        arguments = ["store-change", item_id, str(final), "--python", python]
+        return CliRunner().invoke(main, ["review", *arguments, *roots])
+
+    assert store().exit_code == 0
+    shutil.copyfile(layout.test_results("r01"), layout.test_results("p01"))
+    return SimpleNamespace(layout=layout, final=final, store=store)
+
+
+def test_a_stored_change_is_staged_as_the_run_with_the_same_code(staged, stored, tmp_path):
+    prompt, run = staged.stage()
+    stage = tmp_path / "stored"
+    same_prompt, facts = stage_review(staged.bench, staged.repo, "p01", stage, FINDINGS)
+    assert same_prompt == prompt
+    assert facts == {**run, "review_item": "p01"}
+    assert git(stage / "implementation", "log", "-p", "--format=raw") == git(
+        staged.path / "implementation", "log", "-p", "--format=raw"
+    )
+
+
+def files(directory: Path) -> dict:
+    return {
+        str(path.relative_to(directory)): (path.stat().st_mode, path.read_bytes())
+        for path in sorted(directory.rglob("*"))
+        if path.is_file()
+    }
+
+
+@pytest.mark.parametrize("item_id", ["r01", "p01"])
+def test_an_existing_item_is_left_alone(staged, stored, item_id):
+    before = files(stored.layout.items)
+    (stored.final / "engine/card.py").write_text("value = 2\n")
+    again = stored.store(item_id)
+    assert again.exit_code == 1 and f"review_item_exists:{item_id}" in again.output
+    assert files(stored.layout.items) == before
+
+
+def test_an_empty_directory_is_not_taken_for_a_free_id(staged, stored):
+    stored.layout.item_dir("p02").mkdir()
+    assert "review_item_exists:p02" in stored.store("p02").output
+    assert list(stored.layout.item_dir("p02").iterdir()) == []
+
+
+def test_of_two_stores_at_once_one_wins_whole_and_the_other_is_refused(
+    staged, stored, tmp_path, monkeypatch
+):
+    both = threading.Barrier(2, timeout=60)
+    make = stored_change.make_diff
+
+    def make_together(*arguments):
+        made = make(*arguments)
+        both.wait()  # Each is past the early check before either publishes.
+        return made
+
+    monkeypatch.setattr(stored_change, "make_diff", make_together)
+
+    def store(number):
+        final = tmp_path / f"final-{number}"
+        shutil.copytree(stored.final, final)
+        (final / "engine/card.py").write_text(f"value = {number}\n")
+        try:
+            store_change(staged.bench.reviewed, staged.repo, "p02", final, "3.13.0")
+        except KarnError as error:
+            return str(error)
+        return number
+
+    with ThreadPoolExecutor(2) as pool:
+        ends = list(pool.map(store, (2, 3)))
+    assert ends.count("review_item_exists:p02") == 1
+    winner = next(end for end in ends if isinstance(end, int))
+    assert sorted(p.name for p in stored.layout.items.iterdir()) == ["p01", "p02", "r01"]
+    with rebuilt_change(staged.bench, staged.repo, "p02") as change:
+        assert (change.after / "engine/card.py").read_text() == f"value = {winner}\n"
+
+
+def test_a_failed_store_leaves_nothing_and_can_be_retried(staged, stored, monkeypatch):
+    def broken(*_):
+        raise OSError("no space")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(stored_change, "write_item", broken)
+        with pytest.raises(OSError, match="no space"):
+            store_change(staged.bench.reviewed, staged.repo, "p02", stored.final, "3.13.0")
+    assert sorted(p.name for p in stored.layout.items.iterdir()) == ["p01", "r01"]
+    assert "source.python" in stored.store("p02", "3.13").output
+    assert sorted(p.name for p in stored.layout.items.iterdir()) == ["p01", "r01"]
+    assert stored.store("p02").exit_code == 0
+    with rebuilt_change(staged.bench, staged.repo, "p02") as change:
+        assert content_digest(change.after) == content_digest(stored.final)
+
+
+def test_an_unfinished_store_is_outside_what_is_read_as_items(staged, stored, monkeypatch):
+    seen = []
+
+    def killed(*_):
+        seen.append(sorted(p.name for p in stored.layout.root.rglob("*") if p.is_dir()))
+        raise SystemExit
+
+    monkeypatch.setattr(stored_change, "write_item", killed)
+    with pytest.raises(SystemExit):
+        store_change(staged.bench.reviewed, staged.repo, "p02", stored.final, "3.13.0")
+    assert seen == [["items", "p01", "r01"]]
+    assert [p.name for p in stored.layout.building.iterdir()] == ["fra-review"]
+
+
+def _link(final: Path) -> None:
+    (final / "engine/linked.py").symlink_to("card.py")
+
+
+@pytest.mark.parametrize(
+    ("spoil", "refusal"),
+    [
+        (_link, "review_implementation_not_storable:engine/linked.py:symlink_excluded"),
+        (lambda final: shutil.rmtree(final / "engine"), "review_implementation_is_no_workspace"),
+    ],
+)
+def test_a_workspace_that_would_lose_something_is_not_stored(staged, stored, spoil, refusal):
+    spoil(stored.final)
+    assert refusal in stored.store("p02").output
+    assert not stored.layout.item_dir("p02").exists()
+
+
+def test_a_workspace_named_by_a_link_is_stored_whole(staged, stored, tmp_path):
+    (stored.final / "engine/card.py").chmod(0o755)
+    (tmp_path / "link").symlink_to(stored.final)
+    assert stored.store("p02", final=tmp_path / "link").exit_code == 0
+    with rebuilt_change(staged.bench, staged.repo, "p02") as change:
+        assert content_digest(change.after) == content_digest(stored.final)
+        assert (change.after / "engine/card.py").stat().st_mode & 0o111
+
+
+def test_a_workspace_nobody_changed_is_not_stored(staged, stored, tmp_path):
+    with rebuilt_change(staged.bench, staged.repo, "p01") as change:
+        shutil.copytree(change.before, tmp_path / "unchanged")
+    refused = stored.store("p02", final=tmp_path / "unchanged")
+    assert "review_item_changes_nothing:p02" in refused.output
+    assert sorted(p.name for p in stored.layout.items.iterdir()) == ["p01", "r01"]
+
+
+def test_a_stored_change_is_readable_by_its_owner_alone(staged, stored):
+    before = os.umask(0o022)
+    try:
+        assert stored.store("p02").exit_code == 0
+    finally:
+        os.umask(before)
+    modes = {p.name: p.stat().st_mode & 0o777 for p in stored.layout.item_dir("p02").iterdir()}
+    assert modes == {"item.json": 0o600, "change.patch": 0o600}
+    assert stored.layout.item_dir("p02").stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize(
+    "differ", [lambda path: path.write_text("value = 7\n"), lambda path: path.chmod(0o755)]
+)
+def test_a_stored_change_from_another_workspace_is_neither_staged_nor_frozen(
+    staged, stored, tmp_path, differ
+):
+    """The item agrees with itself; only the locked Workspace tells that its baseline is wrong."""
+    shutil.copytree(staged.bench_root, tmp_path / "bench", symlinks=True)
+    old = tmp_path / "bench/benchmarks/example/workspace/engine/old.py"
+    differ(old)
+    other = load_review_benchmark(tmp_path / "bench")
+    store_change(other.reviewed, staged.repo, "p02", stored.final, "3.13.0")
+    with rebuilt_change(other, staged.repo, "p02") as change:
+        rebuilt = change.before / "engine/old.py"
+        assert rebuilt.read_text() == old.read_text()
+        assert rebuilt.stat().st_mode & 0o111 == old.stat().st_mode & 0o111
+
+    refusal = "review_item_not_from_the_locked_workspace:p02"
+    results = stored.layout.test_results("p02")
+    with pytest.raises(KarnError, match=refusal):
+        freeze_test_results(staged.bench, staged.repo, "p02", lambda python: Grader())
+    assert not results.exists()
+    shutil.copyfile(stored.layout.test_results("r01"), results)
+    with pytest.raises(KarnError, match=refusal):
+        stage_review(staged.bench, staged.repo, "p02", tmp_path / "stored", FINDINGS)
+    assert not (tmp_path / "stored").exists()
+
+
+def test_a_stored_change_that_does_not_match_its_item_is_not_staged(staged, stored, tmp_path):
+    stored.layout.change("p01").write_bytes(b"")
+    with pytest.raises(ArchiveRefused, match="workspace_patch_digest_mismatch"):
+        stage_review(staged.bench, staged.repo, "p01", tmp_path / "stored", FINDINGS)
+    assert not (tmp_path / "stored").exists()
+
+
+def test_a_stored_change_runs_its_tests_on_the_python_it_names(staged, stored):
+    path = stored.layout.item("p01")
+    document = json.loads(path.read_text())
+    document["source"]["python"] = "3.14.4"
+    path.write_text(json.dumps(document))
+    stored.layout.test_results("p01").unlink()
+    asked = []
+    freeze_test_results(
+        staged.bench, staged.repo, "p01", lambda python: asked.append(python) or Grader()
+    )
+    assert asked == ["3.14.4"]
 
 
 def test_nothing_in_the_repository_names_the_author_or_the_archive(staged):
@@ -372,13 +586,13 @@ def test_the_frozen_results_come_from_the_trees_a_reviewer_sees_and_are_written_
     path = Layout(staged.repo).test_results("r01")
     path.unlink()
     grader = Grader()
-    freeze_test_results(staged.bench, staged.repo, "r01", lambda record: grader)
+    freeze_test_results(staged.bench, staged.repo, "r01", lambda python: grader)
     assert grader.seen == [(False, False), (True, False)], "before, then after, without the notes"
     written = read_test_results(path)
     assert written.before["summary"]["passed"] == 1 and written.after["summary"]["failed"] == 1
     assert written.after["tests"][0]["message"] == "wrong"
     with pytest.raises(KarnError, match="review_test_results_exist:r01"):
-        freeze_test_results(staged.bench, staged.repo, "r01", lambda record: grader)
+        freeze_test_results(staged.bench, staged.repo, "r01", lambda python: grader)
     assert read_test_results(path) == written
 
 
@@ -391,7 +605,7 @@ def test_of_two_freezes_at_once_one_wins_and_the_other_is_refused(staged):
         grader = Grader()
         grader.image_id = "sha256:" + image * 64
 
-        def choose(record):
+        def choose(python):
             both.wait()  # Each is past the early check before either writes.
             return grader
 
@@ -426,9 +640,9 @@ def test_a_failed_freeze_writes_nothing_and_can_be_retried(staged):
             raise GraderError("tests_incomplete:timeout")
 
     with pytest.raises(GraderError):
-        freeze_test_results(staged.bench, staged.repo, "r01", lambda record: Broken())
+        freeze_test_results(staged.bench, staged.repo, "r01", lambda python: Broken())
     assert [p.name for p in path.parent.iterdir()] == ["item.json"]
-    freeze_test_results(staged.bench, staged.repo, "r01", lambda record: Grader())
+    freeze_test_results(staged.bench, staged.repo, "r01", lambda python: Grader())
     assert path.is_file()
 
 
@@ -440,7 +654,7 @@ def oracle(staged):
 
 
 def test_a_reproduction_shows_every_test_on_all_three_trees(staged, oracle, tmp_path):
-    shown = reproduce(staged.bench, staged.repo, "r01", tmp_path / "t.py", lambda record: Grader())
+    shown = reproduce(staged.bench, staged.repo, "r01", tmp_path / "t.py", lambda python: Grader())
     assert shown.lines() == [
         "t.py::test_a: implementation fail, baseline pass, oracle pass",
         "  implementation: wrong",
@@ -450,7 +664,7 @@ def test_a_reproduction_shows_every_test_on_all_three_trees(staged, oracle, tmp_
 @pytest.mark.parametrize("reason", ["tests_incomplete:timeout", "timeout"])
 def test_a_tree_that_hangs_is_unfinished_and_never_a_failure(staged, oracle, tmp_path, reason):
     grader = Grader({"after": reason})
-    shown = reproduce(staged.bench, staged.repo, "r01", tmp_path / "t.py", lambda record: grader)
+    shown = reproduce(staged.bench, staged.repo, "r01", tmp_path / "t.py", lambda python: grader)
     assert shown.unfinished == {"implementation": "timeout"}
     assert shown.lines()[0].startswith("implementation: did not finish (timeout)")
     assert "implementation did not finish, baseline pass" in shown.lines()[1]
@@ -459,7 +673,7 @@ def test_a_tree_that_hangs_is_unfinished_and_never_a_failure(staged, oracle, tmp
 def test_a_grader_that_failed_is_no_reproduction(staged, oracle, tmp_path):
     grader = Grader({"before": "exit_1"})
     with pytest.raises(GraderError, match="exit_1"):
-        reproduce(staged.bench, staged.repo, "r01", tmp_path / "t.py", lambda record: grader)
+        reproduce(staged.bench, staged.repo, "r01", tmp_path / "t.py", lambda python: grader)
 
 
 def test_a_test_missing_on_one_tree_is_shown_as_not_run():

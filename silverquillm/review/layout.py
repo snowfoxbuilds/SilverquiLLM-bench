@@ -18,6 +18,7 @@ ITEM_ID = re.compile(r"[rp][0-9]{2}")
 ROLES = ("scored", "practice")
 
 ITEM = "item.json"
+CHANGE = "change.patch"
 TEST_RESULTS = "test-results.json"
 DEFECTS = "defects.json"
 JUDGES = "judges.json"
@@ -49,6 +50,12 @@ class Layout:
         return self.root / "items"
 
     @property
+    def building(self) -> Path:
+        """Where an item is put together before it moves among the others: on their filesystem,
+        but outside what is read or checked, so an unfinished one is never taken for an item."""
+        return self.root.parent
+
+    @property
     def judgments(self) -> Path:
         return self.root / "judgments"
 
@@ -66,6 +73,10 @@ class Layout:
 
     def item(self, item_id: str) -> Path:
         return self.item_dir(item_id) / ITEM
+
+    def change(self, item_id: str) -> Path:
+        """The diff of an item whose source is a stored change."""
+        return self.item_dir(item_id) / CHANGE
 
     def test_results(self, item_id: str) -> Path:
         return self.item_dir(item_id) / TEST_RESULTS
