@@ -1,4 +1,4 @@
-"""Review Counts and the Net Review Score, on invented reviews."""
+"""Review Counts and Review F1, on invented reviews."""
 
 from __future__ import annotations
 
@@ -20,8 +20,8 @@ from silverquillm.review.resolution import Incomplete, Question, Resolution
 from silverquillm.review.score import (
     judge_health,
     model_family,
-    net_review_score,
     review_counts,
+    review_f1,
     score_reviews,
 )
 
@@ -91,23 +91,29 @@ def test_a_hand_worked_score():
         # Practice: never counted.
         reported("p01", "d01"),
     ]
-    row = net_review_score(items, lists, reviews, "claude")
+    row = review_f1(items, lists, reviews, "claude")
     assert row["available"] is True
     assert (row["defects_found"], row["false_claims"], row["listed_defects"]) == (2.0, 1.0, 3)
     # c01 is (1 + 0) / 2 and c02 is 1/2.
     assert (row["root_causes_named"], row["listed_root_causes"]) == (1.0, 2)
-    assert row["score"] == pytest.approx((2 + 1 - 1) / (3 + 2))
-    assert row["recall"] == pytest.approx(2 / 3)
-    assert row["precision"] == pytest.approx(2 / 3)
+    assert row["recall"] == pytest.approx((2 + 1) / (3 + 2))
+    assert row["precision"] == pytest.approx(2 / (2 + 1))
+    assert row["review_f1"] == pytest.approx(2 / (5 / 3 + 3 / 2))
+    assert row["review_f0_5"] == pytest.approx(5 / (5 / 3 + 4 * 3 / 2))
+    assert row["neutral_share"] == pytest.approx(0.5 / (2 + 1 + 0.5))
+    assert row["defect_recall"] == pytest.approx(2 / 3)
     assert row["root_cause_recall"] == 0.5
     assert row["neutral"] == {"inherited": 0.5, "out_of_scope": 0.0}
     assert row["in_test_results"] == {"listed_entries": 1, "entries_found": 0.5}
     assert (row["items"], row["reviews"], row["uneven_repeats"]) == (3, 6, False)
     assert (row["pending_claims"], row["provisional"]) == (0.0, False)
-    # Own family: r01, (1.5 + 1.5 - 0.5) / (2 + 2). The other: r02 and r03, (0.5 - 0.5) / 2.
+    # Own family: r01, recall (1.5 + 1.5) / (2 + 2) and precision 1.5 / 2. The other: r02 and
+    # r03, recall 0.5 / 2 and precision 0.5 / 1.
     own, other = (row["implementations"][name] for name in ("own_family", "other_family"))
-    assert (own["score"], own["listed_defects"], own["listed_root_causes"]) == (0.625, 2, 2)
-    assert (other["score"], other["items"], other["listed_root_causes"]) == (0.0, 2, 1)
+    assert (own["review_f1"], own["listed_defects"], own["listed_root_causes"]) == (0.75, 2, 2)
+    assert (other["recall"], other["precision"]) == (0.25, 0.5)
+    assert (other["items"], other["listed_root_causes"]) == (2, 1)
+    assert other["review_f1"] == pytest.approx(1 / 3)
 
 
 @pytest.mark.parametrize(
@@ -116,20 +122,20 @@ def test_a_hand_worked_score():
         ({"r01": (), "r02": (), "r03": ()}, (), 0.0, None),
         ({"r01": ("d01", "d02"), "r02": ("d01",), "r03": ()}, ("d01", "d02"), 1.0, 1.0),
         # Every misbehaviour and no root cause.
-        ({"r01": ("d01", "d02"), "r02": ("d01",), "r03": ()}, (), 3 / 5, 1.0),
-        # Worse than silence: nothing found, and every known false claim made.
-        ({"r01": ("d03",), "r02": (), "r03": ("d01",)}, (), -2 / 5, 0.0),
+        ({"r01": ("d01", "d02"), "r02": ("d01",), "r03": ()}, (), 3 / 4, 1.0),
+        # Nothing found, and every known false claim made: no worse than silence.
+        ({"r01": ("d03",), "r02": (), "r03": ("d01",)}, (), 0.0, 0.0),
     ],
-    ids=["silent", "perfect", "symptoms-only", "worse-than-silence"],
+    ids=["silent", "perfect", "symptoms-only", "only-false"],
 )
-def test_the_scale_has_silence_at_0_perfection_at_1_and_no_floor(each, roots, score, precision):
+def test_the_scale_has_0_without_a_right_claim_and_perfection_at_1(each, roots, score, precision):
     items, lists = example()
     reviews = [
         reported(item_id, *entries, roots=[e for e in entries if e in roots])
         for item_id, entries in each.items()
     ]
-    row = net_review_score(items, lists, reviews, "gpt")
-    assert row["score"] == pytest.approx(score)
+    row = review_f1(items, lists, reviews, "gpt")
+    assert row["review_f1"] == pytest.approx(score)
     assert row["precision"] == precision
 
 
@@ -143,17 +149,17 @@ def sharing(*item_ids: str):
 
 
 @pytest.mark.parametrize("repeats", [(1, 1), (5, 5), (4, 1), (1, 3)])
-@pytest.mark.parametrize(("naming", "score"), [(("r01", "r02"), 1.0), (("r01",), 5 / 6)])
-def test_the_specs_two_worked_results(naming, score, repeats):
+@pytest.mark.parametrize(("naming", "recall"), [(("r01", "r02"), 1.0), (("r01",), 5 / 6)])
+def test_the_specs_two_worked_results(naming, recall, repeats):
     items, lists = sharing("r01", "r02")
     reviews = [
         reported(item_id, "d01", roots=("d01",) if item_id in naming else ())
         for item_id, count in zip(("r01", "r02"), repeats, strict=True)
         for _ in range(count)
     ]
-    row = net_review_score(items, lists, reviews, "claude")
+    row = review_f1(items, lists, reviews, "claude")
     assert (row["listed_defects"], row["listed_root_causes"]) == (2, 1)
-    assert row["score"] == pytest.approx(score)
+    assert row["recall"] == pytest.approx(recall)
 
 
 def test_a_root_cause_is_averaged_over_items_whatever_their_repeats():
@@ -161,16 +167,16 @@ def test_a_root_cause_is_averaged_over_items_whatever_their_repeats():
     named, unnamed = {"roots": ("d01",)}, {}
     ways = {"r01": [named, unnamed, unnamed], "r02": [named], "r03": [named, unnamed]}
     reviews = [reported(i, "d01", **way) for i, each in ways.items() for way in each]
-    row = net_review_score(items, lists, reviews, "claude")
+    row = review_f1(items, lists, reviews, "claude")
     # Shares 1/3, 1 and 1/2, so 11/18; pooled over the six reviews it would be 1/2.
     assert row["root_causes_named"] == pytest.approx(11 / 18)
     assert row["root_cause_recall"] == pytest.approx(11 / 18)
-    assert row["score"] == pytest.approx((3 + 11 / 18) / 4)
+    assert row["recall"] == pytest.approx((3 + 11 / 18) / 4)
     # Within each family the cause is averaged over that family's items alone.
     own, other = (row["implementations"][name] for name in ("own_family", "other_family"))
     assert own["root_causes_named"] == pytest.approx((1 / 3 + 1 / 2) / 2)
-    assert own["score"] == pytest.approx((2 + 5 / 12) / 3)
-    assert (other["root_causes_named"], other["listed_root_causes"], other["score"]) == (
+    assert own["recall"] == pytest.approx((2 + 5 / 12) / 3)
+    assert (other["root_causes_named"], other["listed_root_causes"], other["recall"]) == (
         1.0,
         1,
         1.0,
@@ -191,24 +197,34 @@ def saying_cards(*each) -> list[dict]:
 
 
 @pytest.mark.parametrize(
-    ("cards", "roots", "found", "score"),
+    ("cards", "roots", "found", "recall", "score"),
     [
-        ((MOTH,), ("d01",), 3, 1.0),
-        ((GOLEM, MOTH, SAGE), (), 3, 3 / 4),
-        ((GOLEM, MOTH, "Quill"), (), 2, 2 / 4),
-        ((GOLEM,), (), 1, 1 / 4),
-        (("Quill",), (), 1, 1 / 4),
+        ((MOTH,), ("d01",), 3, 1.0, 1.0),
+        ((GOLEM, MOTH, SAGE), (), 3, 3 / 4, 6 / 7),
+        ((GOLEM, MOTH, "Quill"), (), 2, 2 / 4, 2 / 3),
+        ((GOLEM,), (), 1, 1 / 4, 2 / 5),
+        (("Quill",), (), 1, 1 / 4, 2 / 5),
     ],
     ids=["names-the-cause", "names-every-card", "names-two", "names-one", "names-another-card"],
 )
-def test_the_specs_example_of_one_cause_affecting_three_cards(cards, roots, found, score):
+def test_the_specs_example_of_one_cause_affecting_three_cards(cards, roots, found, recall, score):
     items, lists = {"r01": item("r01")}, {"r01": affecting(GOLEM, MOTH, SAGE)}
     review = reported("r01", "d01", cards=cards, roots=roots)
-    row = net_review_score(items, lists, [review], "claude")
+    row = review_f1(items, lists, [review], "claude")
     assert (row["listed_defects"], row["defects_found"]) == (3, found)
     assert (row["listed_entries"], row["entries_found"], row["listed_root_causes"]) == (1, 1.0, 1)
-    assert row["recall"] == pytest.approx(found / 3)
-    assert row["score"] == pytest.approx(score)
+    assert row["defect_recall"] == pytest.approx(found / 3)
+    assert (row["recall"], row["precision"]) == (pytest.approx(recall), 1.0)
+    assert row["review_f1"] == pytest.approx(score)
+
+
+def test_a_false_claim_weighs_as_much_as_a_right_one_about_many_cards():
+    entries = [*affecting(GOLEM, MOTH, SAGE).entries, entry("d02", "b", "false")]
+    items, lists = {"r01": item("r01")}, {"r01": DefectList("r01", entries)}
+    row = review_f1(items, lists, [reported("r01", "d01", "d02", roots=("d01",))], "claude")
+    assert (row["recall"], row["precision"]) == (1.0, 0.5)
+    assert row["review_f1"] == pytest.approx(2 / 3)
+    assert row["review_f0_5"] == pytest.approx(5 / 9)
 
 
 @pytest.mark.parametrize(
@@ -247,17 +263,26 @@ def test_one_name_never_means_several_cards(names, found):
     assert (counts.found[0].cards, counts.defects_found) == (found, len(found) or 1)
 
 
+def apart_from_neutral(row: dict) -> dict:
+    return {
+        name: apart_from_neutral(value) if isinstance(value, dict) else value
+        for name, value in row.items()
+        if name not in ("neutral", "neutral_share")
+    }
+
+
 def test_a_regression_that_affects_no_card_neither_earns_nor_costs():
     regression = entry("d02", "b", "neutral", neutral_reason="out_of_scope")
     items = {"r01": item("r01")}
     lists = {"r01": DefectList("r01", [entry("d01", "a"), regression])}
     silent, reporting = (
-        net_review_score(items, lists, [reported("r01", *found, roots=found)], "claude")
+        review_f1(items, lists, [reported("r01", *found, roots=found)], "claude")
         for found in (("d01",), ("d01", "d02"))
     )
     assert reporting["neutral"]["out_of_scope"] == 1.0
-    assert reporting == {**silent, "neutral": reporting["neutral"]}
-    assert (silent["score"], silent["precision"], silent["listed_defects"]) == (1.0, 1.0, 1)
+    assert (silent["neutral_share"], reporting["neutral_share"]) == (0.0, 0.5)
+    assert apart_from_neutral(reporting) == apart_from_neutral(silent)
+    assert (silent["review_f1"], silent["precision"], silent["listed_defects"]) == (1.0, 1.0, 1)
 
 
 def test_findings_of_one_entry_add_their_cards_and_never_count_one_twice():
@@ -285,7 +310,7 @@ def test_only_affected_cards_of_confirmed_entries_count():
 def test_defects_found_are_averaged_over_reviews_and_not_pooled():
     items, lists = {"r01": item("r01")}, {"r01": affecting(GOLEM, MOTH, SAGE)}
     reviews = [reported("r01", "d01", cards=(card,)) for card in (GOLEM, MOTH)]
-    assert net_review_score(items, lists, reviews, "claude")["defects_found"] == 1.0
+    assert review_f1(items, lists, reviews, "claude")["defects_found"] == 1.0
 
 
 def test_no_score_is_derived_while_an_entry_does_not_say_which_cards_it_affects():
@@ -295,7 +320,7 @@ def test_no_score_is_derived_while_an_entry_does_not_say_which_cards_it_affects(
         del lists[item_id].entries[0]["affected_cards"]
     reviews = [reported("r01", "d01"), reported("r02"), reported("r03")]
     reason = "entries_without_affected_cards"
-    row = net_review_score(items, lists, reviews, "claude")
+    row = review_f1(items, lists, reviews, "claude")
     assert row == {"available": False, "reason": reason, "problems": {reason: ["r01: d01"]}}
 
 
@@ -320,9 +345,9 @@ def test_only_the_cause_of_a_confirmed_defect_earns_anything():
         reported("r02", "d02", "d03", roots=("d02", "d03")),
         reported("r03", "d01", roots=("d01",)),
     ]
-    row = net_review_score(items, lists, unearned, "claude")
+    row = review_f1(items, lists, unearned, "claude")
     assert (row["root_causes_named"], row["listed_root_causes"]) == (0.0, 2)
-    assert row["score"] == pytest.approx(-2 / 5)
+    assert (row["review_f1"], row["recall"], row["precision"]) == (0.0, 0.0, 0.0)
 
 
 def test_practice_items_leave_their_root_causes_out():
@@ -330,15 +355,15 @@ def test_practice_items_leave_their_root_causes_out():
     lists["p01"] = DefectList("p01", [entry("d01", "a"), entry("d02", "b", root_cause="c09")])
     scored = [reported("r01", "d01"), reported("r02"), reported("r03")]
     practice = reported("p01", "d01", "d02", roots=("d01", "d02"))
-    row = net_review_score(items, lists, [*scored, practice], "claude")
+    row = review_f1(items, lists, [*scored, practice], "claude")
     assert (row["root_causes_named"], row["listed_root_causes"]) == (0.0, 2)
-    assert row["score"] == pytest.approx(1 / 5)
+    assert row["recall"] == pytest.approx(1 / 5)
 
 
 def test_uneven_repeats_are_averaged_per_item_and_flagged():
     items, lists = example()
     reviews = [reported("r01", "d01")] * 4 + [reported("r02", "d01"), reported("r03")]
-    row = net_review_score(items, lists, reviews, "claude")
+    row = review_f1(items, lists, reviews, "claude")
     assert row["defects_found"] == 2.0
     assert row["uneven_repeats"] is True
     assert row["reviews_per_item"] == {"r01": 4, "r02": 1, "r03": 1}
@@ -347,7 +372,7 @@ def test_uneven_repeats_are_averaged_per_item_and_flagged():
 def test_an_unknown_family_is_said_and_never_guessed():
     items, lists = example()
     reviews = [reported(item_id) for item_id in ("r01", "r02", "r03")]
-    row = net_review_score(items, lists, reviews, "unknown")
+    row = review_f1(items, lists, reviews, "unknown")
     assert row["implementations"] == {"own_family": None, "other_family": None}
     assert [model_family(m) for m in ("claude-x-1", "gpt-9-y", "openai/gpt-9", "llama-3", None)] == [
         "claude", "gpt", "gpt", "unknown", "unknown",
@@ -362,11 +387,11 @@ def test_a_pending_or_unlisted_claim_makes_the_score_provisional():
         reported("r02", "d01", "d02"),
         reported("r03"),
     ]
-    row = net_review_score(items, lists, reviews, "claude")
+    row = review_f1(items, lists, reviews, "claude")
     assert (row["pending_claims"], row["provisional"], row["final"]) == (3.0, True, False)
-    assert row["score"] == pytest.approx(1 / 5)
+    assert row["recall"] == pytest.approx(1 / 5)
     # The same reviews once the lists are locked: the score stands, and says what it leaves out.
-    final = net_review_score(items, lists, reviews, "claude", final=True)
+    final = review_f1(items, lists, reviews, "claude", final=True)
     changed = {"final": True, "provisional": False, "claims_never_ruled_on": 3.0}
     assert final == {**{k: v for k, v in row.items() if k != "pending_claims"}, **changed}
 
@@ -398,7 +423,7 @@ def test_a_score_that_would_be_partial_is_unavailable(reason, reviews, change, n
     items, lists = example()
     if change:
         change(lists)
-    row = net_review_score(items, lists, list(reviews.values()), "claude")
+    row = review_f1(items, lists, list(reviews.values()), "claude")
     assert row == {"available": False, "reason": reason, "problems": {reason: names}}
 
 
@@ -410,7 +435,7 @@ def test_reviews_of_an_item_staged_differently_are_never_combined():
         reported("r02"),
         reported("r03"),
     ]
-    row = net_review_score(items, lists, reviews, "claude")
+    row = review_f1(items, lists, reviews, "claude")
     reason = "items_with_several_workspaces"
     assert (row["reason"], row["problems"]) == (reason, {reason: ["r01"]})
 
@@ -418,18 +443,18 @@ def test_reviews_of_an_item_staged_differently_are_never_combined():
 def test_a_prompt_changed_between_two_items_leaves_no_score():
     items, lists = example()
     reviews = [reported("r01"), reported("r02", prompt="q"), reported("r03")]
-    row = net_review_score(items, lists, reviews, "claude")
+    row = review_f1(items, lists, reviews, "claude")
     assert (row["reason"], row["problems"]) == (
         "several_prompts",
         {"several_prompts": sorted([sha("p"), sha("q")])},
     )
     # A practice review made while the prompt was still being tuned does not count.
     reviews = [reported(i) for i in ("r01", "r02", "r03")] + [reported("p01", prompt="q")]
-    assert net_review_score(items, lists, reviews, "claude")["available"] is True
+    assert review_f1(items, lists, reviews, "claude")["available"] is True
 
 
 def test_nothing_to_score_is_unavailable():
-    assert net_review_score({"p01": item("p01")}, {}, [], "gpt")["reason"] == "no_scored_items"
+    assert review_f1({"p01": item("p01")}, {}, [], "gpt")["reason"] == "no_scored_items"
 
 
 # Review Counts
@@ -552,7 +577,7 @@ class ScoredRepo(Repo):
 
     def score(self, *arguments):
         done = CliRunner().invoke(main, [
-            "net-review-score", "--results-repo", str(self.root),
+            "review", "score", "--results-repo", str(self.root),
             "--bench-root", str(self.root / "bench"), *arguments,
         ])  # fmt: skip
         assert done.exit_code == 0, done.output
@@ -595,14 +620,15 @@ def test_the_command_scores_each_candidate_at_each_budget_apart(repo):
     assert set(rows) == {(first, 600), (second, 600), (first, 1200)}
     one, two = rows[first, 600], rows[second, 600]
     # One listed defect, found with its root cause, and one false claim on the clean item.
-    assert (one["score"], one["recall"], one["precision"], one["reviews"]) == (0.5, 1.0, 0.5, 2)
+    assert (one["recall"], one["precision"], one["reviews"]) == (1.0, 0.5, 2)
+    assert one["review_f1"] == pytest.approx(2 / 3)
     assert (one["root_causes_named"], one["listed_root_causes"]) == (1.0, 1)
     assert (one["family"], one["model"]) == ("claude", "claude-tester-1")
-    assert one["implementations"]["own_family"]["score"] == 1.0
+    assert one["implementations"]["own_family"]["review_f1"] == 1.0
     # The other family's item lists no defect, so it has counts and no score of its own.
-    assert one["implementations"]["other_family"]["score"] is None
+    assert one["implementations"]["other_family"]["review_f1"] is None
     assert one["implementations"]["other_family"]["false_claims"] == 1.0
-    assert (two["score"], two["precision"], two["family"]) == (0.0, None, "gpt")
+    assert (two["review_f1"], two["precision"], two["family"]) == (0.0, None, "gpt")
     assert one["comparable"] == two["comparable"]
     assert rows[first, 1200]["problems"] == {"items_without_review": ["r02"]}
 
@@ -629,7 +655,11 @@ def test_a_ruling_changes_the_score_and_what_it_compares_with_but_needs_no_judgi
     repo.record("one-r02", "r02")
     repo.judge()
     pending = repo.score()[0]
-    assert (pending["score"], pending["pending_claims"], pending["provisional"]) == (1.0, 1.0, True)
+    assert (pending["review_f1"], pending["pending_claims"], pending["provisional"]) == (
+        1.0,
+        1.0,
+        True,
+    )
 
     def confirm(entries):
         entries["d02"] = entry("d02", "x", in_test_results=False) | {
@@ -638,7 +668,7 @@ def test_a_ruling_changes_the_score_and_what_it_compares_with_but_needs_no_judgi
 
     repo.edit(confirm)
     ruled = repo.score()[0]
-    assert (ruled["score"], ruled["listed_defects"], ruled["provisional"]) == (1.0, 2, False)
+    assert (ruled["review_f1"], ruled["listed_defects"], ruled["provisional"]) == (1.0, 2, False)
     assert ruled["comparable"] != pending["comparable"]
 
 
@@ -655,7 +685,7 @@ def test_a_released_claim_without_an_entry_leaves_a_final_score_that_counts_it(r
     assert len(repo.list().entries) == 1
     for _ in range(2):
         row = repo.score()[0]
-        assert (row["score"], row["listed_defects"]) == (1.0, 1)
+        assert (row["review_f1"], row["listed_defects"]) == (1.0, 1)
         assert standing(row) == {"final": True, "provisional": False, "claims_never_ruled_on": 1.0}
     # Reopened, the claim can have its entry and be ruled on.
     repo.tier("Benchmarking")
@@ -680,7 +710,7 @@ def test_release_ends_a_provisional_score_and_changes_no_other_figure(repo, clai
     assert standing(rows["Released"]) == {
         "final": True, "provisional": False, "claims_never_ruled_on": unruled,
     }  # fmt: skip
-    assert len({(row["score"], row["listed_defects"], row["false_claims"]) for row in rows.values()}) == 1  # fmt: skip
+    assert len({(row["review_f1"], row["listed_defects"], row["false_claims"]) for row in rows.values()}) == 1  # fmt: skip
 
 
 def test_an_unknown_tier_is_refused_even_with_nothing_to_score(repo):
@@ -697,7 +727,7 @@ def test_affected_cards_change_the_score_and_need_no_judging(repo):
     assert repo.score()[0]["reason"] == "entries_without_affected_cards"
     repo.edit(lambda e: e["d01"].update(affected_cards=["Ink Moth", "Paper Golem"]))
     after = repo.score()[0]
-    assert (before["score"], after["score"]) == (1 / 2, 1 / 3)
+    assert (before["recall"], after["recall"]) == (1 / 2, pytest.approx(1 / 3))
     assert before["comparable"] != after["comparable"]
 
 
@@ -711,7 +741,7 @@ def test_merging_two_entries_counts_their_defect_once(repo):
     assert repo.score()[0]["reason"] == "reviews_not_fully_judged"
     repo.judge()
     row = repo.score()[0]
-    assert (row["listed_defects"], row["defects_found"], row["score"]) == (1, 1.0, 1.0)
+    assert (row["listed_defects"], row["defects_found"], row["review_f1"]) == (1, 1.0, 1.0)
 
 
 def test_a_claim_merged_into_a_confirmed_defect_is_found_once(repo):
@@ -725,23 +755,23 @@ def test_a_claim_merged_into_a_confirmed_defect_is_found_once(repo):
     repo.edit(lambda e: merge(e, "d02", "d01"))
     repo.judge()
     row = repo.score()[0]
-    assert (row["listed_defects"], row["defects_found"], row["score"]) == (1, 1.0, 1.0)
+    assert (row["listed_defects"], row["defects_found"], row["review_f1"]) == (1, 1.0, 1.0)
     assert (row["pending_claims"], row["provisional"]) == (0.0, False)
     # The entry stands for the review's own claim, so no judge could differ on it.
     assert row["judging"]["defect_to_findings"]["compared"] == 0
 
 
-@pytest.mark.parametrize(("names", "score"), [(True, 1.0), (False, 0.5)])
-def test_a_merged_claim_earns_the_root_cause_only_when_the_merge_says_so(repo, names, score):
+@pytest.mark.parametrize(("names", "recall"), [(True, 1.0), (False, 0.5)])
+def test_a_merged_claim_earns_the_root_cause_only_when_the_merge_says_so(repo, names, recall):
     repo.record("one-r01", "r01", finding("new"))
     repo.record("one-r02", "r02")
     repo.judge()
-    assert repo.score()[0]["score"] == 0.0
+    assert repo.score()[0]["review_f1"] == 0.0
     repo.edit(lambda e: merge(e, "d02", "d01", names_root_cause=names))
     repo.judge()
     row = repo.score()[0]
     assert (row["defects_found"], row["root_causes_named"]) == (1.0, float(names))
-    assert (row["listed_defects"], row["listed_root_causes"], row["score"]) == (1, 1, score)
+    assert (row["listed_defects"], row["listed_root_causes"], row["recall"]) == (1, 1, recall)
 
 
 def test_runs_left_out_are_named_with_the_reason(repo):
@@ -756,7 +786,7 @@ def test_runs_left_out_are_named_with_the_reason(repo):
     repo.layout.defects("r09").unlink()
     repo.layout.item_dir("r09").rmdir()
     row = repo.score()[0]
-    assert row["score"] == 1.0
+    assert row["review_f1"] == 1.0
     assert row["left_out"] == {
         "excluded:pilot": ["pilot"],
         "execution_interrupted": ["cut"],
@@ -785,7 +815,7 @@ def test_a_selection_that_matches_nothing_is_refused(repo):
 
 
 def test_a_score_needs_exactly_the_ten_scored_items(whole):
-    assert (whole.score()[0]["score"], whole.score()[0]["items"]) == (1.0, 10)
+    assert (whole.score()[0]["review_f1"], whole.score()[0]["items"]) == (1.0, 10)
     write_item(whole.layout.item("p02"), item("p02"))
     assert whole.score()[0]["available"] is True
 
@@ -837,13 +867,13 @@ def test_a_lost_manifest_stops_a_selection_that_includes_it(whole, damage):
     repeat = whole.record("again-r01", "r01")
     whole.judge()
     before = whole.score()
-    assert before[0]["score"] == 0.5
+    assert before[0]["recall"] == 0.5
     restore = spoil(whole.root / "results" / repeat / "again-r01" / "manifest.json", damage)
     with pytest.raises(KarnError, match="manifest_unreadable:.*again-r01/manifest.json"):
         score_reviews(whole.root, "Beta")
     with pytest.raises(KarnError, match="manifest_unreadable"):
         whole.judge()
-    assert score_reviews(whole.root, "Beta", runs=["one-"])[0]["score"] == 1.0
+    assert score_reviews(whole.root, "Beta", runs=["one-"])[0]["review_f1"] == 1.0
     restore()
     assert whole.score() == before
 
@@ -894,7 +924,7 @@ def test_judgments_naming_a_finding_the_review_lacks_cost_only_that_candidate(re
             "one-r01: unusable judgments: names a finding the review does not have"
         ]
     }
-    assert rows[other]["score"] == 1.0
+    assert rows[other]["review_f1"] == 1.0
     path.write_text(content)
     assert repo.score() == before
 

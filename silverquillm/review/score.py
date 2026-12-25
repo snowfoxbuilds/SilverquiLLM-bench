@@ -1,7 +1,10 @@
-"""Review Counts and the Net Review Score, derived when read and never stored.
+"""Review Counts and Review F1, derived when read and never stored.
 
-    Net Review Score = (Defects Found + Root Causes Named - False Claims)
-                       / (listed defects + root causes)
+    recall    = (Defects Found + Root Causes Named) / (listed defects + root causes)
+    precision = Right Claims / (Right Claims + False Claims)
+
+Review F1 is their harmonic mean. A Right Claim is a confirmed entry a review reports, one
+whatever the number of its cards, so that it weighs as much as a False Claim.
 
 A confirmed entry is one root cause and a listed defect for each card it affects. Naming the
 cause finds every one of them, since whoever fixes it fixes them all. Otherwise a review finds
@@ -36,7 +39,7 @@ from .layout import Layout
 from .prompts import judging_version
 from .resolution import Incomplete, Resolution, lists_locked, resolve
 
-#: The scored Review Items a Net Review Score is over (CODE-REVIEW-BENCHMARK.md).
+#: The scored Review Items a Review F1 is over (CODE-REVIEW-BENCHMARK.md).
 REVIEW_SET_SIZE = 10
 #: What a run was given, as its record's ``benchmark_input`` names it.
 WORKSPACE, PROMPT = "workspace_digest", "prompt_digest"
@@ -200,16 +203,30 @@ class _Sum:
         return sum((sum(shares) / len(shares) for shares in self.causes.values()), Fraction(0))
 
     @property
-    def score(self) -> float | None:
-        if not self.listed:
+    def recall(self) -> Fraction | None:
+        return _share(self.found + self.causes_named, self.listed + len(self.causes))
+
+    @property
+    def precision(self) -> Fraction | None:
+        return _share(self.entries_found, self.entries_found + self.false)
+
+    def f_score(self, precision_weight: int = 1) -> Fraction | None:
+        """The weighted harmonic mean of recall and precision; None when nothing is listed."""
+        if self.recall is None:
             return None
-        earned = self.found + self.causes_named - self.false
-        return float(earned / (self.listed + len(self.causes)))
+        if not self.entries_found:
+            return Fraction(0)
+        weights = 1 + precision_weight
+        return weights / (precision_weight / self.precision + 1 / self.recall)
 
     def to_dict(self) -> dict:
-        claimed = self.found + self.false
+        neutral = sum(self.neutral.values(), Fraction(0))
         return {
-            "score": self.score,
+            "review_f1": _number(self.f_score()),
+            "review_f0_5": _number(self.f_score(precision_weight=4)),
+            "recall": _number(self.recall),
+            "precision": _number(self.precision),
+            "neutral_share": _number(_share(neutral, self.entries_found + self.false + neutral)),
             "items": self.items,
             "listed_defects": self.listed,
             "defects_found": float(self.found),
@@ -218,12 +235,17 @@ class _Sum:
             "listed_root_causes": len(self.causes),
             "root_causes_named": float(self.causes_named),
             "false_claims": float(self.false),
-            "recall": float(self.found / self.listed) if self.listed else None,
-            "precision": float(self.found / claimed) if claimed else None,
-            "root_cause_recall": float(self.causes_named / len(self.causes))
-            if self.causes
-            else None,
+            "defect_recall": _number(_share(self.found, self.listed)),
+            "root_cause_recall": _number(_share(self.causes_named, len(self.causes))),
         }
+
+
+def _share(part: Fraction, whole: Fraction | int) -> Fraction | None:
+    return Fraction(part) / whole if whole else None
+
+
+def _number(value: Fraction | None) -> float | None:
+    return None if value is None else float(value)
 
 
 def _rate(part: int, whole: int) -> float | None:
@@ -267,7 +289,7 @@ def judge_health(judged: Iterable[tuple[Review, Resolution, DefectList]]) -> dic
     }
 
 
-def net_review_score(
+def review_f1(
     items: Mapping[str, ReviewItem],
     lists: Mapping[str, DefectList],
     reviews: Sequence[tuple[Review, Resolution | Incomplete | None]],
@@ -460,7 +482,7 @@ def score_reviews(
             {
                 "kind": "score",
                 **about,
-                **net_review_score(
+                **review_f1(
                     items, lists, group, about.get("family", UNKNOWN_FAMILY), REVIEW_SET_SIZE, final
                 ),
                 "comparable": {

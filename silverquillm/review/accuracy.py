@@ -1,11 +1,10 @@
-"""How often the judges are right where they agree, against Findings labelled by hand.
+"""How often the judges are right where they agree, against labelled Findings.
 
 ``labels.json`` names, for each labelled Finding, every Defect List entry it reports, those
 its own claims became included, those of them whose root cause it names, and whether it also
 claims something no entry covers. A label that names an entry since merged stands for the one
 it was merged into, and for that one's root cause only when the merge says that they are the
-same. After a split only a person can say which part the Finding reports, so the label is
-refused.
+same. After a split no code can say which part the Finding reports, so the label is refused.
 
 The two judges are measured by what they answered themselves, each on the list it was shown,
 never by what the decider made of it.

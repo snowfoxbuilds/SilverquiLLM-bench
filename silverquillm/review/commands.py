@@ -297,7 +297,7 @@ def judge_command(
         raise click.exceptions.Exit(1)
 
 
-@click.command("net-review-score")
+@review.command("score")
 @click.option(
     "--candidate",
     "candidates",
@@ -313,22 +313,27 @@ def judge_command(
 )
 @BENCH_ROOT_OPTION
 @RESULTS_REPO_OPTION
-def net_review_score_command(candidates, runs, each, bench_root, results_repo):
-    """Print each candidate's Net Review Score over the Review Set, one JSON line each.
+def score_command(candidates, runs, each, bench_root, results_repo):
+    """Print each candidate's Review F1 over the Review Set, one JSON line each.
 
     One line covers one candidate at one execution budget. The score is derived from the Run
     Records, the judges' answers and the current Defect Lists, never stored; a line without
     one says why. A Review Item or Defect List that cannot be read, or a selected run
     without a readable record, stops the command and is named.
 
-    The score is (defects found + root causes named - false claims) / (listed defects +
-    root causes). A listed defect is one affected card of one confirmed entry: a review that
-    names the entry's root cause finds all of them, and one that does not finds those its
-    findings name, or one if they name none. `recall` and `precision` are about defects alone;
-    `listed_entries` and `entries_found` count the entries behind them, and
-    `root_cause_recall` is the share of the root causes that were named. A root cause behind defects of several
-    Review Items counts once, averaged over them, in the score and again within each of
-    `own_family` and `other_family`, so theirs need not add up to the whole.
+    `review_f1` is the headline, the harmonic mean of `recall` and `precision`; `review_f0_5`
+    is the same with more weight on precision. Recall is (defects found + root causes named) /
+    (listed defects + root causes). A listed defect is one affected card of one confirmed
+    entry: a review that names the entry's root cause finds all of them, and one that does not
+    finds those its findings name, or one if they name none. Precision is `entries_found` /
+    (`entries_found` + `false_claims`), so it counts a claim once, whatever the number of
+    cards. `neutral_share` is the share of neutral claims among all that were ruled on; they
+    are in neither recall nor precision.
+
+    `defect_recall` and `root_cause_recall` are the two parts of recall, each on its own. A root cause
+    behind defects of several Review Items counts once, averaged over them, in the score and
+    again within each of `own_family` and `other_family`, so theirs need not add up to the
+    whole.
 
     `provisional` is true while a claim still waits for a ruling; `pending_claims` counts them.
     On a Released benchmark no claim can be ruled on any more, so `final` is true, the score
@@ -359,7 +364,7 @@ def net_review_score_command(candidates, runs, each, bench_root, results_repo):
 @BENCH_ROOT_OPTION
 @RESULTS_REPO_OPTION
 def judge_accuracy_command(bench_root, results_repo):
-    """Compare the judges with the hand-labelled Findings in labels.json, as JSON.
+    """Compare the judges with the labelled Findings in labels.json, as JSON.
 
     Accuracy counts only the answers on which the first two judges agree, in each direction.
     Findings in which both state a separate claim are counted as uncompared, and in no accuracy.

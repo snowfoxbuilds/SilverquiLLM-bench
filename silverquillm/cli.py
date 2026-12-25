@@ -1624,11 +1624,9 @@ from silverquillm.karn.commands import COMMANDS as _KARN_COMMANDS
 for _command in _KARN_COMMANDS:
     main.add_command(_command)
 
-from silverquillm.review.commands import net_review_score_command as _net_review_score
 from silverquillm.review.commands import review as _review
 
 main.add_command(_review)
-main.add_command(_net_review_score)
 
 from silverquillm.tools.cli import COMMANDS as _TOOL_COMMANDS
 
