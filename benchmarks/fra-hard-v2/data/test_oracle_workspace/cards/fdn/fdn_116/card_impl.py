@@ -77,5 +77,5 @@ class AnthemOfChampions(Enchantment):
         self._effect_ref = game.effect_manager.add(effect)
 
     def register_replacement_effects(self, game: GameState) -> None:
-        if self._effect_ref is None:
+        if self._effect_ref not in game.effect_manager:
             self._register_effect(game)

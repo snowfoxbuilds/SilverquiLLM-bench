@@ -140,6 +140,7 @@ class WitnessProtection(Aura):
         creature.name = "Legitimate Businessperson"
         creature.card_types = {CardType.CREATURE}
         creature.subtypes = {"Citizen"}
+        creature.all_creature_types = False
 
     def _apply_color_change(self, creature: Any) -> None:
         """Layer 5: Override colors to green and white."""

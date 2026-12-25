@@ -673,6 +673,11 @@ def _usable_mana_abilities(game: GameState, player: Player) -> list[tuple[Any, i
     return usable
 
 
+def may_make_mana(game: GameState, player: Player) -> bool:
+    """Whether *player* could activate a mana ability now."""
+    return bool(_usable_mana_abilities(game, player))
+
+
 def _types_made(ability: Any) -> set[ManaType]:
     """The types of mana the printed *ability* can add."""
     added = getattr(ability.printed, "text", "").rpartition("Add ")[2]
@@ -769,6 +774,15 @@ def pay_mana(game: GameState, player: Player, cost: ManaCost, source: Any) -> bo
         return False
     player.mana_pool.pay(_choose_generic_mana(game, player, cost, source))
     return True
+
+
+def _pay_mana_cost(game: GameState, player: Player, cost: ManaCost, card: Any, *, asked_for: bool) -> bool:
+    """Pay the mana part of the total cost of casting *card*. A total cost that
+    asks for no mana gives no chance to activate mana abilities (rule 601.2g);
+    *asked_for* says whether it does even when *cost* is empty, as {0} is."""
+    if asked_for or cost.cmc:
+        return pay_mana(game, player, cost, card)
+    return player.mana_pool.pay(cost)
 
 
 def grant_cast_permission(game, player, card, *, from_zone=Zone.EXILE,
@@ -921,11 +935,13 @@ def _cast_spell(
             raise CastingError(
                 f"Cannot flashback {card.name!r} — owned by another player"
             )
+    from engine.priority import holds_graveyard_cast_grant
+
     hand = player.zones[from_zone]
     permission = None
     if mode is CastMode.NORMAL and (
         not hand.contains(whole) or from_zone != Zone.HAND
-    ) and not getattr(whole, "_castable_from_graveyard", False):
+    ) and not holds_graveyard_cast_grant(game, player, whole):
         permission = cast_permission(game, player, whole)
         if permission is not None:
             hand = _holding_zone(game, whole, permission['zone']) or hand
@@ -1081,23 +1097,20 @@ def _cast_spell(
     chosen_cost = _choose_cost(game, player, card, payable, [printed for _, printed in flashback]) if payable else None
     if (
         chosen_cost is None
-        or player.life < life_amount
-        or not pay_mana(game, player, chosen_cost, card)
+        or 0 < life_amount > player.life  # 0 life can always be paid (rule 119.4b)
+        or not _pay_mana_cost(game, player, chosen_cost, card, asked_for=not pay_life)
     ):
         # Rollback: move card from stack zone back to hand
         stack_zone.remove(card)
         hand.add(whole)
         raise CastingError(f"Cannot cast {card.name!r} — insufficient mana")
-    if pay_life:
-        from engine.game import lose_life
-        lose_life(game, player, life_amount)
 
     # Store colors of mana spent on the card for mechanics like Converge
     # that care about the colors used to cast the spell.
     card.colors_spent = list(player.mana_pool.last_payment_colors)  # type: ignore[attr-defined]
 
-    # 6b. The rest of the total cost — sacrifices, discards (rule 601.2h).
-    additional_costs.pay_nonmana(game, player, card, chosen_additional)
+    # 6b. The rest of the total cost — life, sacrifices, discards (rule 601.2h).
+    additional_costs.pay_nonmana(game, player, card, chosen_additional, life=life_amount)
 
     # 7. Call on_cast hook
     card.was_cast = True

@@ -524,6 +524,10 @@ def _place_token(game: GameState, player: Player, token: Any, grp_id: Any) -> No
     if hasattr(token, "register_replacement_effects"):
         token.register_replacement_effects(game)
 
+    # What enters is seen with the continuous effects that apply to it (rule 603.6a).
+    if hasattr(game, "effect_manager") and len(game.effect_manager) > 0:
+        game.effect_manager.apply_all(game)
+
     if hasattr(game, "trigger_manager"):
         game.trigger_manager.fire_event(
             game,

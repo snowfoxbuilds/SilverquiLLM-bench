@@ -65,7 +65,7 @@ class ArahboTheFirstFang(Creature):
         from engine.triggers import TriggerRegistration
         source = self
         controller = getattr(self, 'controller', None) or game.active_player
-        if self._lord_effect_ref is None:
+        if self._lord_effect_ref not in game.effect_manager:
 
             def _apply_lord(game: Any) -> None:
                 ctrl = getattr(source, 'controller', None)

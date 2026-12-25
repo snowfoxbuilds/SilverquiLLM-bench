@@ -107,17 +107,17 @@ class FellingBlow(Sorcery):
         source_creature = _get_chosen_target_idx(self, game, 0)
         fight_target = _get_chosen_target_idx(self, game, 1)
 
-        if source_creature is None or fight_target is None:
+        if source_creature is None:
             return
 
-        # Verify both are still on the battlefield
+        # An illegal second target only costs the damage (rule 608.2b).
         source_valid = False
         target_valid = False
         for player in game.players:
             bf = game.get_battlefield(player)
             if bf.contains(source_creature):
                 source_valid = True
-            if bf.contains(fight_target):
+            if fight_target is not None and bf.contains(fight_target):
                 target_valid = True
 
         if not source_valid:

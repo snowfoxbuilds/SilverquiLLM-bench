@@ -266,6 +266,10 @@ def printed_class(obj: Any) -> type | None:
 # CardImpl — abstract card implementation
 # ---------------------------------------------------------------------------
 
+# The counters that change power and toughness, and the fields that hold them.
+POWER_TOUGHNESS_COUNTERS = (("+1/+1", "plus_one_counters"), ("-1/-1", "minus_one_counters"))
+
+
 class CardImpl(GameObject):
     """Abstract base for all card implementations.
 
@@ -316,6 +320,10 @@ class CardImpl(GameObject):
         # ``_reset_characteristics`` — generic counters persist across the
         # continuous-effect recalculation, unlike layer-derived stats.
         self._generic_counters: dict[str, int] = {}
+        # Whether it has been under its controller's control continuously since
+        # their most recent turn began, whatever it is now: an effect may make
+        # it a creature later (rule 302.6).
+        self.summoning_sick: bool = True
 
     # ------------------------------------------------------------------
     # Continuous-effect reset support
@@ -383,6 +391,7 @@ class CardImpl(GameObject):
         if hasattr(self, "is_tapped"):
             self.is_tapped = False
         self.combat_damage_prevented = False
+        self.summoning_sick = True
         if hasattr(self, "x_value"):
             self.x_value = 0
         if hasattr(self, "chosen_targets"):
@@ -393,14 +402,20 @@ class CardImpl(GameObject):
 
     @property
     def counters(self) -> dict[str, int]:
-        """Return a read-only view of generic counters (type → count).
+        """Return a read-only view of its counters (type → count).
 
-        ``Creature`` overrides this to also surface ``+1/+1`` / ``-1/-1``
-        counters. Only positive counts appear. Mutate counters through
-        :func:`engine.game.add_counter` / :func:`~engine.game.remove_counter`
-        — writing to the returned dict has no effect on the object.
+        Merges the generic counter dict with the ``+1/+1`` / ``-1/-1`` fields of
+        what is, or has been, a creature. Only positive counts appear. Mutate
+        counters through :func:`engine.game.add_counter` /
+        :func:`~engine.game.remove_counter` — writing to the returned dict has
+        no effect on the object.
         """
-        return {k: v for k, v in self._generic_counters.items() if v > 0}
+        result = {k: v for k, v in self._generic_counters.items() if v > 0}
+        for kind, field in POWER_TOUGHNESS_COUNTERS:
+            amount = getattr(self, field, 0)
+            if amount > 0:
+                result[kind] = result.get(kind, 0) + amount
+        return result
 
     # ------------------------------------------------------------------
     # Hook methods — override in subclasses / card definitions
@@ -585,7 +600,6 @@ class Creature(CardImpl):
         self.modified_toughness: int = base_toughness
         self.damage_marked: int = 0
         self.is_tapped: bool = False
-        self.summoning_sick: bool = True
         self.is_attacking: bool = False
         self.is_blocking: bool = False
         self.plus_one_counters: int = 0
@@ -612,23 +626,7 @@ class Creature(CardImpl):
         self.dealt_deathtouch_damage = False
         self.is_attacking = False
         self.is_blocking = False
-        self.summoning_sick = True
         super().reset_for_zone_change()
-
-    @property
-    def counters(self) -> dict[str, int]:
-        """Return a read-only view of all counters on this creature.
-
-        Merges the dedicated ``+1/+1`` / ``-1/-1`` fields with the generic
-        counter dict. Only positive counts appear. Mutate via
-        :func:`engine.game.add_counter` / :func:`~engine.game.remove_counter`.
-        """
-        result: dict[str, int] = {k: v for k, v in self._generic_counters.items() if v > 0}
-        if self.plus_one_counters > 0:
-            result["+1/+1"] = self.plus_one_counters
-        if self.minus_one_counters > 0:
-            result["-1/-1"] = self.minus_one_counters
-        return result
 
     @property
     def power(self) -> int:
@@ -1058,15 +1056,13 @@ class Planeswalker(CardImpl):
         super().__init__(**kwargs)
         self.starting_loyalty: int = starting_loyalty
         self.loyalty: int = starting_loyalty
-        # Whether it has been under its controller's control continuously since
-        # their most recent turn began, should an effect make it a creature (rule 302.6).
-        self.summoning_sick: bool = True
 
     def reset_for_zone_change(self) -> None:
         self.loyalty = self.starting_loyalty
-        self.summoning_sick = True
-        for name in ("damage_marked", "dealt_deathtouch_damage", "plus_one_counters", "minus_one_counters",
-                     "is_attacking", "is_blocking"):
+        for name in ("damage_marked", "plus_one_counters", "minus_one_counters"):
+            if name in self.__dict__:
+                self.__dict__[name] = 0
+        for name in ("dealt_deathtouch_damage", "is_attacking", "is_blocking"):
             self.__dict__.pop(name, None)
         super().reset_for_zone_change()
 
@@ -1077,9 +1073,6 @@ class Planeswalker(CardImpl):
         from engine.types import Zone
 
         result = super().counters
-        for kind, name in (("+1/+1", "plus_one_counters"), ("-1/-1", "minus_one_counters")):
-            if getattr(self, name, 0) > 0:
-                result[kind] = getattr(self, name)
         # Off the battlefield its loyalty is the printed number (rule 306.5a).
         if self.loyalty > 0 and any(
             player is not None and player.zones[Zone.BATTLEFIELD].contains(self)
@@ -1108,8 +1101,10 @@ class Planeswalker(CardImpl):
         self.subtypes = set(creature_types)
         self.base_power = self.base_toughness = 0
         self.modified_power = self.modified_toughness = 0
-        for name in ("plus_one_counters", "minus_one_counters", "damage_marked"):
-            self.__dict__.setdefault(name, 0)
+        for kind, name in POWER_TOUGHNESS_COUNTERS:
+            # Those put on it before it was a creature count too (rule 122.1a).
+            self.__dict__[name] = self.__dict__.get(name, 0) + self._generic_counters.pop(kind, 0)
+        self.__dict__.setdefault("damage_marked", 0)
         self.__dict__.setdefault("dealt_deathtouch_damage", False)
 
     def set_colors(self, colors: set[Any]) -> None:
@@ -1156,3 +1151,37 @@ class Land(CardImpl):
     def get_mana_abilities(self) -> list[ManaAbility]:
         """Return the land's mana abilities."""
         return []
+
+
+class CreatureLand(Land):
+    """A land that has an ability which makes it a creature for a while. It has
+    the state of a creature all the time, so that whatever makes it one later
+    finds the counters it got before."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.base_power: int = 0
+        self.base_toughness: int = 0
+        self.modified_power: int = 0
+        self.modified_toughness: int = 0
+        self._begin_creature_state()
+
+    def _begin_creature_state(self) -> None:
+        self.plus_one_counters: int = 0
+        self.minus_one_counters: int = 0
+        self.damage_marked: int = 0
+        self.dealt_deathtouch_damage: bool = False
+        self.is_attacking: bool = False
+        self.is_blocking: bool = False
+
+    def reset_for_zone_change(self) -> None:
+        self._begin_creature_state()
+        super().reset_for_zone_change()
+
+    @property
+    def power(self) -> int:
+        return self.modified_power + self.plus_one_counters - self.minus_one_counters
+
+    @property
+    def toughness(self) -> int:
+        return self.modified_toughness + self.plus_one_counters - self.minus_one_counters

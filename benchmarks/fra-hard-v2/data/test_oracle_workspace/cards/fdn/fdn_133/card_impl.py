@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from engine.card import ActivatedAbility, Land, ManaAbility
+from engine.card import ActivatedAbility, CreatureLand, ManaAbility
 from engine.continuous_effects import (
     DURATION_END_OF_TURN,
     ContinuousEffect,
@@ -31,7 +31,7 @@ class SoulstoneSanctuaryAbility2:
 # endregion Printed abilities
 
 
-class SoulstoneSanctuary(Land):
+class SoulstoneSanctuary(CreatureLand):
     """Soulstone Sanctuary — Land.
 
     {T}: Add {C}.
@@ -50,30 +50,10 @@ class SoulstoneSanctuary(Land):
             "creature types. It's still a land.",
         )
         super().__init__(**kwargs)
-        # P/T attributes so combat and continuous-effect code can treat the
-        # animated land as a creature (Land does not define them).
-        self.base_power: int = 0
-        self.base_toughness: int = 0
-        self.modified_power: int = 0
-        self.modified_toughness: int = 0
-        self.plus_one_counters: int = 0
-        self.minus_one_counters: int = 0
-        self.damage_marked: int = 0
-        self.summoning_sick: bool = False
-
-    @property
-    def power(self) -> int:
-        return self.modified_power + self.plus_one_counters - self.minus_one_counters
-
-    @property
-    def toughness(self) -> int:
-        return self.modified_toughness + self.plus_one_counters - self.minus_one_counters
 
     def _reset_characteristics(self) -> None:
-        """Also reset P/T — Land's base reset only covers types/keywords."""
         super()._reset_characteristics()
-        self.modified_power = self.base_power
-        self.modified_toughness = self.base_toughness
+        self.all_creature_types = False
 
     def get_mana_abilities(self) -> list[ManaAbility]:
         source = self

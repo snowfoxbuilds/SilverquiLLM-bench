@@ -38,6 +38,7 @@ class DayOfJudgment(Sorcery):
     def on_resolve(self, game: "GameState") -> None:
         """Destroy all creatures."""
         from engine.game import destroy
+        from engine.zones import leaving_together
 
         creatures = []
         for player in game.players:
@@ -45,5 +46,6 @@ class DayOfJudgment(Sorcery):
             for obj in bf.get_all():
                 if CardType.CREATURE in getattr(obj, "card_types", set()):
                     creatures.append(obj)
-        for creature in creatures:
-            destroy(game, creature)
+        with leaving_together(game, creatures):
+            for creature in creatures:
+                destroy(game, creature)

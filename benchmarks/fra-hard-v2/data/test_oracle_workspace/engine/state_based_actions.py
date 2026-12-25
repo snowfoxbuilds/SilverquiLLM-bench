@@ -263,11 +263,16 @@ def _choose_legend_keep(
 
 
 def _sba_token_not_on_battlefield(game: GameState) -> bool:
-    """Tokens that are not on the battlefield cease to exist (removed from game).
-
-    Checks all non-battlefield zones for tokens and removes them entirely.
+    """Tokens that are not on the battlefield, and copies of cards that are
+    neither there nor on the stack, cease to exist (rules 704.5d-e). The copy
+    that a prepared permanent keeps in exile stays (rule 722.3c).
     """
     action_taken = False
+    kept = {
+        id(getattr(permanent, "prepared_copy", None))
+        for player in game.players
+        for permanent in _battlefield(game, player).get_all()
+    }
     non_battlefield_zones = [
         Zone.HAND,
         Zone.GRAVEYARD,
@@ -282,7 +287,8 @@ def _sba_token_not_on_battlefield(game: GameState) -> bool:
             tokens = [
                 obj
                 for obj in zone.get_all()
-                if hasattr(obj, "is_token") and obj.is_token
+                if getattr(obj, "is_token", False)
+                or (getattr(obj, "is_card_copy", False) and zone_type is not Zone.STACK and id(obj) not in kept)
             ]
             for token in tokens:
                 zone.remove(token)

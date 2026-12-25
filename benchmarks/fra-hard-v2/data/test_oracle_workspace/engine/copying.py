@@ -2,7 +2,7 @@
 
 from copy import copy
 
-from engine.card import Creature, GameObject, printed_class
+from engine.card import POWER_TOUGHNESS_COUNTERS, Creature, GameObject, printed_class
 from engine.continuous_effects import DURATION_PERMANENT
 from engine.types import CardType
 
@@ -18,7 +18,7 @@ OBJECT_STATE = ("was_cast", "cast_from_zone", "x_value", "chosen_targets", "colo
 # What a permanent that stops being a copy keeps, whatever it is then.
 PERMANENT_STATE = ("is_tapped", "is_token", "summoning_sick", "is_attacking", "is_blocking", "damage_marked",
                    "dealt_deathtouch_damage", "plus_one_counters", "minus_one_counters", "_base_plus_one_counters",
-                   "_base_minus_one_counters", "attached_to", "owner", "controller", "object_id")
+                   "_base_minus_one_counters", "attached_to", "owner", "controller", "object_id", "combat_damage_prevented")
 KEPT_BY_A_COPY = ("owner", "controller", "attached_to")
 
 
@@ -141,8 +141,10 @@ def become_copy(game, card, target):
         # It has the loyalty counters put on it, and none for what it copies (rule 707.2).
         card._generic_counters.pop("loyalty", None)
         card.loyalty = loyalty
+    elif loyalty:
+        card._generic_counters["loyalty"] = loyalty
     if CardType.CREATURE in card.card_types:
-        for counter, attribute in (("+1/+1", "plus_one_counters"), ("-1/-1", "minus_one_counters")):
+        for counter, attribute in POWER_TOUGHNESS_COUNTERS:
             amount = card._generic_counters.pop(counter, 0)
             setattr(card, attribute, getattr(card, attribute) + amount)
             setattr(card, "_base_" + attribute, getattr(card, attribute))
@@ -161,7 +163,7 @@ def end_copy(card, game):
             card.__dict__.pop(name, None)
         return
     card._reset_characteristics()
-    original = card._copy_original_values
+    original, own_fields = card._copy_original_values, card._copy_original_fields
     loyalty = card.counters.get("loyalty", 0)
     _end_copied_object(game, card)
     card.__class__ = card._copy_original_class
@@ -169,12 +171,13 @@ def end_copy(card, game):
     if loyalty:
         card._generic_counters["loyalty"] = loyalty
     if CardType.CREATURE not in card.card_types:
-        for counter, attribute in (("+1/+1", "plus_one_counters"), ("-1/-1", "minus_one_counters")):
-            amount = getattr(card, attribute, 0)
+        for counter, attribute in POWER_TOUGHNESS_COUNTERS:
+            card.__dict__.pop("_base_" + attribute, None)
+            if attribute in own_fields:
+                continue
+            amount = card.__dict__.pop(attribute, 0)
             if amount:
                 card._generic_counters[counter] = amount
-            card.__dict__.pop(attribute, None)
-            card.__dict__.pop("_base_" + attribute, None)
     for name in ("_copy_original_class", "_copy_original_values", "_copy_original_fields", "_copy_object_id"):
         card.__dict__.pop(name, None)
     card._reset_characteristics()

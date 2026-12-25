@@ -66,8 +66,8 @@ class CelestialArmor(Equipment):
             "Equip {3}{W}",
         )
         kwargs.setdefault("equip_cost", ManaCost.parse("{3}{W}"))
+        kwargs.setdefault("keywords", Keyword.FLASH)
         super().__init__(**kwargs)
-        self.keywords = self.keywords | Keyword.FLASH
 
     def make_equip_effects(self, game: "GameState") -> list[Any]:
         equipment = self

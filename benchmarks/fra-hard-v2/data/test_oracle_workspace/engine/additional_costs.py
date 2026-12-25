@@ -137,12 +137,44 @@ def extra_mana(chosen: list[CostOption]) -> ManaCost | None:
     return total
 
 
-def pay_nonmana(game: GameState, player: Player, card: Any, chosen: list[CostOption]) -> None:
-    """Pay the sacrifices and discards of the chosen alternatives (rule 601.2h).
+def pay_nonmana(game: GameState, player: Player, card: Any, chosen: list[CostOption], *, life: int = 0) -> None:
+    """Pay the sacrifices and discards of the chosen alternatives, and *life*,
+    in the order the caster chooses (rule 601.2h).
 
     A cost that can't be paid raises :class:`~engine.casting.CastingError`, so
     the cast is rejected and rolled back rather than going ahead unpaid.
     """
+    from engine.game import lose_life
+
+    objects_due = [option for option in chosen if option.sacrifice is not None or option.discard]
+    life_first = bool(life and objects_due) and _pays_life_first(game, player, card)
+    if life_first:
+        lose_life(game, player, life)
+    _pay_with_objects(game, player, card, objects_due)
+    if life and not life_first:
+        lose_life(game, player, life)
+
+
+def _pays_life_first(game: GameState, player: Player, card: Any) -> bool:
+    """Ask *player* for the order of a life payment and the additional cost;
+    declining pays the additional cost first."""
+    from engine.casting import _source_decision
+    from engine.decisions import Decision
+    from engine.queries import PlayerQuery, ask
+
+    life, additional = Decision.mode("life", index=0), Decision.mode("additional cost", index=1)
+    answer = ask(player, PlayerQuery(
+        source=(_source_decision(game, card),),
+        prompt="Choose which cost to pay first",
+        options=(life, additional),
+        min=0,
+        max=1,
+    ))
+    return life in answer.selected
+
+
+def _pay_with_objects(game: GameState, player: Player, card: Any, chosen: list[CostOption]) -> None:
+    """Make the sacrifices and discards of *chosen*."""
     from engine.card_queries import choose_object
     from engine.casting import CastingError
     from engine.game import discard, sacrifice

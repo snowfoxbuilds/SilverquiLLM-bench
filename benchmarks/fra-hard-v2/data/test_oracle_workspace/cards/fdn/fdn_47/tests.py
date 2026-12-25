@@ -2,7 +2,7 @@
 
 "Whenever you draw your second card each turn, create a 1/1 blue Faerie
 creature token with flying." The mint routes through the shared
-``make_creature_token`` factory. This test drives two draw events through the
+``make_creature_token`` factory. This test draws two cards under the
 registered trigger — proving the first draw mints nothing and the second draw
 mints the Faerie — and pins that token's identity (subtypes, explicit blue
 colour, base P/T, flying, ``is_token``).
@@ -10,10 +10,11 @@ colour, base P/T, flying, ``is_token``).
 from __future__ import annotations
 
 from cards.fdn.fdn_47.card_impl import MischievousMystic
-from engine.events import DrawsCardTriggeredEvent
+from engine.card import Instant
+from engine.game import draw_card
 from engine.protection import get_colors
 from engine.stack import priority_loop
-from engine.types import Color, Keyword, Phase
+from engine.types import Color, Keyword, Phase, Zone
 from test_utils import create_game, set_board_state, start_step
 
 
@@ -33,16 +34,18 @@ class TestMischievousMysticToken:
         p1 = game.players[0]
         mystic = MischievousMystic(owner=p1, controller=p1)
         set_board_state(game, 0, battlefield=[mystic])
+        for _ in range(2):
+            p1.zones[Zone.LIBRARY].add(Instant(name="Filler", owner=p1))
         mystic.register_triggers(game)
 
         # First draw this turn: nothing (only the *second* draw triggers).
-        game.trigger_manager.fire_event(game, DrawsCardTriggeredEvent(player=p1))
+        draw_card(game, p1)
         game.phase, game.step = Phase.PRECOMBAT_MAIN, None
         priority_loop(game)
         assert len(_faerie_tokens(game, p1)) == 0
 
         # Second draw this turn mints the Faerie.
-        game.trigger_manager.fire_event(game, DrawsCardTriggeredEvent(player=p1))
+        draw_card(game, p1)
         start_step(game)
         priority_loop(game)
 

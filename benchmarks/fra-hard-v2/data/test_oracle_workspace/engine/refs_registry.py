@@ -13,6 +13,7 @@ from typing import Any, Hashable, Mapping
 
 from engine.card import printed_class
 from engine.decisions import Decision, DecisionKind, GameRef, PlayerDecision
+from engine.types import CardType
 
 
 def object_options(
@@ -73,10 +74,12 @@ def multi_attrs(obj: Any) -> list[tuple[str, Hashable]]:
         pairs.append(("color", color))
     for kw in _keywords_of(obj):
         pairs.append(("keyword", kw))
-    power = getattr(obj, "power", None)
+    # Only a creature has power and toughness (rule 208.3).
+    creature = CardType.CREATURE in (getattr(obj, "card_types", None) or ())
+    power = getattr(obj, "power", None) if creature else None
     if isinstance(power, int) and not isinstance(power, bool):
         pairs.append(("power", power))
-    toughness = getattr(obj, "toughness", None)
+    toughness = getattr(obj, "toughness", None) if creature else None
     if isinstance(toughness, int) and not isinstance(toughness, bool):
         pairs.append(("toughness", toughness))
     tapped = getattr(obj, "tapped", getattr(obj, "is_tapped", None))

@@ -1,5 +1,5 @@
 from engine.card import ActivatedAbility, Creature
-from engine.card_queries import choose_object
+from engine.card_queries import choose_object, choose_order
 from engine.casting import grant_cast_permission, pay_mana
 from engine.events import SpellCastTriggeredEvent
 from engine.game import sacrifice, untap
@@ -75,8 +75,15 @@ class EmrakulTheExigentDoom(Creature):
             return False
         chosen = choose_object(game, player, permanents, "Sacrifice three permanents for ward",
                                source_card=self, min=3, max=3)
-        with leaving_together(game, chosen):
-            for card in chosen:
+        # Each owner arranges the cards that reach their graveyard together (rule
+        # 404.3); the payer has arranged their own by the order of their choice.
+        arranged = []
+        for owner in game.players:
+            cards = [card for card in chosen if card.owner is owner]
+            arranged += cards if owner is player else choose_order(
+                game, owner, cards, "Order the cards put into your graveyard", source_card=self)
+        with leaving_together(game, arranged):
+            for card in arranged:
                 sacrifice(game, player, card)
         return True
 

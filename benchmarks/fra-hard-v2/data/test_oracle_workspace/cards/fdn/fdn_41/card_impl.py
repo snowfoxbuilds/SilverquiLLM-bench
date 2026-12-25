@@ -42,21 +42,9 @@ class HomunculusHorde(Creature):
         from engine.triggers import TriggerRegistration
         source = self
         controller = getattr(self, 'controller', None) or game.active_player
-        source._horde_draws_this_turn: int = 0
-        source._horde_last_turn: int = -1
 
         def _draw_condition(game: Any, event: dict) -> bool:
-            ctrl = getattr(source, 'controller', None)
-            if ctrl is None:
-                return False
-            if event.player is not ctrl:
-                return False
-            current_turn = getattr(game, 'turn_number', 0)
-            if getattr(source, '_horde_last_turn', -1) != current_turn:
-                source._horde_draws_this_turn = 0
-                source._horde_last_turn = current_turn
-            source._horde_draws_this_turn += 1
-            return source._horde_draws_this_turn == 2
+            return event.player is source.controller and event.player.cards_drawn_this_turn == 2
 
         def _draw_effect(game: 'GameState', controller: Any) -> None:
             ctrl = controller
