@@ -22,7 +22,7 @@ from silverquillm.karn.exclusions import exclude
 from silverquillm.karn.records import write_record
 from silverquillm.review import documents, judge_host
 from silverquillm.review import judging as judging_module
-from silverquillm.review.accuracy import measure_accuracy, read_labels
+from silverquillm.review.accuracy import Labels, measure_accuracy, read_labels
 from silverquillm.review.check import check_reviews
 from silverquillm.review.defects import DefectList, read_defects, write_defects
 from silverquillm.review.documents import ReviewFormatError, write_document
@@ -1507,10 +1507,10 @@ def test_the_check_accepts_what_judging_writes(judged, tmp_path):
     assert problems == []
 
 
-# Measuring the judges by hand labels
+# Measuring the judges by labels
 
 
-def labels(repo: Repo, *rows: tuple, causes=()) -> list[dict]:
+def labels(repo: Repo, *rows: tuple, causes=()) -> Labels:
     """Labels of *rows*, each naming the root cause of those of its entries in *causes*."""
     document = [
         {
@@ -1542,6 +1542,19 @@ def test_accuracy_counts_only_what_the_judges_agree_on(judged):
     # The judges differ on d01 in the third review, so that answer is not counted.
     assert (by_defect["asked"], by_defect["agreed"], by_defect["accurate"]) == (6, 5, 4)
     assert measured["direction_conflicts"]["rate"] == 0
+
+
+def test_the_report_says_who_made_the_labels_when_the_file_does(judged):
+    unsaid = labels(judged, ("one", 0, ["d01"]))
+    before = measure_accuracy(judged.root, unsaid, "Beta")
+    assert before["labelled_by"] is None
+    named = {"format_version": 1, "labelled_by": "two model readers", "labels": unsaid.rows}
+    write_document(judged.layout.labels, named)
+    after = measure_accuracy(judged.root, read_labels(judged.layout.labels), "Beta")
+    assert after == {**before, "labelled_by": "two model readers"}
+    write_document(judged.layout.labels, {**named, "labelled_by": " "})
+    with pytest.raises(ReviewFormatError, match="labelled_by: must be non-empty text"):
+        read_labels(judged.layout.labels)
 
 
 def test_defects_are_measured_only_in_a_review_labelled_whole(judged):

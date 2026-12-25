@@ -65,7 +65,7 @@ class Layout:
 
     @property
     def labels(self) -> Path:
-        """Findings matched by hand, which the judges are measured against."""
+        """Labelled Findings, which the judges are measured against."""
         return self.root / LABELS
 
     def item_dir(self, item_id: str) -> Path:

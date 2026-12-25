@@ -129,13 +129,14 @@ def relative_path(value: object, where: str) -> str:
     return value
 
 
-def read_document(path: Path, required: Collection[str]) -> dict:
-    """The object in *path*, with *required* and ``format_version`` as its exact keys."""
+def read_document(path: Path, required: Collection[str], optional: Collection[str] = ()) -> dict:
+    """The object in *path*, with *required* and ``format_version`` as its keys, and no others
+    but the *optional* ones."""
     try:
         value = strict_json(read_regular(path, limit=MAX_FILE_BYTES))
     except KarnError as error:
         raise ReviewFormatError(str(error)) from None
-    document = fields(value, "", {"format_version", *required})
+    document = fields(value, "", {"format_version", *required}, optional)
     if type(document["format_version"]) is not int or document["format_version"] != FORMAT_VERSION:
         refuse("format_version", f"must be {FORMAT_VERSION}")
     return document
