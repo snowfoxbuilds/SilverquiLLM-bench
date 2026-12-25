@@ -29,6 +29,8 @@ FILE_LIMIT = 1024 * 1024
 KEPT = timedelta(days=14)
 """A reading speaks for one week past its reset at most, and spend for one week."""
 MAX_SPEND = 5000
+MAX_USD = 10**6
+"""More than any one container can spend; a larger figure is not one."""
 WINDOWS = {"weekly": "value", "fable": "fable"}
 _UNREADABLE = (
     KarnError,
@@ -58,18 +60,20 @@ def _document(directory: Path) -> dict[str, Any]:
 
 
 def _reading(kept: object, window: str) -> UsageReading | None:
+    from silverquillm.monitor._read import instant
     from silverquillm.monitor.history import usage_reading
 
-    if not isinstance(kept, dict) or not isinstance(kept.get("bound"), str):
-        return None
-    return usage_reading(kept.get("reading"), datetime.fromisoformat(kept["bound"]), window)
+    bound = instant(kept.get("bound")) if isinstance(kept, dict) else None
+    return usage_reading(kept.get("reading"), bound, window) if bound is not None else None
 
 
 def _spend(document: dict) -> list[tuple[int, Decimal, bool]]:
+    from silverquillm.monitor._read import timestamp_ms
+
     rows = []
     for stamp, usd, fable in document.get("spend", []):
         amount = Decimal(usd)
-        if type(stamp) is int and amount.is_finite() and amount >= 0:
+        if timestamp_ms(stamp) is not None and amount.is_finite() and 0 <= amount < MAX_USD:
             rows.append((stamp, amount, fable is True))
     return rows
 
@@ -95,7 +99,7 @@ def reported_spend(provider: str | None, stdout: Path, model: str | None) -> Dec
     if provider == "claude":
         for row in json_lines(content, b'"total_cost_usd"'):
             cost = row.get("total_cost_usd") if row.get("type") == "result" else None
-            if isinstance(cost, int | float) and not isinstance(cost, bool) and 0 <= cost < 1e6:
+            if isinstance(cost, int | float) and not isinstance(cost, bool) and 0 <= cost < MAX_USD:
                 total += Decimal(str(cost))
     elif provider == "codex":
         turns = [
@@ -136,7 +140,7 @@ def add_unrecorded(
                 break
     if measured.get("value") is None:
         cost = reported_spend(provider, stdout, model)
-        if cost > 0:
+        if 0 < cost < MAX_USD:
             spend.append((int(now.timestamp() * 1000), cost, is_fable(model)))
     oldest = int((now - KEPT).timestamp() * 1000)
     kept["spend"] = [

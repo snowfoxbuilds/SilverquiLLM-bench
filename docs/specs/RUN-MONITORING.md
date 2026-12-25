@@ -276,7 +276,7 @@ A limit set from the monitor is checked by that estimator against what the monit
 A subscription usage reading is a provider's own report of the weekly window: a utilization percentage, a reset time, and when it was observed.
 Claude reports one in its `rate_limit_event` stdout lines (the `seven_day` window); Codex reports one in its rollout `rate_limits`, as whichever of its windows lasts 10080 minutes (see [Karn Benchmark Contract](KARN-BENCHMARK-CONTRACT.md#efficiency-measurements)).
 The monitor takes the newest reading for a Login Profile from its live run's output, else from the Run Records that name that Login Profile.
-A review judge leaves no Run Record, so its newest readings are kept beside the stored login it used (`unrecorded-usage.json`), and its spend only when it gave no weekly reading: Claude Code's reported cost, or Codex's token counts at the bench's prices.
+A review judge leaves no Run Record, so its newest readings are kept beside the stored login it used (`unrecorded-usage.json`, a damaged one counting as none), and its spend only when it gave no weekly reading: Claude Code's reported cost, or Codex's token counts at the bench's prices.
 A judge's spend whose output holds no cost or cannot be priced is missing from the estimate until the next reading.
 Login Profiles known to share a subscription account ([Karn Benchmark Contract](KARN-BENCHMARK-CONTRACT.md#subscription-authentication)) show one estimate, made from the readings and spend of all of them, each only from when it was known to be on the account, and none from before an early reset the operator reported.
 In the table below, "on the Login Profile" means on any of them.
@@ -311,6 +311,10 @@ Excluded runs count too, since an Exclusion does not undo spend.
 A Claude reading retained in a record has no time of its own; the run's container stop bounds it.
 Such a reading counts spend only after that stop, so spend between the reading and the stop is missing: its value is always marked `≈`, and its age is shown as a lower bound, as in `read ≥3h ago`.
 When the same reading was also seen live with a time, the timed observation is used.
+Runs on slots of one account overlap, so the run that stops last need not hold the newest reading.
+Usage only rises within one window, so when the newest reading by these times is an untimed one, the highest reading with the same reset counts.
+A timed reading is taken at its word, so a lower one after an early reset replaces a higher one at once.
+A lower untimed one does so only when the provider moved the reset time with it; otherwise, and when a run that straddled the early reset brings an old reading afterwards, the operator reports the reset with `login usage-reset`.
 A value from an unexpired reading reads like `41% · resets Thu 14:00 · read 12m ago`.
 
 #### The Fable limit

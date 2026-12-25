@@ -21,7 +21,7 @@ import re
 import secrets
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -33,6 +33,8 @@ from .login_pool import SECRET_FILE_LIMIT
 ACCOUNT_FILE = "account.json"
 KEY_FILE = ".account-key"
 LOCK_FILE = ".account.lock"
+SIGN_IN_FILE = "account-sign-in"
+KEY_BYTES = 32
 LOCK_WAIT = 10.0
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _UNREADABLE = (KarnError, OSError, KeyError, TypeError, ValueError, RecursionError)
@@ -42,14 +44,17 @@ _UNREADABLE = (KarnError, OSError, KeyError, TypeError, ValueError, RecursionErr
 class AccountMark:
     """The account a slot is signed in to, comparable only with other marks of this host."""
 
-    account: str = field(repr=False)
+    account: str | None = field(repr=False)
+    """None after a sign-in to an account that cannot be told."""
     since: datetime
     """When the slot was first known to be on this account. What other slots of the account
     may use of this slot's readings and spend starts here: anything older may belong to an
     account the slot was signed in to before."""
-    changed: bool = False
-    """The slot was, or may have been, on another account before ``since``, so its own older
-    readings and spend say nothing about this one either."""
+    own_since: datetime | None = None
+    """When a sign-in last changed the slot's account, None when none is known to have. Its
+    own readings and spend from before say nothing about this account either."""
+    key: str = field(default="", repr=False)
+    """Which of this host's keys made ``account``: marks of two keys cannot be compared."""
 
 
 def _claims(token: object) -> dict:
@@ -102,98 +107,132 @@ def _locked(root: Path, wait: float) -> Iterator[None]:
 
 
 def _key(root: Path) -> bytes:
+    """This host's key, made anew when it is gone or damaged: that costs only the comparison
+    with marks of the old one, which the next look at the pool's slots replaces."""
     path = root / KEY_FILE
-    if not path.exists():
-        write_private(path, secrets.token_bytes(32))
-    key = read_regular(path, limit=32)
-    if len(key) != 32:
-        raise KarnError("login_account_key_invalid")
+    with contextlib.suppress(KarnError):
+        key = read_regular(path, limit=KEY_BYTES)
+        if len(key) == KEY_BYTES:
+            return key
+    key = secrets.token_bytes(KEY_BYTES)
+    write_private(path, key)
     return key
 
 
-def read_mark(directory: Path) -> AccountMark | None:
-    """The slot's mark; None when its account cannot be told or was never looked at."""
+def _moment(value: object) -> datetime:
+    moment = datetime.fromisoformat(value)
+    if moment.tzinfo is None:
+        raise ValueError("naive time")
+    return moment.astimezone(UTC)
+
+
+def read_state(directory: Path) -> AccountMark | None:
+    """What the slot was last found signed in to, even an account that cannot be told; None
+    when it was never looked at."""
     path = Path(directory) / ACCOUNT_FILE
     try:
         if not path.exists():
             return None
         document = strict_json(read_regular(path, limit=4096))
-        account, changed = document["account"], document["changed"]
-        since = datetime.fromisoformat(document["since"])
-        if (
-            document["format"] != 1
-            or not _DIGEST.fullmatch(account)
-            or not isinstance(changed, bool)
-            or since.tzinfo is None
-        ):
+        account, key, own_since = document["account"], document["key"], document["own_since"]
+        if document["format"] != 1 or not isinstance(key, str):
             return None
-        return AccountMark(account, since, changed)
+        if account is not None and not _DIGEST.fullmatch(account):
+            return None
+        return AccountMark(
+            account,
+            _moment(document["since"]),
+            None if own_since is None else _moment(own_since),
+            key,
+        )
     except _UNREADABLE:
         return None
 
 
-def _write(directory: Path, account: str | None, since: datetime, changed: bool) -> None:
+def _store(directory: Path, stored: AccountMark) -> None:
     document = {
         "format": 1,
-        "account": account,
-        "since": since.isoformat(),
-        "changed": changed,
+        "account": stored.account,
+        "since": stored.since.isoformat(),
+        "own_since": stored.own_since and stored.own_since.isoformat(),
+        "key": stored.key,
     }
     write_private(directory / ACCOUNT_FILE, canonical(document))
 
 
+def read_mark(directory: Path) -> AccountMark | None:
+    """The slot's mark; None when its account cannot be told or was never looked at."""
+    state = read_state(directory)
+    return state if state is not None and state.account is not None else None
+
+
+def still_signed_in(directory: Path, before: AccountMark | None) -> bool:
+    """Whether no sign-in has changed the slot's account since its state was ``before``."""
+    now = read_state(directory)
+    if (now and now.own_since) != (before and before.own_since):
+        return False
+    if now is None or before is None or before.account is None:
+        return True
+    # After a new key only the missing sign-in tells that the account is the same.
+    return now.account == before.account or now.key != before.key
+
+
 def _mark(
-    directory: Path,
-    plugin_id: str,
-    key: bytes,
-    *,
-    now: datetime,
-    wait: float,
-    signed_in: bool,
-    fresh: bool,
+    directory: Path, plugin_id: str, key: bytes, *, now: datetime, wait: float
 ) -> AccountMark | None:
     try:
         secret = strict_json(read_regular(directory / "secret.json", limit=SECRET_FILE_LIMIT))
     except KarnError:
         secret = None
     identity = _identity(plugin_id, secret)
-    known, marked = read_mark(directory), (directory / ACCOUNT_FILE).exists()
+    known, now = read_state(directory), now.astimezone(UTC)
+    # Only a sign-in changes a slot's account. Without one, a new digest is a new key, or an
+    # id that a refreshed token spells differently, and ids that are gone are the login's.
+    signed_in = (directory / SIGN_IN_FILE).exists()
+    name = _key_name(key)
     if identity is None:
         if known is None or not signed_in:
-            # Only a sign-in changes a slot's account, so a run that left its login without
-            # the ids has not.
-            return known
-        # Kept without its account, so the next one told still counts as a change.
-        _write(directory, None, now.astimezone(UTC), True)
+            return read_mark(directory)
+        if known.account is not None:
+            _store(directory, AccountMark(None, now, now, name))
         return None
     # JSON keeps the parts apart, so no two identities share one message.
     message = json.dumps([plugin_id, *identity]).encode()
     account = hmac.new(key, message, hashlib.sha256).hexdigest()
-    if known is not None and known.account == account:
-        return known
-    mark = AccountMark(account, now.astimezone(UTC), marked or fresh)
-    _write(directory, mark.account, mark.since, mark.changed)
-    if known is not None:
-        # They rest on the account the slot has left.
+    if known is not None and (known.account, known.key) == (account, name):
+        return read_mark(directory)
+    changed = signed_in and (known is not None or _first_sign_in(directory))
+    if changed:
+        stored = AccountMark(account, now, now, name)
+    elif known is not None and known.account is not None and known.key != name:
+        stored = replace(known, account=account, key=name)
+    else:
+        stored = AccountMark(account, now, known.own_since if known is not None else None, name)
+    _store(directory, stored)
+    if changed and known is not None:
+        # They rest on the account the slot has left. Whoever writes one looks at the mark
+        # under the schedule's lock, so none can follow this for that account.
         with contextlib.suppress(KarnError, OSError):
             remove_usage_limit_holds(directory, now=now, wait=wait)
-    return mark
+    return read_mark(directory)
+
+
+def _key_name(key: bytes) -> str:
+    return hmac.new(key, b"name", hashlib.sha256).hexdigest()[:16]
+
+
+def _first_sign_in(directory: Path) -> bool:
+    try:
+        return read_regular(directory / SIGN_IN_FILE, limit=16) == b"first"
+    except KarnError:
+        return False
 
 
 def mark_accounts(
-    pool: Path,
-    plugin_id: str,
-    slots: list[str],
-    *,
-    now: datetime,
-    wait: float = LOCK_WAIT,
-    signed_in: bool = False,
-    fresh: bool = False,
+    pool: Path, plugin_id: str, slots: list[str], *, now: datetime, wait: float = LOCK_WAIT
 ) -> dict[str, AccountMark]:
     """Bring the marks of a pool's ``slots`` up to date with their stored logins, and return
-    those that have one. ``pool`` is ``<state-root>/logins/<plugin-id>``. ``signed_in`` slots
-    have just been signed in, ``fresh`` ones for the first time: any record under their name
-    is of a slot removed before."""
+    those that have one. ``pool`` is ``<state-root>/logins/<plugin-id>``."""
     if plugin_id not in LOGIN_PLUGINS or not slots:
         return {}
     root = Path(pool).parent
@@ -202,26 +241,36 @@ def mark_accounts(
         key = _key(root)
         for slot in slots:
             with contextlib.suppress(OSError):  # one slot removed meanwhile leaves the others
-                mark = _mark(
-                    Path(pool) / slot,
-                    plugin_id,
-                    key,
-                    now=now,
-                    wait=wait,
-                    signed_in=signed_in,
-                    fresh=fresh,
-                )
+                mark = _mark(Path(pool) / slot, plugin_id, key, now=now, wait=wait)
                 if mark is not None:
                     marks[slot] = mark
     return marks
 
 
-def mark_quietly(directory: Path, plugin_id: str, **sign_in: bool) -> None:
-    """Mark one slot around its sign-in, so a change of account counts from then. A failure
-    leaves it to the next Usage Limit check; it never fails the sign-in."""
+@contextlib.contextmanager
+def signing_in(directory: Path, plugin_id: str) -> Iterator[None]:
+    """Mark one slot around its sign-in, so a change of account counts from then.
+
+    A small file says that a sign-in ran until its login has been looked at, so a look that
+    fails here is made up for by the next Usage Limit check. No failure fails the sign-in.
+    """
     directory = Path(directory)
     if directory.parent.name != plugin_id:
+        yield
         return
+
+    def look() -> None:
+        mark_accounts(directory.parent, plugin_id, [directory.name], now=datetime.now(UTC))
+
+    first = not (directory / "secret.json").exists()
+    if not first:
+        with contextlib.suppress(Exception):
+            look()
     with contextlib.suppress(Exception):
-        now = datetime.now(UTC)
-        mark_accounts(directory.parent, plugin_id, [directory.name], now=now, **sign_in)
+        write_private(directory / SIGN_IN_FILE, b"first" if first else b"again")
+    try:
+        yield
+    finally:
+        with contextlib.suppress(Exception):
+            look()
+            (directory / SIGN_IN_FILE).unlink(missing_ok=True)

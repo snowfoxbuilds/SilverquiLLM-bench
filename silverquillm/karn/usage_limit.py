@@ -20,6 +20,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -30,6 +31,8 @@ from .login import write_private
 if TYPE_CHECKING:
     from silverquillm.monitor.history import UsageReading
     from silverquillm.monitor.usage import ProfileUsage
+
+    from .accounts import AccountMark
 
 LIMIT_FILE = "usage-limit.json"
 RESET_FILE = "usage-reset.json"
@@ -115,23 +118,30 @@ def read_reset(directory: Path) -> datetime | None:
         return None
 
 
-def note_reset(directory: Path, *, now: datetime) -> int:
+def note_reset(directory: Path, *, now: datetime) -> list[Cooldown]:
     """Take the provider's early reset of the profile's usage into account from ``now``:
     readings and spend up to it no longer count, and the ``usage-limit`` Cooldowns they
-    caused are removed. Returns how many were."""
+    caused are removed and returned."""
     document = {"format": 1, "at": now.astimezone(UTC).isoformat()}
     write_private(Path(directory) / RESET_FILE, canonical(document))
     return remove_usage_limit_holds(directory, now=now)
 
 
-def account_directories(directory: Path, login: str, *, now: datetime) -> dict[str, Path]:
+@dataclass(frozen=True)
+class AccountSlot:
+    directory: Path
+    state: AccountMark | None
+    """What the slot was signed in to when it was found to be on the account."""
+
+
+def slots_of_account(directory: Path, login: str, *, now: datetime) -> dict[str, AccountSlot]:
     """The profile ``login``, first, and every other one of its pool on the same subscription
     account. An account that cannot be told, or not now, is shared with none."""
-    from .accounts import mark_accounts
+    from .accounts import mark_accounts, read_state
     from .login_pool import enrolled_slots
 
     directory = Path(directory)
-    found = {login: directory}
+    found = {login: AccountSlot(directory, read_state(directory))}
     plugin_id, _, slot = login.partition("/")
     # A pre-pool login names no slot, and one elsewhere is in no pool.
     if (directory.parent.name, directory.name) != (plugin_id, slot):
@@ -144,9 +154,10 @@ def account_directories(directory: Path, login: str, *, now: datetime) -> dict[s
         _report(f"{login}: login_accounts_not_compared: {_reason(error)}")
         return found
     own = marks.get(slot)
+    found[login] = AccountSlot(directory, own or read_state(directory))
     if own is not None:
         found.update(
-            (f"{plugin_id}/{name}", directory.parent / name)
+            (f"{plugin_id}/{name}", AccountSlot(directory.parent / name, mark))
             for name, mark in marks.items()
             if name != slot and mark.account == own.account
         )
@@ -201,16 +212,20 @@ def apply_limit(
     *,
     now: datetime,
     wait: float | None = None,
+    applies: Callable[[], bool] = lambda: True,
 ) -> list[Cooldown]:
     """Write the Cooldowns ``limit`` asks for, unless a ``usage-limit`` Cooldown of the same
     scope is already in force; returns those written. ``wait`` bounds the wait on another
-    writer of the schedule, as ``edit_schedule`` does."""
+    writer of the schedule, as ``edit_schedule`` does. ``applies``, asked while no one else
+    can write the schedule, says whether ``usage`` is still of the profile's account."""
     due = due_cooldowns(limit, usage, now=now)
     if not due:
         return []
     written: list[Cooldown] = []
 
     def tripped(cooldowns: list[Cooldown]) -> list[Cooldown]:
+        if not applies():
+            return cooldowns
         held = {c.scope for c in cooldowns if c.source == "usage-limit" and c.in_force(now)}
         written.extend(c for c in due if c.scope not in held)
         return [*cooldowns, *written]
@@ -267,13 +282,14 @@ def check_account(
     now = now or datetime.now(UTC)
     if not pool_has_limit(directory):
         return {}
-    directories = account_directories(directory, login, now=now)
-    limits = {ref: read_limit(path) for ref, path in directories.items()}
+    slots = slots_of_account(directory, login, now=now)
+    limits = {ref: read_limit(slot.directory) for ref, slot in slots.items()}
     if not any(limits.values()):
         return {}
     from silverquillm.host_config import load_host_config
     from silverquillm.monitor.usage import estimate_account_usage
 
+    from .accounts import still_signed_in
     from .provenance import host_label as resolve_host_label
 
     config = load_host_config() if config is None else config
@@ -299,7 +315,14 @@ def check_account(
             continue
         left = None if deadline is None else max(0.0, deadline - time.monotonic())
         try:
-            written[ref] = apply_limit(directories[ref], limit, usage[ref], now=now, wait=left)
+            written[ref] = apply_limit(
+                slots[ref].directory,
+                limit,
+                usage[ref],
+                now=now,
+                wait=left,
+                applies=partial(still_signed_in, slots[ref].directory, slots[ref].state),
+            )
         except (KarnError, OSError) as error:
             # One busy schedule leaves the account's other profiles checked.
             if ref == login:

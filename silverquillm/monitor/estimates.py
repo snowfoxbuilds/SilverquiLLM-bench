@@ -74,7 +74,12 @@ def newest_reading(
     provider: str, readings: Iterable[UsageReading], window: str = WEEKLY
 ) -> UsageReading | None:
     """The newest reading of one window that can anchor a value, whether or not its reset has
-    passed."""
+    passed.
+
+    An untimed reading's run may have gone on long after it, so among readings of runs that
+    overlap, the last to stop need not be the newest. Usage only rises within one window, so
+    there the highest reading with the same reset is. A timed reading is taken at its word,
+    since a lower one after an early reset is right."""
     usable = [
         r
         for r in readings
@@ -85,7 +90,11 @@ def newest_reading(
     usable = [
         r for r in usable if r.observed_at or (r.utilization_percent, r.resets_at) not in observed
     ]
-    return max(usable, key=lambda r: r.effective_at, default=None)
+    newest = max(usable, key=lambda r: r.effective_at, default=None)
+    if newest is None or newest.observed_at is not None:
+        return newest
+    same_window = [r for r in usable if r.resets_at == newest.resets_at]
+    return max(same_window, key=lambda r: (r.utilization_percent, r.effective_at))
 
 
 def weekly_usage(

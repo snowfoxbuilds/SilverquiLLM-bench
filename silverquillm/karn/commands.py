@@ -588,12 +588,13 @@ def usage_reset(ctx, agent, slots, state_root):
 
     Every reading and all spend up to now stops counting toward the weekly usage and the Fable
     limit of the slots and of every other slot on the same subscription account, and the
-    Cooldowns their Usage Limits wrote are removed. The next run's reading sets the new window.
+    Cooldowns their Usage Limits wrote are removed, even one lengthened since; other Cooldowns
+    stay. The next run's reading sets the new window.
     """
     from datetime import UTC, datetime
 
     from .login_pool import logins_root
-    from .usage_limit import account_directories, note_reset
+    from .usage_limit import note_reset, slots_of_account
 
     state_root = _login_state_root(ctx, state_root)
     plugin_id = AGENTS[agent]
@@ -602,14 +603,16 @@ def usage_reset(ctx, agent, slots, state_root):
     now = datetime.now(UTC)
     found = {}
     for name in names:
-        found.update(account_directories(pool_root / name, f"{plugin_id}/{name}", now=now))
+        found.update(slots_of_account(pool_root / name, f"{plugin_id}/{name}", now=now))
     try:
-        for ref, directory in found.items():
-            removed = note_reset(directory, now=now)
-            click.echo(
-                f"{ref}: usage counts from now"
-                + (f"; {removed} usage-limit cooldown(s) removed" if removed else "")
-            )
+        for ref, slot in found.items():
+            click.echo(f"{ref}: usage counts from now")
+            for hold in note_reset(slot.directory, now=now):
+                scope = "Fable runs" if hold.scope == "fable" else "every run"
+                click.echo(
+                    f"{ref}: removed the usage-limit cooldown on {scope}"
+                    f" until {_local_stamp(hold.end)}"
+                )
     except (KarnError, OSError) as error:
         raise click.ClickException(str(error)) from None
 

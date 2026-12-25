@@ -157,7 +157,7 @@ Tell the host, naming any one slot of the account:
 silverquillm login usage-reset codex slot-1
 ```
 
-That drops every reading and all spend up to now for all slots of the account and removes their `usage-limit` Cooldowns; Cooldowns of your own stay.
+That drops every reading and all spend up to now for all slots of the account and removes their `usage-limit` Cooldowns, even one you have lengthened, naming each with its end; Cooldowns of your own stay.
 A Claude run in flight at that moment may still report a reading from before the reset when it ends, since Claude's readings carry no time; run the command again if that closes the slots.
 
 On a host that lists `[model_server] gpu_slots`, a GPU Slot takes Cooldowns the same way, to keep its GPUs free for other work at set times; it is named by its `gpu_slots` value:

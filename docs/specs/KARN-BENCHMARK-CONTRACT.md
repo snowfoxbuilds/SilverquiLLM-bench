@@ -161,8 +161,12 @@ A failed check is reported and never fails the run or the judge, and one profile
 
 Which slots of a pool share an account is told from their stored logins: the organization or workspace id together with the user's id, since members of one organization have allowances of their own.
 A check and a sign-in keep the answer beside each stored login (`account.json`) as a digest keyed with a random secret of the host, so that slots can be compared and nothing says which account it is; neither the ids nor the digest is ever printed, recorded, or written outside the state root.
-The mark also says since when the slot is known to be on the account: other slots count its readings and spend only from then, and so does the slot itself after a change of account, which also removes the `usage-limit` Cooldowns the old account left on it.
-Only a sign-in changes a slot's account, so a login a run left without the ids keeps its mark; otherwise a slot whose login does not give both ids is treated as on an account of its own.
+Only a sign-in changes a slot's account.
+The mark says since when the slot is known to be on its account, and other slots count its readings and spend only from then; after a sign-in to another account the slot's own older ones no longer count for itself either, and the `usage-limit` Cooldowns they left are removed.
+Anything else that changes what the host can tell, such as a lost or replaced key, a refreshed login that gives an id differently, or one a run left without its ids, never removes a Cooldown or a slot's own readings; at most the slots count apart until the next comparison.
+A sign-in whose comparison failed is made up for by the next check, since it leaves a note beside the login until then.
+A check looks at a slot's mark once more while it holds the slot's Cooldown Schedule, so a slot signed in to another account during the check takes no Cooldown from the old one.
+A slot whose login never gave both ids is treated as on an account of its own.
 The check uses the same estimator as the monitor, so the figure the operator sees is the one that trips it; without a provider rate there is no estimate, and the limit never trips.
 Before a limited profile is released, the ending run's measurements are finalized from its telemetry and its native sessions, which are harvested before its login is, and recovery harvests a settled run's preserved sessions under the login lock; the check charges the run what its record will, in place of its provisional telemetry, so spend only the native sessions saw is held before another run can take the profile (2026-11-19).
 The check runs once more after the run's record is written, as a backstop.
@@ -172,6 +176,7 @@ A check finding a `usage-limit` Cooldown of the same scope already in force writ
 The limit gates only new runs: a run that starts below it may finish well past it, and the operator sets the ceiling with that headroom in mind; the usage of the subscription outside the bench appears only through the readings later runs bring.
 The operator may delete a `usage-limit` Cooldown like any other; the next release checks again, and trips again while the newest reading still stands.
 When the provider resets the usage early, `silverquillm login usage-reset` says so for the named profiles and every other one of their accounts: it records the moment beside each stored login (`usage-reset.json`), from which on only later readings and spend count, and removes their `usage-limit` Cooldowns, leaving the operator's own.
+A `usage-limit` Cooldown the operator lengthened or otherwise edited keeps its source, so it is removed too: it was a hold for usage the operator now says is gone, a hold for another reason is a Cooldown of the operator's own, and the command names each one it removes with its end.
 Such a reset is never guessed, since until the next reading nothing on the host shows it.
 In the target design a Provider Limit Stop, which only a resumable run can have, writes a Cooldown too, since the provider has just refused the profile ([Held and multi-leg runs](#held-and-multi-leg-runs); grilling 2026-11-29).
 It is a `provider-limit` Cooldown on every run of the whole profile, written before the stopped run releases the profile, so no run launches on that profile until the reset the stop reported.

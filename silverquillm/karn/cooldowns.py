@@ -363,9 +363,12 @@ def clear_schedule(directory: Path, *, now: datetime) -> int:
     return count[0]
 
 
-def remove_usage_limit_holds(directory: Path, *, now: datetime, wait: float | None = None) -> int:
-    """Remove the Cooldowns a Usage Limit wrote, once what they rest on no longer applies;
-    returns how many there were."""
+def remove_usage_limit_holds(
+    directory: Path, *, now: datetime, wait: float | None = None
+) -> list[Cooldown]:
+    """Remove the Cooldowns a Usage Limit wrote, once what they rest on no longer applies, and
+    return them. One the operator has lengthened keeps its source and goes too: a hold for
+    another reason is a Cooldown of the operator's own."""
     removed: list[Cooldown] = []
 
     def without(cooldowns: list[Cooldown]) -> list[Cooldown]:
@@ -373,7 +376,7 @@ def remove_usage_limit_holds(directory: Path, *, now: datetime, wait: float | No
         return [c for c in cooldowns if c.source != "usage-limit"]
 
     edit_schedule(directory, without, now=now, wait=wait)
-    return len(removed)
+    return removed
 
 
 def extend_hold(

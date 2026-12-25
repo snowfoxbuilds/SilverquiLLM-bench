@@ -166,8 +166,8 @@ class UsageInputs:
             for p in (own, *others)
             if p.account is not None and p.usage_reset and p.usage_reset >= p.account.since
         ]
-        changed = own.account.since if own.account is not None and own.account.changed else None
-        found = [(login, [changed, own.usage_reset])]
+        own_since = own.account.own_since if own.account is not None else None
+        found = [(login, [own_since, own.usage_reset])]
         found += [(other.ref, [other.account.since]) for other in others]
         return [
             (ref, max((m for m in (*since, *resets) if m is not None), default=None))
