@@ -327,8 +327,8 @@ def score_command(candidates, runs, each, bench_root, results_repo):
     entry: a review that names the entry's root cause finds all of them, and one that does not
     finds those its findings name, or one if they name none. Precision is `entries_found` /
     (`entries_found` + `false_claims`), so it counts a claim once, whatever the number of
-    cards. `neutral_share` is the share of neutral claims among all that were ruled on; they
-    are in neither recall nor precision.
+    cards. `neutral_share` is the share of neutral claims, counted by reason in `neutral`, among
+    all that were ruled on; they are in neither recall nor precision.
 
     `defect_recall` and `root_cause_recall` are the two parts of recall, each on its own. A root cause
     behind defects of several Review Items counts once, averaged over them, in the score and
@@ -369,6 +369,8 @@ def judge_accuracy_command(bench_root, results_repo):
     Accuracy counts only the answers on which the first two judges agree, in each direction.
     Findings in which both state a separate claim are counted as uncompared, and in no accuracy.
     Naming root causes is measured apart, over the labelled entries that both judges matched.
+    `labelled_by` repeats what the file says about who made the labels, and is null when it says
+    nothing; quote it with every figure.
     """
     from .accuracy import measure_accuracy, read_labels
     from .judging import benchmark_tier

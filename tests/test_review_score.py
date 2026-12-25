@@ -114,6 +114,9 @@ def test_a_hand_worked_score():
     assert (other["recall"], other["precision"]) == (0.25, 0.5)
     assert (other["items"], other["listed_root_causes"]) == (2, 1)
     assert other["review_f1"] == pytest.approx(1 / 3)
+    # The neutral report was on r02, and each share comes with the counts behind it.
+    assert (own["neutral"], own["neutral_share"]) == ({"inherited": 0.0, "out_of_scope": 0.0}, 0.0)
+    assert (other["neutral"], other["neutral_share"]) == (row["neutral"], 1 / 3)
 
 
 @pytest.mark.parametrize(

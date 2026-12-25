@@ -29,6 +29,7 @@ from .documents import (
     refuse,
     rows,
     sorted_unique,
+    text,
 )
 from .judging import select_reviews
 from .judgments import ENTRY_ID, read_judges
@@ -52,11 +53,21 @@ def _label(value: object, where: str) -> dict:
     return label
 
 
-def read_labels(path: Path) -> list[dict]:
-    labels = rows(read_document(path, {"labels"})["labels"], "labels", _label, minimum=1)
+@dataclass(frozen=True)
+class Labels:
+    rows: list[dict]
+    labelled_by: str | None = None
+    """Who made them, in the file's own words; None for a file that does not say."""
+
+
+def read_labels(path: Path) -> Labels:
+    document = read_document(path, {"labels"}, {"labelled_by"})
+    if "labelled_by" in document:
+        text(document["labelled_by"], "labelled_by")
+    labels = rows(document["labels"], "labels", _label, minimum=1)
     if len({(label["run_id"], label["finding"]) for label in labels}) != len(labels):
         refuse("labels", "a finding is labelled twice")
-    return labels
+    return Labels(labels, document.get("labelled_by"))
 
 
 @dataclass
@@ -103,14 +114,14 @@ def _labelled_entries(label: dict, defects: DefectList) -> set[str]:
     return found
 
 
-def measure_accuracy(results_repo: Path, labels: list[dict], tier: str) -> dict:
+def measure_accuracy(results_repo: Path, labels: Labels, tier: str) -> dict:
     """Both directions' accuracy where the first two judges agree, and how often the directions
     contradict each other. A defect's answer is checked only in a review labelled whole, since
     only then is it known which defects no Finding reports."""
     layout = Layout(results_repo)
     version = judging_version(read_judges(layout.judges))
     by_run: dict[str, dict[int, dict]] = defaultdict(dict)
-    for label in labels:
+    for label in labels.rows:
         by_run[label["run_id"]][label["finding"]] = label
     findings, defects_asked, causes = Direction(), Direction(), Direction()
     conflicts = compared = 0
@@ -171,6 +182,7 @@ def measure_accuracy(results_repo: Path, labels: list[dict], tier: str) -> dict:
                     first == second, first == (entry["id"] in present), f"{run_id} {entry['id']}"
                 )
     return {
+        "labelled_by": labels.labelled_by,
         "threshold": THRESHOLD,
         "finding_to_list": findings.to_dict(),
         "root_causes_named": causes.to_dict(),

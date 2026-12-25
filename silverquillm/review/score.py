@@ -227,6 +227,7 @@ class _Sum:
             "recall": _number(self.recall),
             "precision": _number(self.precision),
             "neutral_share": _number(_share(neutral, self.entries_found + self.false + neutral)),
+            "neutral": {reason: float(self.neutral[reason]) for reason in NEUTRAL_REASONS},
             "items": self.items,
             "listed_defects": self.listed,
             "defects_found": float(self.found),
@@ -370,7 +371,6 @@ def review_f1(
         "final": final,
         "provisional": total.pending > 0 and not final,
         "claims_never_ruled_on" if final else "pending_claims": float(total.pending),
-        "neutral": {reason: float(count) for reason, count in total.neutral.items()},
         "in_test_results": {
             "listed_entries": total.listed_in_test_results,
             "entries_found": float(total.in_test_results),
