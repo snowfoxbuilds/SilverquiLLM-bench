@@ -149,7 +149,7 @@ Everything private is under `reviews/fra-review/` in the Results Repo:
 | `items/<item>/defects.json` | Its Defect List |
 | `judgments/<candidate-hash>/<run-id>.json` | The judges' answers about one review |
 | `judges.json` | The three judges in use |
-| `labels.json` | Findings matched with the Defect Lists by hand, which the judges are measured against |
+| `labels.json` | Findings matched with the Defect Lists by two model readers, the operator deciding what the rules leave open; the judges are measured against them, and the file says who made them |
 
 - A Review Item's id is opaque (`r01`, `p01`), so it says nothing about the implementation in a queue or a Run Record.
 - A confirmed entry gives its root cause an opaque id (`c01`), shared by the entries of other Review Items with the same cause and by none of its own (grilling 2026-12-23).
@@ -189,7 +189,7 @@ F0.5 = 1.25 × Precision × Recall / (0.25 × Precision + Recall)
 ```
 
 All of them are aggregates over the Review Set (grilling 2026-12-22).
-Defects Found, Right Claims and False Claims are averaged over the candidate's reviews of each Review Item, then summed over the ten.
+Defects Found and Right, False and Neutral Claims are averaged over the candidate's reviews of each Review Item, then summed over the ten.
 Root Causes Named is averaged for each distinct cause instead: the share of the item's reviews that name it, averaged over the scored items that have it, then summed over the causes (grilling 2026-12-23).
 A single review has only Review Counts, its defects found, entries missed, root causes named, False Claims and pending claims, because a clean Review Item has no defects to divide by.
 
@@ -200,6 +200,7 @@ A single review has only Review Counts, its defects found, entries missed, root 
 | Root Causes Named | Distinct root causes of listed defects that a review names |
 | Right Claims | Distinct confirmed entries a review reports, one for each whatever the number of cards it affects |
 | False Claims | Distinct refuted claims a review makes; repeating one costs once |
+| Neutral Claims | Distinct neutral entries a review reports |
 
 Judges say which entries a review reports and which of their root causes it names; the cards then follow from the entry and the Findings alone (grilling 2026-12-24):
 
@@ -222,7 +223,8 @@ With one False Claim beside it, the first review has a precision of 1/2 and a Re
 - A candidate without a Right Claim scores 0, whether it was silent or wrong, and a perfect review scores 1.
 - In recall, all defects weigh the same, and each distinct root cause behind them adds one point, so a cause behind n listed defects, over all items, is worth n + 1 (grilling 2026-12-23, 2026-12-24).
   With one cause behind one defect in each of two items, both always found, naming the cause in every review gives a recall of (2 + 1) / 3 = 1, and only in the reviews of one item (2 + ½) / 3 = 5/6, however many reviews each item has.
-- Neutral claims are true but not asked for, so they are in neither recall nor precision; their share of all the claims that were ruled on is shown beside the score (grilling 2026-12-25).
+- Neutral claims are true but not asked for, so they are in neither recall nor precision (grilling 2026-12-25).
+  Beside the score stands the neutral share, Neutral Claims / (Right Claims + False Claims + Neutral Claims), which a candidate without any of the three does not have.
 - The share of listed defects found and the share of root causes named are shown apart too, with the counts behind every figure; a candidate that made no right or false claim has no precision.
 - Pending claims are left out but counted, and make a score provisional until the benchmark is Released; then none can be adjudicated any more, so the score is final and shows their number (grilling 2026-12-23).
 - Results also show each reviewer on implementations from its own model family and from the other.
@@ -255,17 +257,34 @@ The pilot runs in this order (grilling 2026-12-22):
 
 Until release, later candidates may be published as provisional while their new claims are pending.
 
-The completeness test asks whether the lists hold at least 95% of the defects that strong reviewers report (grilling 2026-12-25):
+The completeness test asks, for the Claude and the GPT family apart, whether the lists hold more than 95% of the defects that strong reviewers of that family report (grilling 2026-12-25).
+A pooled figure could hide what only one family finds.
 
-1. Freeze the lists, then judge and adjudicate reviews whose claims played no part in making them.
-2. Take the distinct defects these reviews report, one for each root cause in each Review Item, whether they were listed or are confirmed only now, in the order the reviews are judged.
-3. The lists pass when none of the first 60 was missing, or at most two of the first 125.
-   Lists that lack 5% or more of what the reviews report would pass either one less than 5% of the time.
+1. Freeze one version of the Defect Lists, with every claim ruled on.
+   Both families are tested against it, even when the first one uncovers entries that the second reports too.
+2. Before any ruling on them is seen, record that version, a set of fresh reviews for each family, and a random seed.
+   Fresh means that their claims played no part in making the lists.
+3. Judge these reviews and adjudicate their claims.
+   A family's population is the distinct (Review Item, root cause) pairs of the confirmed defects its set reports, whether they were on the frozen lists or are confirmed only now.
+4. Sort the pairs and draw 125 of them uniformly with the seed.
+   The family passes when at most two of the 125 were not confirmed on the frozen lists.
 
-- The Claude and GPT families are tested apart, since a pooled figure can hide what only one of them finds.
-- What was missing joins the lists either way.
-  After a failure the test is repeated once, with further reviews; after a second one the results are published with the measured share.
-- The test says nothing about defects that no reviewer finds.
+If 5% or more of the population were missing from the frozen lists, a family would pass less than 5% of the time.
+That holds for this one sample size and cutoff alone: a second chance to pass, such as an earlier look at a smaller sample, would raise it.
+
+| Pairs in the population | Missing from the frozen lists | Result |
+| --- | --- | --- |
+| 300, of which 125 drawn | 2 of 125 | Passed |
+| 300, of which 125 drawn | 3 of 125 | Failed |
+| 96 | 0 of 96 | Untested: the counts are reported, and no claim is made about the threshold |
+| 300, then 280 from fresh reviews on the amended lists | 4 of 125, then 1 of 125 | Passed on the retry, reported with the first result |
+
+- What was missing joins the lists after both families are done.
+- A family that fails is tested once more at most, on the amended lists, frozen again, with other fresh reviews and a new seed; its first result is kept and reported beside the second.
+  The bound holds for each test by itself and not for the two together, so a pass on the retry is never reported alone.
+  After a second failure the results are published with the measured share.
+- The bound covers what the named reviews of that family report, and says nothing about defects that such reviewers do not find.
+- The record holds the frozen version, the reviews, the seed, the pairs and the sample, so that anyone can repeat the decision.
 
 ### Benchmark Tiers
 

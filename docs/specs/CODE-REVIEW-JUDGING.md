@@ -76,6 +76,7 @@ About 100 labelled Findings from the pilot check the judges, which must be at le
 Two model readers make the labels, each matching every Finding with the list without seeing the other's answers, the judges' answers or the entries' statuses (grilling 2026-12-25).
 Where both agree and are sure, their answer is the label; the rest is settled by these rules or by a test, and the operator decides only what those leave open.
 A reader may share a blind spot with a judge of its own model family, so every accuracy figure says that models made the labels.
+`labels.json` names their makers in `labelled_by`, and the accuracy report repeats it; for a file without it, the report gives the source as unknown.
 A label names every entry the Finding reports and those whose root cause it names, and says whether it also claims something no entry covers, so a claim that both judges leave out counts against them.
 Naming root causes is the finer call, and it alone can earn every card an entry affects, so its accuracy is measured apart, against the same 95%, over the entries that both judges matched and the label confirms, where they agree on the naming.
 Findings in which both state a separate claim are counted apart and are no part of the accuracy, since nothing shows whether the two mean the same claim; with no other labelled Finding there is no result.
