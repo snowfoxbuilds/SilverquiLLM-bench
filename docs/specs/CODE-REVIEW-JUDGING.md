@@ -1,6 +1,6 @@
 Status: DRAFT
 
-Last updated: 2026-12-24
+Last updated: 2026-12-25
 
 # Code Review Judging
 
@@ -37,7 +37,7 @@ Reporting a defect and naming its root cause are two tests (grilling 2026-12-23)
 | "Protection is broken" | No | No |
 
 In this table and in the judges' questions, a listed defect is one Defect List entry: a root cause with every card it affects.
-No judge is asked which of those cards a review found; that follows from the cards its Findings name ([Net Review Score](CODE-REVIEW-BENCHMARK.md#net-review-score)).
+No judge is asked which of those cards a review found; that follows from the cards its Findings name ([Review F1](CODE-REVIEW-BENCHMARK.md#review-f1)).
 
 A Finding with the right misbehaviour and a wrong explanation reports the defect, and the explanation is no False Claim; a separate claim in it is judged as any other.
 A Finding names the root cause of the entry its own claim became, so a claim with a wrong or narrower cause is merged into an entry that words it rightly before that is confirmed.
@@ -72,11 +72,14 @@ Each question is asked in a session of its own, with every tool its CLI can turn
 The judges run on the same subscription logins as other runs (grilling 2026-12-22).
 Their answers are kept beside the Run Record as Regrades are, and the Findings in the record never change.
 
-About 100 hand-labelled Findings from the pilot check the judges, which must be at least 95% accurate where they agree; otherwise stronger judges replace them.
+About 100 labelled Findings from the pilot check the judges, which must be at least 95% accurate where they agree; otherwise stronger judges replace them.
+Two model readers make the labels, each matching every Finding with the list without seeing the other's answers, the judges' answers or the entries' statuses (grilling 2026-12-25).
+Where both agree and are sure, their answer is the label; the rest is settled by these rules or by a test, and the operator decides only what those leave open.
+A reader may share a blind spot with a judge of its own model family, so every accuracy figure says that models made the labels.
 A label names every entry the Finding reports and those whose root cause it names, and says whether it also claims something no entry covers, so a claim that both judges leave out counts against them.
 Naming root causes is the finer call, and it alone can earn every card an entry affects, so its accuracy is measured apart, against the same 95%, over the entries that both judges matched and the label confirms, where they agree on the naming.
 Findings in which both state a separate claim are counted apart and are no part of the accuracy, since nothing shows whether the two mean the same claim; with no other labelled Finding there is no result.
-After an entry is split, only a person can say which part a Finding reports, so a label naming it must be made again.
+After an entry is split, no code can say which part a Finding reports, so a label naming it must be made again.
 
 ### Adjudication
 
@@ -100,7 +103,7 @@ The baseline tells a defect the change introduced from an older one, which the o
   When a target card misbehaves and the fix lies in a target card or the engine, the origin does not matter and the claim is confirmed.
 - Refuted: it becomes a known false claim.
   This takes a test showing the correct behaviour or a rule showing the claim is wrong.
-- Affecting no card: a claim about an engine behavior the change broke, when no card misbehaves because of it, becomes a neutral entry, as out of scope (grilling 2026-12-24).
+- Affecting no card: a claim about an engine fault, when no card goes wrong because of it, becomes a neutral entry, as out of scope, even if the change caused it (grilling 2026-12-24).
   A test must have looked for an affected card first; until then the claim stays pending.
 - Out of scope: a claim about style, missing tests, multiplayer or hypothetical cards becomes a neutral entry, since it breaks the prompt's rules without being false; it is counted and shown.
 - Hidden behind another defect: a claim about a defect that shows only after another is fixed becomes a neutral entry too, as out of scope, since it is true of the code but no game can demonstrate it (grilling 2026-12-23).

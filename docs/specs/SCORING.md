@@ -10,7 +10,7 @@ How a Benchmark Run is scored: the Net Card Score headline, the test classes and
 
 The grader runs a benchmark's Audited Tests against the agent's harvested Workspace after the container exits.
 Agent tests are harvested as artifacts but never scored, and comparisons between harnesses or guidance are made across separate runs, not as scoring categories.
-Code reviews are judged and not graded: their Net Review Score is in [Code Review Benchmark](CODE-REVIEW-BENCHMARK.md).
+Code reviews are judged and not graded: their Review F1 is in [Code Review Benchmark](CODE-REVIEW-BENCHMARK.md).
 The headline answers one question in units of working cards: how many more cards work after the agent's changes than before (grilling 2026-10-14).
 
 ## Design

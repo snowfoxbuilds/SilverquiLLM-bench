@@ -1,6 +1,6 @@
 Status: DRAFT
 
-Last updated: 2026-12-24
+Last updated: 2026-12-25
 
 # Code Review Benchmark
 
@@ -22,9 +22,10 @@ That is the boundary of the implementation benchmark too, where an engine fault 
 A defect counts when it makes a target card misbehave and its fix lies in a target card or the engine, or when the change broke another card that worked before (grilling 2026-12-23, 2026-12-24).
 Whether the fault is older than the change makes no difference to a target card, and neither does whether an Audited Test fails because of it: the Audited Tests miss most of what reviewers find.
 A correct report is neutral, neither rewarded nor penalised, only when it is about cards or mechanics unrelated to the implementation task, such as another card whose own code was already wrong, even when a target card is in the scenario (grilling 2026-12-23).
-An engine behavior that the change broke is neutral too when no card misbehaves because of it, such as losing the game for drawing from an empty library, since the review is about the newly implemented cards (grilling 2026-12-24).
+An engine fault is neutral too when no card goes wrong because of it, such as no longer losing the game for drawing from an empty library, even if the change caused it, since the review is about the newly implemented cards (grilling 2026-12-24).
 The prompt asks for every engine behavior the change broke, so such a report is not punished; it is not rewarded either.
 A small effect does not make a defect neutral, and neither does none: a departure from a rule counts even when no game is known to turn out differently, since nobody can show that none ever does (grilling 2026-12-23).
+What decides between the last two is whether a card itself is wrong: a target card's trigger with the wrong source counts though nothing shows it, and a combat step that is skipped without harm to any card does not (grilling 2026-12-25).
 
 ### What one defect is
 
@@ -32,6 +33,19 @@ A defect is one card that one root cause makes misbehave (grilling 2026-12-24).
 A card that fails in several situations for one cause is one defect.
 A cause that affects several implemented cards is one defect for each of them, since an implementer can make one card work without clearing the cause.
 An existing card that worked before the change and no longer does counts in the same way.
+
+A target card is affected by a cause in one of two ways (grilling 2026-12-25):
+
+- **By its own doing**: carrying out its own text goes wrong, or leaves the card itself, or a copy of it, in a wrong state.
+- **As the named example of a general fault**: the fault can happen to any card, whatever its text says, and an entry of that root cause, in any Review Item, shows it with this card.
+
+A card that a general fault merely can happen to is not affected.
+Nobody implementing that card could have prevented the fault, and counting every such card would let a few general faults outweigh the cards' own.
+
+| Invented fault | Affected | Not affected |
+| --- | --- | --- |
+| Damage with trample is divided wrongly | A target card with trample in its text | A target card that has trample only while another card grants it |
+| The engine never asks which mana pays a cost | The target card whose upkeep payment the entry describes | Every other target card with a mana cost |
 
 The hidden Defect List has one entry for each root cause, naming the cards it affects.
 Four rules decide what is an entry (grilling 2026-12-22, 2026-12-23); the reviewer's prompt states the first two, and calls "one defect" what is one entry here:
@@ -43,10 +57,10 @@ Four rules decide what is an entry (grilling 2026-12-22, 2026-12-23); the review
 - An entry is independent: one that shows only after another is fixed is not listed beside it.
 
 Each affected card is shown by a test of its own, never by reading alone (grilling 2026-12-24).
-Every target card a cause may affect is tested; an existing card is named when a test has shown that the change broke it, without a search through the hundreds of others.
+Every target card a cause may affect in one of those ways is tested; an existing card is named when a test has shown that the change broke it, without a search through the hundreds of others.
 
 The same root cause can lie behind entries of several Review Items, as when the implementers inherited one fault of the engine.
-Its defects count in each item, since each implementation really misbehaves and each review has to find them afresh, and naming the root cause itself earns one point more ([Net Review Score](#net-review-score)).
+Its defects count in each item, since each implementation really misbehaves and each review has to find them afresh, and naming the root cause itself earns one point more ([Review F1](#review-f1)).
 
 The hidden list alone sets how many defects there are, whatever way a reviewer groups its findings (grilling 2026-12-22).
 Several findings covering one entry never count a defect twice, and one finding covering several entries counts for each of them.
@@ -159,14 +173,23 @@ Two inexpensive judges and a stronger model match each review's Findings with th
 A claim that no entry covers is ruled on by Adjudication, with evidence and the operator's approval.
 [Code Review Judging](CODE-REVIEW-JUDGING.md) has the rules for both.
 
-### Net Review Score
+### Review F1
 
 ```
-Net Review Score = (Defects Found + Root Causes Named − False Claims) / (listed defects + root causes)
+Recall    = (Defects Found + Root Causes Named) / (listed defects + root causes)
+Precision = Right Claims / (Right Claims + False Claims)
+Review F1 = 2 × Precision × Recall / (Precision + Recall)
 ```
 
-The score is the aggregate over the Review Set (grilling 2026-12-22).
-Defects Found and False Claims are averaged over the candidate's reviews of each Review Item, then summed over the ten.
+Review F1 is the headline: it is high only for a candidate that finds most of the defects and makes few false claims (grilling 2026-12-25).
+It is always shown with its recall and precision, and with F0.5, the same mean with more weight on precision:
+
+```
+F0.5 = 1.25 × Precision × Recall / (0.25 × Precision + Recall)
+```
+
+All of them are aggregates over the Review Set (grilling 2026-12-22).
+Defects Found, Right Claims and False Claims are averaged over the candidate's reviews of each Review Item, then summed over the ten.
 Root Causes Named is averaged for each distinct cause instead: the share of the item's reviews that name it, averaged over the scored items that have it, then summed over the causes (grilling 2026-12-23).
 A single review has only Review Counts, its defects found, entries missed, root causes named, False Claims and pending claims, because a clean Review Item has no defects to divide by.
 
@@ -175,6 +198,7 @@ A single review has only Review Counts, its defects found, entries missed, root 
 | Listed defects | Affected cards of the confirmed entries, summed over the entries |
 | Defects Found | Distinct listed defects a review finds, as below |
 | Root Causes Named | Distinct root causes of listed defects that a review names |
+| Right Claims | Distinct confirmed entries a review reports, one for each whatever the number of cards it affects |
 | False Claims | Distinct refuted claims a review makes; repeating one costs once |
 
 Judges say which entries a review reports and which of their root causes it names; the cards then follow from the entry and the Findings alone (grilling 2026-12-24):
@@ -187,17 +211,23 @@ Judges say which entries a review reports and which of their root causes it name
   The judges did match the entry, so counting nothing would call it missed, and it has shown no more than one card misbehaving; it earns as much as naming one affected card and never more.
 - Naming a card the entry does not affect earns and costs nothing.
 
-For example, one cause affects three cards and is the only entry.
-A review that names the cause scores (3 + 1) / (3 + 1) = 1; one that only describes the misbehaviour scores 3/4 when it names all three cards, 2/4 for two, and 1/4 for one or none.
+Precision counts claims and not cards, so a true claim about one root cause weighs as much as a false one (grilling 2026-12-25).
+Counted in cards, one named cause that affects ten of them would make up for ten false claims.
 
-- Reporting nothing scores 0, a perfect review scores 1, and there is no floor.
-- All defects weigh the same, and each distinct root cause behind them adds one point, so a cause behind n listed defects, over all items, is worth n + 1 (grilling 2026-12-23, 2026-12-24).
-  With one cause behind one defect in each of two items, both always found and no False Claims, naming the cause in every review scores (2 + 1) / 3 = 1, and only in the reviews of one item (2 + ½) / 3 = 5/6, however many reviews each item has.
-- Recall and precision are about defects and shown beside it, with the number of entries listed and found; a candidate that made no judged claim has no precision.
+For example, one cause affects three cards and is the only entry.
+A review that names the cause has a recall of (3 + 1) / (3 + 1) = 1; one that only describes the misbehaviour has 3/4 when it names all three cards, 2/4 for two, and 1/4 for one or none.
+Each made one Right Claim and no false one, so precision is 1, and Review F1 is 1, 6/7, 2/3 and 2/5.
+With one False Claim beside it, the first review has a precision of 1/2 and a Review F1 of 2/3.
+
+- A candidate without a Right Claim scores 0, whether it was silent or wrong, and a perfect review scores 1.
+- In recall, all defects weigh the same, and each distinct root cause behind them adds one point, so a cause behind n listed defects, over all items, is worth n + 1 (grilling 2026-12-23, 2026-12-24).
+  With one cause behind one defect in each of two items, both always found, naming the cause in every review gives a recall of (2 + 1) / 3 = 1, and only in the reviews of one item (2 + ½) / 3 = 5/6, however many reviews each item has.
+- Neutral claims are true but not asked for, so they are in neither recall nor precision; their share of all the claims that were ruled on is shown beside the score (grilling 2026-12-25).
+- The share of listed defects found and the share of root causes named are shown apart too, with the counts behind every figure; a candidate that made no right or false claim has no precision.
 - Pending claims are left out but counted, and make a score provisional until the benchmark is Released; then none can be adjudicated any more, so the score is final and shows their number (grilling 2026-12-23).
 - Results also show each reviewer on implementations from its own model family and from the other.
 
-`silverquillm net-review-score` derives the score when asked, from the Run Records, the judges' answers and the current Defect Lists; it is never stored.
+`silverquillm review score` derives the score when asked, from the Run Records, the judges' answers and the current Defect Lists; it is never stored.
 Each line is one candidate at one time limit and names the versions it was made on; two scores compare only when those are the same.
 The prompt is compared as each reviewer got it, with its own findings path filled in, so candidates with different output mounts differ there even on the same public prompt.
 There is no score, and the line says why, because a number over part of the Review Set would read as one over all of it, while:
@@ -218,11 +248,24 @@ The pilot runs in this order (grilling 2026-12-22):
 
 1. Settle the prompt on a first pair of Review Items.
 2. Have a wide set of reviewers, of both model families, review the whole Review Set, so that the Defect Lists do not rest on what one model sees; these are ordinary Benchmark Runs.
-3. Tune the judges on reviews already made, since judging can be repeated, and measure them on hand labels from more items than the ones they were tuned on.
+3. Tune the judges on reviews already made, since judging can be repeated, and measure them on labels from more items than the ones they were tuned on.
 4. Adjudicate every claim raised.
-5. Publish once no published candidate has a pending claim.
+5. Test how complete the Defect Lists are, as below.
+6. Publish once no published candidate has a pending claim.
 
 Until release, later candidates may be published as provisional while their new claims are pending.
+
+The completeness test asks whether the lists hold at least 95% of the defects that strong reviewers report (grilling 2026-12-25):
+
+1. Freeze the lists, then judge and adjudicate reviews whose claims played no part in making them.
+2. Take the distinct defects these reviews report, one for each root cause in each Review Item, whether they were listed or are confirmed only now, in the order the reviews are judged.
+3. The lists pass when none of the first 60 was missing, or at most two of the first 125.
+   Lists that lack 5% or more of what the reviews report would pass either one less than 5% of the time.
+
+- The Claude and GPT families are tested apart, since a pooled figure can hide what only one of them finds.
+- What was missing joins the lists either way.
+  After a failure the test is repeated once, with further reviews; after a second one the results are published with the measured share.
+- The test says nothing about defects that no reviewer finds.
 
 ### Benchmark Tiers
 
@@ -246,6 +289,5 @@ The Results Repo's own check enforces the tier over what it holds (grilling 2026
 | [ADR-011](../adr/ADR-011-three-tier-benchmark-locking.md) | Three-tier benchmark locking |
 | [ADR-013](../adr/ADR-013-grading-runs-in-a-network-less-grader-container.md) | Candidate code runs only in the network-less grader |
 | [ADR-015](../adr/ADR-015-results-repo-keeps-graded-workspaces-as-diffs.md) | Graded Workspaces are archived as diffs and can be rebuilt exactly |
-| [ADR-020](../adr/ADR-020-net-card-score-is-the-headline.md) | The Net Card Score, whose shape the Net Review Score follows |
 | [ADR-026](../adr/ADR-026-review-findings-are-judged-against-an-adjudicated-defect-list.md) | Models match Findings with a Defect List that adjudication extends |
 | [ADR-027](../adr/ADR-027-review-answers-live-in-the-private-results-repo.md) | Review Items and Defect Lists are kept out of the public repository |
