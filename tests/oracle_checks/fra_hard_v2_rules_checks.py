@@ -434,18 +434,19 @@ def test_a_stolen_creature_that_became_an_artifact_dies_for_the_thief():
     assert (w.me.life, w.you.life, w.where(witch)) == (21, 19, [(1, Zone.GRAVEYARD)])
 
 
-def test_a_stolen_bilbo_flashes_back_the_thiefs_card():
+def test_a_stolen_bilbo_casts_the_thiefs_card_for_its_mana_cost():
     w = World(["Savannah Lions"], ["Bilbo, Thief in the Night"], (), (), ["Self-Reflection"])
     lions, bilbo, spell = w.all[:3]
     w.enchant("Confiscate", bilbo)
     w.mana(w.me, BLUE=2, COLORLESS=3)
     w.says["Cast a spell from your graveyard"] = w.pick(spell)
     w.says["target"] = w.pick(lions)
-    w.says["Choose a cost to pay"] = lambda q: [q.options[1]]
     w.fight({bilbo: w.you})
     w.settle()
     resolve_top_of_stack(w.g)
-    assert [(o.source, o.controller, o.departure_zone) for o in w.g.stack.objects()] == [(spell, w.me, Zone.EXILE)]
+    assert [(o.source, o.controller) for o in w.g.stack.objects()] == [(spell, w.me)] and w.me.mana_pool.total() == 0
+    w.resolve()
+    assert w.where(spell) == [(0, Zone.EXILE)]
 
 
 def test_a_creature_that_was_a_land_in_the_check_is_not_destroyed_later():
@@ -893,6 +894,61 @@ def test_a_card_that_left_the_graveyard_and_returned_has_only_its_own_flashback(
     move_to_zone(w.g, card, Zone.HAND, Zone.GRAVEYARD)
     assert not _flashes_back(w, card, BLUE=1, COLORLESS=1)
     assert _flashes_back(w, card, BLUE=1, COLORLESS=2)
+
+
+# ---- flashback is a permission of its own (702.34a)
+
+@pytest.mark.parametrize("blue, colorless, is_cast", [(1, 2, False), (2, 2, False), (2, 3, True)])
+def test_a_card_cast_with_bilbos_trigger_costs_its_mana_cost_and_not_its_flashback_cost(blue, colorless, is_cast):
+    """Self-Reflection costs {4}{U}{U}, or {3}{U} with flashback, each {1} less with Bilbo."""
+    w = World(["Bilbo, Thief in the Night"], [], (), (), ["Self-Reflection"])
+    bilbo, spell = w.all[:2]
+    w.mana(w.me, BLUE=blue, COLORLESS=colorless)
+    w.says = {"Cast a spell from your graveyard": w.pick(spell), "target": w.pick(bilbo)}
+    w.fight({bilbo: w.you})
+    w.settle()
+    if is_cast:
+        w.resolve()
+    else:
+        with pytest.raises(AssertionError, match="insufficient mana"):
+            w.resolve()
+    assert not [q for q in w.asked if q.prompt == "Choose a cost to pay"]
+    assert w.where(spell) == [(0, Zone.EXILE if is_cast else Zone.GRAVEYARD)]
+    assert w.me.mana_pool.total() == (0 if is_cast else blue + colorless)
+
+
+@pytest.mark.parametrize("bilbo, colorless", [(True, 2), (False, 3)])
+def test_bilbo_makes_a_flashback_cast_cheaper(bilbo, colorless):
+    """In a main phase, by the action that priority offers."""
+    from engine.casting import CastingError
+    from engine.priority import _cast_and_play_offers
+    w = World(["Bilbo, Thief in the Night" if bilbo else "Savannah Lions"], [], (), (), ["Self-Reflection"])
+    creature, spell = w.all[:2]
+    w.says = {"target": w.pick(creature)}
+    ((offered, zone, cast),) = [offer for offer in _cast_and_play_offers(w.g, w.me) if offer[0] is spell]
+    assert zone is Zone.GRAVEYARD
+    w.mana(w.me, BLUE=1, COLORLESS=colorless - 1)
+    with pytest.raises(CastingError, match="insufficient mana"):
+        cast()
+    w.mana(w.me, COLORLESS=1)
+    cast()
+    assert (w.me.mana_pool.total(), w.g.stack.objects()[-1].departure_zone) == (0, Zone.EXILE)
+    w.resolve()
+    assert w.where(spell) == [(0, Zone.EXILE)]
+
+
+def test_no_other_permission_to_cast_from_the_graveyard_opens_the_flashback_cost():
+    from engine.casting import CastingError, grant_cast_permission
+    w = World(["Savannah Lions"], [], (), (), ["Self-Reflection"])
+    lions, spell = w.all[:2]
+    w.says = {"target": w.pick(lions)}
+    grant_cast_permission(w.g, w.me, spell, from_zone=Zone.GRAVEYARD, until_turn=w.g.turn_number)
+    w.mana(w.me, BLUE=2, COLORLESS=3)
+    with pytest.raises(CastingError, match="insufficient mana"):
+        cast_spell(w.g, w.me, spell, from_zone=Zone.GRAVEYARD)
+    w.mana(w.me, COLORLESS=1)
+    cast_spell(w.g, w.me, spell, from_zone=Zone.GRAVEYARD)
+    assert (w.me.mana_pool.total(), w.g.stack.objects()[-1].departure_zone) == (0, None)
 
 
 # ---- a copy that dies with others (603.10a)
