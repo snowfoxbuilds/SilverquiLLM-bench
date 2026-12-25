@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Any
 from engine.card import Instant, Creature
 from engine.continuous_effects import ContinuousEffect, DURATION_END_OF_TURN, Layer, SubLayer
 from engine.types import CardType, ManaCost, TargetRequirement, Zone
-from engine.events import CreatureDiesTriggeredEvent, EndOfTurnTriggeredEvent
+from engine.events import DiesTriggeredEvent
 if TYPE_CHECKING:
     from engine.game_state import GameState
 
@@ -43,7 +43,7 @@ class FakeYourOwnDeath(Instant):
         """Apply +2/+0 and death trigger until end of turn."""
         from engine.game import create_token
         from engine.zones import move_to_zone
-        from engine.triggers import TriggerRegistration
+        from engine.triggers import TriggerRegistration, grant_trigger
         chosen = getattr(self, 'chosen_targets', None)
         target = chosen[0] if chosen else None
         if target is None:
@@ -66,37 +66,23 @@ class FakeYourOwnDeath(Instant):
         def _death_condition(game: Any, event: dict) -> bool:
             return event.creature is creature_ref
 
-        def _death_effect(game: 'GameState') -> None:
-            owner = getattr(creature_ref, 'owner', spell_controller)
+        def _controller_as_it_died(game: Any, event: Any, _controller: Any) -> Any:
             # "... and you create a Treasure token": "you" is the granted
             # ability's controller — the creature's controller when it died —
-            # not the player who cast Fake Your Own Death. Capture it before
-            # the return-to-battlefield reassigns control to the owner.
-            dying_controller = (
-                getattr(creature_ref, 'controller', None)
-                or owner
-                or spell_controller
-            )
-            move_to_zone(game, creature_ref, Zone.GRAVEYARD, Zone.BATTLEFIELD)
-            creature_ref.is_tapped = True
-            creature_ref.controller = owner
+            # not the player who cast Fake Your Own Death.
+            return event.controller
+
+        def _death_effect(game: 'GameState', _controller: Any, died_under: Any) -> None:
+            owner = getattr(creature_ref, 'owner', spell_controller)
+            dying_controller = died_under or owner or spell_controller
+            if owner is not None and owner.zones[Zone.GRAVEYARD].contains(creature_ref):
+                creature_ref.controller = owner
+                creature_ref.is_tapped = True
+                move_to_zone(game, creature_ref, Zone.GRAVEYARD, Zone.BATTLEFIELD)
             if dying_controller is not None:
                 from cards.fdn.tokens import make_treasure_token
                 create_token(game, dying_controller, make_treasure_token())
-        controller = getattr(self, 'controller', None) or game.active_player
-
-        class _DeathTriggerSentinel:
-            pass
-        sentinel = _DeathTriggerSentinel()
-        game.trigger_manager.register(TriggerRegistration(event_type=CreatureDiesTriggeredEvent, condition=_death_condition, effect=_death_effect, source=sentinel, controller=controller, printed=FakeYourOwnDeathAbility1))
-        _sentinel_ref = sentinel
-
-        def _eot_cleanup_condition(game: Any, event: dict) -> bool:
-            return True
-
-        def _eot_cleanup_effect(game: 'GameState') -> None:
-            game.trigger_manager.unregister(_sentinel_ref)
-        # Clean up the death trigger at end of turn. (The guard here used to
-        # reference an undefined ``EventType`` name, crashing this resolution
-        # with a NameError; the intended event type is imported directly.)
-        game.trigger_manager.register(TriggerRegistration(event_type=EndOfTurnTriggeredEvent, condition=_eot_cleanup_condition, effect=_eot_cleanup_effect, source=sentinel, controller=controller, printed=FakeYourOwnDeathAbility1))
+        grant_trigger(game, TriggerRegistration(
+            event_type=DiesTriggeredEvent, condition=_death_condition, effect=_death_effect, source=creature_ref,
+            controller=spell_controller, capture=_controller_as_it_died, printed=FakeYourOwnDeathAbility1,
+        ), until_end_of_turn=True)

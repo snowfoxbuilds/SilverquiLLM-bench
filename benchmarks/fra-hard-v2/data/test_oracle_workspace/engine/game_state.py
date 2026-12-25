@@ -119,6 +119,7 @@ class GameState:
         self.refs: GameRefsRegistry = GameRefsRegistry()
         for seat, player in enumerate(players):
             self.refs.register_player(player, seat)
+            player.zones.share_battlefield(player, self)
         self.active_player_index: int = 0
         # Where the current step is in its lifecycle (see StepState), and its
         # open priority window, which holds the priority round.
@@ -151,11 +152,18 @@ class GameState:
         # Each battlefield stint's departure snapshot, keyed by the stint's
         # instance id; never overwritten (see engine.last_known.as_it_exists).
         self.last_known_by_stint: dict[int, LastKnownInformation] = {}
+        # The snapshots of permanents that are leaving at once, by identity
+        # (see engine.zones.leaving_together).
+        self.leaving_together: dict[int, LastKnownInformation] = {}
+        # The stack object whose effect is running, if any.
+        self.resolving: Any = None
         # Whether a creature died this turn (morbid, rule 700.4); cleared in
         # the cleanup step.
         self.creature_died_this_turn: bool = False
         # Cards holding a "cast it from your graveyard this turn" grant; cleanup ends them.
         self.graveyard_cast_grants: list[Any] = []
+        # The flashback that effects give cards until end of turn; cleanup ends it.
+        self.flashback_grants: list[Any] = []
         # Every token put onto the battlefield, in creation order, departed
         # ones included; a rollback undoes the tokens a rejected attempt made.
         self.created_tokens: list[Any] = []
@@ -168,6 +176,16 @@ class GameState:
     # ------------------------------------------------------------------
     # Player properties
     # ------------------------------------------------------------------
+
+    def controlled_permanents(self, player: Player) -> list[Any]:
+        """The permanents *player* controls, on any battlefield: one whose
+        control changed stays in its owner's zone."""
+        return [
+            obj
+            for holder in self.players
+            for obj in holder.zones[Zone.BATTLEFIELD].stored()
+            if (getattr(obj, "controller", None) or holder) is player
+        ]
 
     @property
     def active_player(self) -> Player:

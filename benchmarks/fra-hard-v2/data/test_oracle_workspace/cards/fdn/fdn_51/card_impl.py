@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from engine.card import Creature
-from engine.events import AttacksTriggeredEvent, EndOfTurnTriggeredEvent
+from engine.events import AttacksTriggeredEvent
 from engine.types import CardType, Keyword, ManaCost, TargetRequirement, Zone
 
 if TYPE_CHECKING:
@@ -51,6 +51,7 @@ class SphinxOfForgottenLore(Creature):
 
     def register_triggers(self, game: 'GameState') -> None:
         """Register attack trigger: grant flashback to instant/sorcery in graveyard."""
+        from engine.casting import grant_flashback
         from engine.stack import stint_checked_targets
         from engine.triggers import TriggerRegistration, choose_trigger_targets
         source = self
@@ -70,19 +71,7 @@ class SphinxOfForgottenLore(Creature):
                 description='Choose an instant or sorcery card to gain flashback', zone=Zone.GRAVEYARD)])
 
         def _attack_effect(game: 'GameState', targets: list[Any], context: Any) -> None:
-            ctrl = context.controller
             (chosen,) = stint_checked_targets(game, context, targets)
             if chosen is not None:
-                chosen.has_flashback = True
-                chosen.flashback_cost = getattr(chosen, 'mana_cost', None)
-
-                def _cleanup_flashback(game: Any, event: dict) -> bool:
-                    return True
-
-                def _remove_flashback(game: 'GameState') -> None:
-                    if hasattr(chosen, 'has_flashback'):
-                        chosen.has_flashback = False
-                    if hasattr(chosen, 'flashback_cost'):
-                        del chosen.flashback_cost
-                game.trigger_manager.register(TriggerRegistration(event_type=EndOfTurnTriggeredEvent, condition=_cleanup_flashback, effect=_remove_flashback, source=source, controller=ctrl, printed=SphinxOfForgottenLoreAbility3))
+                grant_flashback(game, chosen, chosen.mana_cost, SphinxOfForgottenLoreAbility3)
         game.trigger_manager.register(TriggerRegistration(event_type=AttacksTriggeredEvent, condition=_attack_condition, effect=_attack_effect, source=self, controller=controller, targeting=_targeting, printed=SphinxOfForgottenLoreAbility3))

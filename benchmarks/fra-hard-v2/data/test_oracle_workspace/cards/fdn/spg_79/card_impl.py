@@ -81,19 +81,20 @@ class BloomTender(Creature):
     def get_mana_abilities(self) -> list[ManaAbility]:
         source = self
 
+        def _colors(game: Any) -> set[Color]:
+            """The colors among the permanents the controller controls."""
+            if source.controller is None:
+                return set()
+            return {
+                color
+                for perm in game.get_battlefield(source.controller).get_all()
+                for color in _get_colors_of_permanent(perm)
+            }
+
         def _effect(game: Any) -> None:
             controller = source.controller
-            if controller is None:
-                return
-
-            # Scan all permanents the controller controls on the battlefield
-            bf = game.get_battlefield(controller)
-            colors_found: set[Color] = set()
-            for perm in bf.get_all():
-                colors_found |= _get_colors_of_permanent(perm)
-
             # Add one mana of each color found
-            for color in colors_found:
+            for color in _colors(game):
                 mana_type = _COLOR_TO_MANA.get(color)
                 if mana_type is not None:
                     controller.mana_pool.add(mana_type, 1)
@@ -104,4 +105,5 @@ class BloomTender(Creature):
             description="{T}: For each color among permanents you control, "
                         "add one mana of that color.",
             printed=BloomTenderAbility1,
+            most=lambda game: len(_colors(game)),
         )]

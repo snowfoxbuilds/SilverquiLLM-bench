@@ -1,0 +1,16 @@
+diff --git a/engine/turn.py b/engine/turn.py
+index 25b433d..611ae3c 100644
+--- a/engine/turn.py
++++ b/engine/turn.py
+@@ -41,10 +41,7 @@ def _do_untap_step(game: GameState) -> None:
+         if getattr(obj, "controller", player) is active
+     ]
+     for obj in controlled:
+-        # "doesn't untap during your untap step" (rule 502.3).
+-        stays_tapped = getattr(obj, "skip_untap", False) and not getattr(obj, "lost_abilities", False)
+-        if not stays_tapped:
+-            untap(game, obj)
++        untap(game, obj)
+         if hasattr(obj, "summoning_sick"):
+             obj.summoning_sick = False
+ 

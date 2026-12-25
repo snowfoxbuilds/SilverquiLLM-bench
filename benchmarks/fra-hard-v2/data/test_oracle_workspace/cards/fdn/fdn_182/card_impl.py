@@ -5,6 +5,7 @@ import random
 from typing import TYPE_CHECKING, Any
 from engine.card import ActivatedAbility, ArtifactCreature, Creature, ManaAbility
 from engine.types import CardType, Keyword, ManaCost, ManaType, Supertype, Zone
+from engine.zones import move_to_zone
 if TYPE_CHECKING:
     from engine.game_state import GameState
 
@@ -67,26 +68,9 @@ class ReassemblingSkeleton(Creature):
             graveyard = controller.zones[Zone.GRAVEYARD]
             if not graveyard.contains(source):
                 return
-            graveyard.remove(source)
             source.controller = controller
             source.is_tapped = True
-            source.damage_marked = 0
-            source.summoning_sick = True
-            # Clear accumulated state — return as a fresh creature. Routing
-            # through remove_counter zeroes both the live counts and their
-            # persistent base shadow fields, so the apply_all reset-then-reapply
-            # cycle doesn't resurrect them.
-            from engine.game import remove_counter
-
-            remove_counter(game, source, "+1/+1", getattr(source, "plus_one_counters", 0))
-            remove_counter(game, source, "-1/-1", getattr(source, "minus_one_counters", 0))
-            if isinstance(getattr(source, "_generic_counters", None), dict):
-                source._generic_counters.clear()
-            bf = game.get_battlefield(controller)
-            bf.add(source)
-            # Register triggers
-            if hasattr(source, "register_triggers"):
-                source.register_triggers(game)
+            move_to_zone(game, source, Zone.GRAVEYARD, Zone.BATTLEFIELD)
 
         return [ActivatedAbility(
             cost=_cost,

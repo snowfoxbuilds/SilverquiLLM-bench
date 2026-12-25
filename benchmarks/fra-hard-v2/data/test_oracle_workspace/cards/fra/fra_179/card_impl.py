@@ -1,6 +1,7 @@
 from engine.abilities import tap_cost
 from engine.card import ActivatedAbility, Land, ManaAbility
 from engine.card_queries import choose_object
+from engine.casting import pay_mana
 from engine.copying import become_copy
 from engine.protection import has_protection_from
 from engine.stack import same_stint, surviving_targets
@@ -40,23 +41,18 @@ class HallOfEchoes(Land):
 
     def get_activated_abilities(self):
         def legal_target(state, card, player):
-            return (state.get_battlefield(player).contains(card)
-                    and card.controller is player and CardType.CREATURE in card.card_types
+            return (card in state.controlled_permanents(player) and CardType.CREATURE in card.card_types
                     and not has_protection_from(card, self))
 
         def targeting(state, source, player):
-            options = [card for card in state.get_battlefield(player).get_all()
+            options = [card for card in state.controlled_permanents(player)
                        if legal_target(state, card, player)]
             if not options:
                 return None
             return [choose_object(state, player, options, "Target creature you control", source_card=self)]
 
         def cost(state, source):
-            mana = ManaCost(generic=5)
-            if not source.controller.mana_pool.can_pay(mana):
-                return False
-            source.controller.mana_pool.pay(mana)
-            return True
+            return pay_mana(state, source.controller, ManaCost(generic=5), self)
 
         def effect(state, targets, context):
             targets = surviving_targets(state, context, targets,
@@ -68,5 +64,4 @@ class HallOfEchoes(Land):
                 become_copy(state, self, targets[0])
 
         return [ActivatedAbility(cost, effect, "{5}: Copy target creature until end of turn",
-            targeting, lambda state, source, player: state.get_battlefield(player).contains(source)
-            and source.controller is player, printed=HallOfEchoesAbility2)]
+            targeting, lambda state, source, player: source in state.controlled_permanents(player), printed=HallOfEchoesAbility2)]

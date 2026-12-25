@@ -1,6 +1,8 @@
 import inspect
 
 from engine.card import ActivatedAbility, Instant
+from engine.card_queries import choose_order
+from engine.casting import pay_mana
 from engine.continuous_effects import ContinuousEffect, Layer
 from engine.game import gain_life, sacrifice
 from engine.types import CardType, ManaCost, Zone
@@ -33,7 +35,8 @@ class SupperForSpiders(Instant):
                  if CardType.CREATURE in card.card_types and not getattr(card, 'is_token', False)
                  and any(item is card and epoch == game.refs.zone_epoch(card) and turn == game.turn_number
                          for item, epoch, turn, creature in game.battlefield_deaths)]
-        for card in cards:
+        # They enter at once, so their controller orders their timestamps (rule 613.7m).
+        for card in choose_order(game, self.controller, cards, 'Order the cards you return', source_card=self):
             card.controller = self.controller
             original_subtypes = set(card.subtypes)
             original_getter = card.get_activated_abilities
@@ -42,14 +45,14 @@ class SupperForSpiders(Instant):
             def food_type(g, permanent=card):
                 permanent.card_types = {CardType.ARTIFACT}
                 permanent.subtypes = {'Food'}
+                # What is no creature has no power (rule 208.3).
+                permanent.modified_power = permanent.modified_toughness = 0
 
             def cost(g, source):
                 controller = source.controller
-                mana = ManaCost(generic=2)
-                if (not controller.zones[Zone.BATTLEFIELD].contains(source) or source.is_tapped
-                        or not controller.mana_pool.can_pay(mana)):
+                if (not any(g.get_battlefield(player).contains(source) for player in g.players)
+                        or not pay_mana(g, controller, ManaCost(generic=2), source) or source.is_tapped):
                     return False
-                controller.mana_pool.pay(mana)
                 source.is_tapped = True
                 sacrifice(g, controller, source)
                 return True

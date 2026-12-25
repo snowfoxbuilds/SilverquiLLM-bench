@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
-from engine.types import Color, ManaType
+from engine.types import Color, Keyword, ManaType
 
 if TYPE_CHECKING:
     pass
@@ -41,7 +41,7 @@ def get_colors(obj: Any) -> set[Color]:
 
     Colour is determined by:
     1. An explicit ``colors`` attribute (set or list of :class:`Color`).
-    2. The coloured pips in the object's ``mana_cost``.
+    2. The coloured and hybrid symbols in the object's ``mana_cost``.
     3. An explicit ``color`` attribute (single :class:`Color`).
 
     Colourless objects return an empty set.
@@ -53,13 +53,11 @@ def get_colors(obj: Any) -> set[Color]:
     # Derive from mana cost pips
     mana_cost = getattr(obj, "mana_cost", None)
     if mana_cost is not None:
-        pips = getattr(mana_cost, "pips", None)
-        if pips:
-            result: set[Color] = set()
-            for mt in pips:
-                if mt in _MANA_TO_COLOR:
-                    result.add(_MANA_TO_COLOR[mt])
-            return result
+        symbols = list(getattr(mana_cost, "pips", None) or ())
+        for hybrid in getattr(mana_cost, "hybrid", None) or ():
+            symbols += [hybrid.option_a, hybrid.option_b]
+        if symbols:
+            return {_MANA_TO_COLOR[mt] for mt in symbols if mt in _MANA_TO_COLOR}
 
     # Single color attribute fallback
     if hasattr(obj, "color") and obj.color is not None:
@@ -133,6 +131,17 @@ def has_protection_from(permanent: Any, source: Any) -> bool:
         if prot.matches(source):
             return True
     return False
+
+
+def has_hexproof_from(game: Any, permanent: Any, player: Any) -> bool:
+    """Return ``True`` if hexproof stops *player* from targeting *permanent*:
+    it has the keyword on the battlefield, under another player's control
+    (rule 702.11b)."""
+    return (
+        Keyword.HEXPROOF in getattr(permanent, "keywords", Keyword(0))
+        and getattr(permanent, "controller", None) is not player
+        and any(game.get_battlefield(p).contains(permanent) for p in game.players)
+    )
 
 
 def _is_illegal_target_due_to_protection(target: Any, source: Any) -> bool:

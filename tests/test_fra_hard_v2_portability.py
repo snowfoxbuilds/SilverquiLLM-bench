@@ -302,7 +302,7 @@ _yes_no = _planeswalker.query_yes_no
 
 
 def _surveil_as_card_choice(game, player, prompt, *, source_card=None):
-    if prompt != "Put the surveilled card in your graveyard?":
+    if not prompt.endswith("in your graveyard?"):
         return _yes_no(game, player, prompt, source_card=source_card)
     top = game.get_library(player).get_all()[-1]
     return _choose_object(game, player, [top], "Choose cards to put into your graveyard",
@@ -318,7 +318,7 @@ import engine.planeswalker as _planeswalker
 
 _yes_no = _planeswalker.query_yes_no
 _planeswalker.query_yes_no = lambda game, player, prompt, *, source_card=None: (
-    False if prompt == "Put the surveilled card in your graveyard?"
+    False if prompt.endswith("in your graveyard?")
     else _yes_no(game, player, prompt, source_card=source_card))
 '''
 

@@ -1,4 +1,5 @@
 from engine.card import Equipment, Sorcery
+from engine.card_queries import choose_order
 from engine.types import CardType, ManaCost, Supertype, Zone
 from engine.zones import move_to_zone
 
@@ -36,7 +37,8 @@ class GleamOfDeath(Sorcery):
 
     def on_resolve(self, game):
         library = self.controller.zones[Zone.LIBRARY]
-        milled = library.top(6)
+        # They go to the graveyard at once, so their owner arranges them (rule 404.3).
+        milled = choose_order(game, self.controller, library.top(6), 'Arrange the milled cards', source_card=self)
         for card in milled:
             move_to_zone(game, card, Zone.LIBRARY, Zone.GRAVEYARD)
         graveyard = self.controller.zones[Zone.GRAVEYARD]

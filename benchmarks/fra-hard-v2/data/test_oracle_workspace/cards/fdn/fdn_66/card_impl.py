@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 from engine.card import ArtifactCreature, Creature
 from engine.types import CardType, Keyword, ManaCost, Supertype, Zone
-from engine.events import CreatureDiesTriggeredEvent
+from engine.events import DiesTriggeredEvent
 if TYPE_CHECKING:
     from engine.game_state import GameState
     from cards.registry import CardRegistry
@@ -93,8 +93,8 @@ class NineLivesFamiliar(Creature):
             # "at the beginning of the next end step" (rule 603.7a).
             register_delayed_trigger(
                 game, EndStepTriggeredEvent, controller, _return,
-                name='Nine-Lives Familiar return', printed=NineLivesFamiliarAbility2,
+                source=source, printed=NineLivesFamiliarAbility2,
             )
 
         controller = getattr(self, 'controller', None) or game.active_player
-        game.trigger_manager.register(TriggerRegistration(event_type=CreatureDiesTriggeredEvent, condition=_dies_condition, effect=_dies_effect, source=self, controller=controller, capture=_capture, printed=NineLivesFamiliarAbility2))
+        game.trigger_manager.register(TriggerRegistration(event_type=DiesTriggeredEvent, condition=_dies_condition, effect=_dies_effect, source=self, controller=controller, capture=_capture, printed=NineLivesFamiliarAbility2))

@@ -184,12 +184,18 @@ class ManaAbility:
         mana_produced: A callable that returns the mana added.
         description: Human-readable description.
         printed: The predefined class of the printed ability (see ADR-017).
+        most: A callable ``(game)`` that returns how much mana it adds, for an
+            ability that adds more than one.
+        granted: Whether *printed* is the ability that grants this one, whose
+            text quotes it, and not this one's own text.
     """
 
     cost: Callable[..., Any]
     mana_produced: Callable[..., Any]
     description: str = ""
     printed: type | None = None
+    most: Callable[[Any], int] = lambda _game: 1
+    granted: bool = False
 
 
 @dataclass
@@ -323,6 +329,21 @@ class CardImpl(GameObject):
         """
         self.card_types = set(self._original_card_types)
         self.keywords = self._original_keywords
+        # What an effect on "enchanted creature" still writes to in the moment
+        # before its Aura or Equipment falls off what is no creature any more.
+        self.modified_power = self.modified_toughness = 0
+        # Reset combat-restriction flags set by continuous effects (e.g. Pacifism).
+        # These are reapplied by active effects during apply_all().
+        self._cant_attack: bool = False
+        self._cant_block: bool = False
+        self._cant_be_blocked: bool = False
+        self._cant_activate: bool = False
+        self._max_attackers_blocked: int = 1
+        # Clear granted protections so they are reapplied by active effects.
+        if hasattr(self, "protections"):
+            self.protections = []
+        # The timestamp of the last layer 6 effect that makes this lose all its abilities.
+        self.abilities_lost_at: int | None = None
         # A layer 4 or 5 effect that changes subtypes or colors keeps what it
         # found under these keys, so each recalculation starts from the values
         # it would have without the effect — whatever they have become since.
@@ -334,6 +355,17 @@ class CardImpl(GameObject):
                 self.__dict__.pop("colors", None)
             else:
                 self.colors = colors
+
+    @property
+    def lost_abilities(self) -> bool:
+        """Whether an effect has made this lose all its abilities."""
+        return self.abilities_lost_at is not None
+
+    def lose_abilities(self, game: GameState) -> None:
+        """Lose all abilities to the continuous effect that is being applied;
+        one granted later stays (rules 613.1f, 613.7)."""
+        self.keywords = Keyword(0)
+        self.abilities_lost_at = game.effect_manager.applying_timestamp
 
     def reset_for_zone_change(self) -> None:
         """Forget everything this object accumulated on the battlefield.
@@ -350,6 +382,7 @@ class CardImpl(GameObject):
         self.controller = self.owner
         if hasattr(self, "is_tapped"):
             self.is_tapped = False
+        self.combat_damage_prevented = False
         if hasattr(self, "x_value"):
             self.x_value = 0
         if hasattr(self, "chosen_targets"):
@@ -569,16 +602,6 @@ class Creature(CardImpl):
         self.modified_toughness = self.base_toughness
         self.plus_one_counters = self._base_plus_one_counters
         self.minus_one_counters = self._base_minus_one_counters
-        # Reset combat-restriction flags set by continuous effects (e.g. Pacifism).
-        # These are reapplied by active effects during apply_all().
-        self._cant_attack: bool = False
-        self._cant_block: bool = False
-        self._cant_be_blocked: bool = False
-        self._cant_activate: bool = False
-        self._max_attackers_blocked: int = 1
-        # Clear granted protections so they are reapplied by active effects.
-        if hasattr(self, "protections"):
-            self.protections = []
 
     def reset_for_zone_change(self) -> None:
         self.plus_one_counters = 0
@@ -590,7 +613,6 @@ class Creature(CardImpl):
         self.is_attacking = False
         self.is_blocking = False
         self.summoning_sick = True
-        self.combat_damage_prevented = False
         super().reset_for_zone_change()
 
     @property
@@ -610,12 +632,17 @@ class Creature(CardImpl):
 
     @property
     def power(self) -> int:
-        """Current power including counter modifications."""
+        """Current power including counter modifications. What is no creature
+        has no power or toughness (rule 208.3)."""
+        if CardType.CREATURE not in self.card_types:
+            return 0
         return self.modified_power + self.plus_one_counters - self.minus_one_counters
 
     @property
     def toughness(self) -> int:
         """Current toughness including counter modifications."""
+        if CardType.CREATURE not in self.card_types:
+            return 0
         return self.modified_toughness + self.plus_one_counters - self.minus_one_counters
 
 
@@ -807,9 +834,10 @@ class Equipment(Artifact):
 
     def is_equip_active(self, game: GameState) -> bool:
         """``True`` if both this Equipment and its equipped creature are on the
-        battlefield — the condition under which the buff applies."""
+        battlefield — the condition under which the buff applies. What has
+        stopped being a creature is not equipped (rule 301.5c)."""
         creature = self.attached_to
-        if creature is None:
+        if creature is None or CardType.CREATURE not in getattr(creature, "card_types", {CardType.CREATURE}):
             return False
         return _obj_on_battlefield(game, self) and _obj_on_battlefield(game, creature)
 
@@ -833,9 +861,8 @@ class Equipment(Artifact):
             return []
         return [
             obj
-            for obj in game.get_battlefield(controller).get_all()
+            for obj in game.controlled_permanents(controller)
             if CardType.CREATURE in getattr(obj, "card_types", set())
-            and getattr(obj, "controller", None) is controller
             and not has_protection_from(obj, self)
         ]
 
@@ -932,7 +959,7 @@ class Equipment(Artifact):
             return is_sorcery_speed(game, controller)
 
         def _cost(game: GameState, source: Any) -> bool:
-            from engine.casting import is_sorcery_speed
+            from engine.casting import is_sorcery_speed, pay_mana
 
             controller = getattr(source, "controller", None)
             if controller is None:
@@ -940,10 +967,7 @@ class Equipment(Artifact):
             # Equip is sorcery speed (rule 702.6e).
             if not is_sorcery_speed(game, controller):
                 return False
-            if not controller.mana_pool.can_pay(equipment.equip_cost):
-                return False
-            controller.mana_pool.pay(equipment.equip_cost)
-            return True
+            return pay_mana(game, controller, equipment.equip_cost, source)
 
         def _targeting(game: GameState, source: Any, controller: Any) -> list[Any] | None:
             # Choose the equip target at activation, before costs are paid,
@@ -1046,13 +1070,31 @@ class Planeswalker(CardImpl):
             self.__dict__.pop(name, None)
         super().reset_for_zone_change()
 
+    @property
+    def counters(self) -> dict[str, int]:
+        """Every counter it has, the ``+1/+1`` counters it got as a creature
+        and, on the battlefield, its loyalty counters included."""
+        from engine.types import Zone
+
+        result = super().counters
+        for kind, name in (("+1/+1", "plus_one_counters"), ("-1/-1", "minus_one_counters")):
+            if getattr(self, name, 0) > 0:
+                result[kind] = getattr(self, name)
+        # Off the battlefield its loyalty is the printed number (rule 306.5a).
+        if self.loyalty > 0 and any(
+            player is not None and player.zones[Zone.BATTLEFIELD].contains(self)
+            for player in (self.owner, self.controller)
+        ):
+            result["loyalty"] = self.loyalty
+        return result
+
     def _reset_characteristics(self) -> None:
         """A planeswalker an effect made a creature (Sarkhan the Masterless) is
         one only while that effect reapplies: its power and toughness go away
         with the effect, its creature types and colors return to the printed
         ones."""
         super()._reset_characteristics()
-        for name in ("base_power", "base_toughness", "modified_power", "modified_toughness"):
+        for name in ("base_power", "base_toughness"):
             self.__dict__.pop(name, None)
 
     def become_creature(self, *creature_types: str) -> None:

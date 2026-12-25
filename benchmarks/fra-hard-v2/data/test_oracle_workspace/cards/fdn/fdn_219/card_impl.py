@@ -38,6 +38,12 @@ def _is_on_battlefield(game: Any, card: Any) -> bool:
             return True
     return False
 
+def _is_elf(card: Any) -> bool:
+    return CardType.CREATURE in getattr(card, "card_types", set()) and (
+        "Elf" in getattr(card, "subtypes", set()) or getattr(card, "all_creature_types", False)
+    )
+
+
 class ElvishArchdruid(Creature):
     """Elvish Archdruid — {1}{G}{G} — 2/2 — Elf Druid
 
@@ -63,27 +69,26 @@ class ElvishArchdruid(Creature):
     def get_mana_abilities(self) -> list[ManaAbility]:
         source = self
 
-        def _effect(game: Any) -> None:
-            controller = source.controller
-            if controller is None:
-                return
+        def _elf_count(game: Any) -> int:
             # Count Elves you control (including self)
-            elf_count = 0
-            bf = game.get_battlefield(controller)
-            for card in bf.get_all():
-                if (
-                    CardType.CREATURE in getattr(card, "card_types", set())
-                    and "Elf" in getattr(card, "subtypes", set())
-                ):
-                    elf_count += 1
+            if source.controller is None:
+                return 0
+            return sum(
+                _is_elf(card)
+                for card in game.get_battlefield(source.controller).get_all()
+            )
+
+        def _effect(game: Any) -> None:
+            elf_count = _elf_count(game)
             if elf_count > 0:
-                controller.mana_pool.add(ManaType.GREEN, elf_count)
+                source.controller.mana_pool.add(ManaType.GREEN, elf_count)
 
         return [ManaAbility(
             cost=_tap_cost,
             mana_produced=_effect,
             description="{T}: Add {G} for each Elf you control.",
             printed=ElvishArchdruidAbility2,
+            most=_elf_count,
         )]
 
     def register_triggers(self, game: Any) -> None:
@@ -111,12 +116,9 @@ class ElvishArchdruid(Creature):
             for card in bf.get_all():
                 if card is source:
                     continue
-                if (
-                    CardType.CREATURE in getattr(card, "card_types", set())
-                    and "Elf" in getattr(card, "subtypes", set())
-                ):
-                    card.modified_power = card.base_power + 1
-                    card.modified_toughness = card.base_toughness + 1
+                if _is_elf(card):
+                    card.modified_power += 1
+                    card.modified_toughness += 1
 
         # Lord effect at Layer 7c (P/T modification). The prior construction
         # crashed three ways: ``SubLayer.MODIFICATION`` is not a member (the

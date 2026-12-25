@@ -90,6 +90,7 @@ class ActivatedAbilityInstance:
             Its text's cost says whether the ability has a {T} or {Q} cost,
             which a summoning-sick creature cannot pay (rule 302.6); ``cost``
             pays it without checking that.
+        granted: Whether *printed* is the ability that grants this one.
     """
 
     source: Any
@@ -101,6 +102,7 @@ class ActivatedAbilityInstance:
     targeting: Callable[..., Any] | None = None
     can_activate: Callable[..., bool] | None = None
     printed: type | None = None
+    granted: bool = False
 
 
 @dataclass
@@ -205,6 +207,14 @@ def _has_activated_loyalty_this_turn(source: Any, turn_number: int) -> bool:
     return (obj_id, turn_number) in _loyalty_activated_this_turn
 
 
+def forget_loyalty_activations(source: Any) -> None:
+    """*source* changed zones, and the new object it became has activated no
+    loyalty ability (rule 400.7)."""
+    obj_id = getattr(source, "object_id", id(source))
+    for entry in [entry for entry in _loyalty_activated_this_turn if entry[0] == obj_id]:
+        _loyalty_activated_this_turn.discard(entry)
+
+
 def _mark_loyalty_activated(source: Any, turn_number: int) -> None:
     """Record that *source* used a loyalty ability this turn."""
     obj_id = getattr(source, "object_id", id(source))
@@ -240,16 +250,17 @@ def tap_cost(game: GameState, source: Any) -> bool:
 _QUOTED = re.compile(r'"([^"]*)"')
 
 
-def has_tap_symbol_cost(printed: type | None) -> bool:
+def has_tap_symbol_cost(printed: type | None, granted: bool = False) -> bool:
     """Whether the printed ability's cost includes the tap symbol {T} or the
     untap symbol {Q}: its text before the first colon outside quotation marks.
     A text with no such colon grants a quoted ability ('Enchanted creature has
-    "{T}: ..."'), and the cost is the quoted ability's. Tapping something in
+    "{T}: ..."'), and the cost is the quoted ability's; so it is for an ability
+    *granted* by one with a cost of its own. Tapping something in
     words ("Tap an untapped creature you control") is not the symbol, and an
     ability with no predefined class has no printed cost to read."""
     text = getattr(printed, "text", None) or ""
     unquoted = _QUOTED.sub(lambda quoted: " " * len(quoted.group()), text)
-    if ":" in unquoted:
+    if ":" in unquoted and not granted:
         costs = [text[: unquoted.index(":")]]
     else:
         costs = [quoted.split(":", 1)[0] for quoted in _QUOTED.findall(text) if ":" in quoted]
@@ -366,7 +377,7 @@ def _activate_regular_ability(
     # 3b. A summoning-sick creature cannot activate an ability whose cost has
     #     {T} or {Q} (rule 302.6), mana abilities included. Known from the
     #     printed cost, before anything is chosen or paid.
-    if _summoning_sick(game, source) and has_tap_symbol_cost(ability.printed):
+    if _summoning_sick(game, source) and has_tap_symbol_cost(ability.printed, ability.granted):
         raise AbilityError(
             "Cannot activate ability — a creature's {T} or {Q} ability needs it "
             "under its controller's control since their most recent turn began"
@@ -445,8 +456,6 @@ def _activate_regular_ability(
         else:
             stack_obj.on_resolve = ability.effect
         game.stack.push(stack_obj)
-        from engine.ward import trigger_ward
-        trigger_ward(game, stack_obj)
 
 
 def _activate_loyalty_ability(
@@ -548,5 +557,3 @@ def _activate_loyalty_ability(
     else:
         stack_obj.on_resolve = ability.effect
     game.stack.push(stack_obj)
-    from engine.ward import trigger_ward
-    trigger_ward(game, stack_obj)

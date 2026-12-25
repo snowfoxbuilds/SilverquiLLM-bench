@@ -1,0 +1,59 @@
+diff --git a/engine/abilities.py b/engine/abilities.py
+index 074eb7d..b8f706c 100644
+--- a/engine/abilities.py
++++ b/engine/abilities.py
+@@ -267,18 +267,6 @@ def has_tap_symbol_cost(printed: type | None, granted: bool = False) -> bool:
+     return any("{T}" in cost or "{Q}" in cost for cost in costs)
+ 
+ 
+-def _summoning_sick(game: GameState, source: Any) -> bool:
+-    """Whether *source* is a creature permanent that has not been under its
+-    controller's control continuously since their most recent turn began and
+-    lacks haste (rule 302.6)."""
+-    return (
+-        CardType.CREATURE in getattr(source, "card_types", ())
+-        and getattr(source, "summoning_sick", False)
+-        and Keyword.HASTE not in getattr(source, "keywords", Keyword(0))
+-        and any(game.get_battlefield(player).contains(source) for player in game.players)
+-    )
+-
+-
+ # ---------------------------------------------------------------------------
+ # Activate ability — main entry point
+ # ---------------------------------------------------------------------------
+@@ -374,15 +362,6 @@ def _activate_regular_ability(
+             "Cannot activate ability — activation is illegal (timing or zone)"
+         )
+ 
+-    # 3b. A summoning-sick creature cannot activate an ability whose cost has
+-    #     {T} or {Q} (rule 302.6), mana abilities included. Known from the
+-    #     printed cost, before anything is chosen or paid.
+-    if _summoning_sick(game, source) and has_tap_symbol_cost(ability.printed, ability.granted):
+-        raise AbilityError(
+-            "Cannot activate ability — a creature's {T} or {Q} ability needs it "
+-            "under its controller's control since their most recent turn began"
+-        )
+-
+     # 4. Choose targets (rule 602.2b/2c) — BEFORE paying costs, so an ability
+     #    with no legal target cannot be activated and spends no mana. The chosen
+     #    targets are stored on the stack object and are not re-selected at
+diff --git a/engine/casting.py b/engine/casting.py
+index fa974f6..e520600 100644
+--- a/engine/casting.py
++++ b/engine/casting.py
+@@ -634,13 +634,13 @@ def _usable_mana_abilities(game: GameState, player: Player) -> list[tuple[Any, i
+     """``(permanent, index, ability)`` for each mana ability *player* could
+     activate now, on any permanent they control; *index* is the ability's among
+     all the permanent's abilities."""
+-    from engine.abilities import _summoning_sick, has_tap_symbol_cost
++    from engine.abilities import has_tap_symbol_cost
+     from engine.card import ManaAbility
+     from engine.priority import _controlled_permanents, _may_begin_activating, activatable_abilities
+ 
+     usable = []
+     for permanent in _controlled_permanents(game, player):
+-        cannot_tap = getattr(permanent, "is_tapped", False) or _summoning_sick(game, permanent)
++        cannot_tap = getattr(permanent, "is_tapped", False)
+         for index, ability in enumerate(activatable_abilities(permanent, game)):
+             if (
+                 isinstance(ability, ManaAbility)

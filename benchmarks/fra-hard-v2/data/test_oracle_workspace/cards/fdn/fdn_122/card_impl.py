@@ -63,7 +63,7 @@ class KykarZephyrAwakener(Creature):
         """Register noncreature spell cast trigger."""
         from engine.decisions import InvalidPlayerChoiceError
         from engine.game import create_token
-        from engine.triggers import TriggerRegistration, choose_trigger_targets
+        from engine.triggers import TriggerRegistration, choose_trigger_targets, register_delayed_trigger
         from engine.zones import move_to_zone
         source = self
         controller = getattr(self, 'controller', None) or game.active_player
@@ -118,18 +118,11 @@ class KykarZephyrAwakener(Creature):
                 move_to_zone(game, chosen, Zone.BATTLEFIELD, Zone.EXILE)
                 _exiled_card = chosen
                 _owner = getattr(chosen, 'owner', ctrl)
-                _returned = [False]
-
-                def _return_condition(game: Any, event: dict) -> bool:
-                    return not _returned[0]
 
                 def _return_effect(game: 'GameState') -> None:
-                    if _returned[0]:
-                        return
-                    _returned[0] = True
                     _exiled_card.controller = _owner
                     move_to_zone(game, _exiled_card, Zone.EXILE, Zone.BATTLEFIELD)
-                game.trigger_manager.register(TriggerRegistration(event_type=EndStepTriggeredEvent, condition=_return_condition, effect=_return_effect, source=source, controller=ctrl, printed=KykarZephyrAwakenerAbility3))
+                register_delayed_trigger(game, EndStepTriggeredEvent, ctrl, _return_effect, source=source, printed=KykarZephyrAwakenerAbility3)
             else:
                 token = make_creature_token("Spirit", {"Spirit"}, [Color.WHITE], 1, 1, keywords=Keyword.FLYING)
                 create_token(game, ctrl, token)

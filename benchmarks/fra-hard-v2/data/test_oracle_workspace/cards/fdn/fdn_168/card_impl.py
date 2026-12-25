@@ -132,7 +132,7 @@ class WitnessProtection(Aura):
             return
         self._apply_type_change(creature)
         self._apply_color_change(creature)
-        self._apply_ability_removal(creature)
+        self._apply_ability_removal(creature, game)
         self._apply_pt_set(creature)
 
     def _apply_type_change(self, creature: Any) -> None:
@@ -146,9 +146,9 @@ class WitnessProtection(Aura):
         # Set colors if the permanent tracks them.
         creature.colors = {Color.GREEN, Color.WHITE}
 
-    def _apply_ability_removal(self, creature: Any) -> None:
+    def _apply_ability_removal(self, creature: Any, game: GameState) -> None:
         """Layer 6: Remove all abilities."""
-        creature.keywords = Keyword(0)
+        creature.lose_abilities(game)
 
     def _apply_pt_set(self, creature: Any) -> None:
         """Layer 7b: Set base power and toughness to 1/1."""
@@ -201,7 +201,7 @@ class WitnessProtection(Aura):
             creature = aura_ref.attached_to
             if creature is None or not _is_on_battlefield(game, creature):
                 return
-            aura_ref._apply_ability_removal(creature)
+            aura_ref._apply_ability_removal(creature, game)
 
         ability_effect = ContinuousEffect(
             source=aura_ref,

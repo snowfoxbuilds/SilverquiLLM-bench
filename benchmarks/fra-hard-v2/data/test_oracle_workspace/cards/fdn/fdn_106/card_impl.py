@@ -4,7 +4,6 @@ from typing import TYPE_CHECKING, Any
 from engine.card import ActivatedAbility, Creature
 from engine.card_queries import choose_object
 from engine.types import CardType, ManaCost, Zone
-from engine.events import EntersBattlefieldTriggeredEvent
 if TYPE_CHECKING:
     from engine.game_state import GameState
 
@@ -80,8 +79,6 @@ class LootExuberantExplorer(Creature):
             top_cards = library.top(min(6, len(library)))
             if not top_cards:
                 return
-            for card in top_cards:
-                library.remove(card)
             bf = game.get_battlefield(ctrl)
             land_count = sum((1 for obj in bf.get_all() if CardType.LAND in getattr(obj, 'card_types', set())))
             eligible = [c for c in top_cards if CardType.CREATURE in getattr(c, 'card_types', set()) and getattr(c, 'mana_cost', ManaCost()).cmc <= land_count]
@@ -90,12 +87,10 @@ class LootExuberantExplorer(Creature):
                 chosen = choose_object(game, ctrl, eligible, 'creature to put onto the battlefield', source_card=source, optional=True)
             rest = [c for c in top_cards if c is not chosen]
             if chosen is not None:
-                chosen.owner = ctrl
                 chosen.controller = ctrl
-                bf.add(chosen)
-                game.trigger_manager.fire_event(game, EntersBattlefieldTriggeredEvent(permanent=chosen, controller=ctrl))
-                if hasattr(chosen, 'register_triggers'):
-                    chosen.register_triggers(game)
+                move_to_zone(game, chosen, Zone.LIBRARY, Zone.BATTLEFIELD)
+            for card in rest:
+                library.remove(card)
             rest[:] = game.shuffle(rest)
             for card in rest:
                 library.add(card, position='bottom')

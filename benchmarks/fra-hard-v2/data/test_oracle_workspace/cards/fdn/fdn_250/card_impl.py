@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 from engine.card import ActivatedAbility, ArtifactCreature, Creature, ManaAbility
 from engine.types import CardType, Keyword, ManaCost, ManaType, Supertype, Zone
+from engine.zones import move_to_zone
 if TYPE_CHECKING:
     from engine.game_state import GameState
 
@@ -89,11 +90,9 @@ class BurnishedHart(ArtifactCreature):
                 )
                 found = chosen if isinstance(chosen, list) else ([chosen] if chosen else [])
             for basic in found:
-                library.remove(basic)
                 basic.is_tapped = True
                 basic.controller = controller
-                bf = game.get_battlefield(controller)
-                bf.add(basic)
+                move_to_zone(game, basic, Zone.LIBRARY, Zone.BATTLEFIELD)
             if len(library) > 0:
                 library.shuffle(game)
 

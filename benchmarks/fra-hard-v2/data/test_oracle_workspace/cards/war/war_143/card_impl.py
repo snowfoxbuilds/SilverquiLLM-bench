@@ -2,6 +2,7 @@ from engine.card import CardImpl, LoyaltyAbility, Planeswalker
 from engine.continuous_effects import DURATION_END_OF_TURN, ContinuousEffect, Layer, SubLayer
 from engine.events import AttacksTriggeredEvent
 from engine.game import create_token, deal_damage
+from engine.stack import battlefield_stint_id, same_stint
 from engine.triggers import TriggerRegistration
 from engine.types import CardType, Color, Keyword, ManaCost, Supertype, Zone
 
@@ -63,13 +64,15 @@ class SarkhanTheMasterless(Planeswalker):
                     and getattr(defender, 'controller', None) is controller)
 
         def capture(state, event, controller):
-            return event.attacker
+            return event.attacker, battlefield_stint_id(state, event.attacker)
 
-        def each_dragon_deals_one(state, controller, attacker):
-            if not _on_battlefield(state, attacker):
+        def each_dragon_deals_one(state, controller, attack):
+            attacker, stint = attack
+            if not same_stint(state, attacker, stint):
                 return
             dragons = [card for card in _controlled(state, controller)
-                       if CardType.CREATURE in getattr(card, 'card_types', ()) and 'Dragon' in card.subtypes]
+                       if CardType.CREATURE in getattr(card, 'card_types', ())
+                       and ('Dragon' in card.subtypes or getattr(card, 'all_creature_types', False))]
             for dragon in dragons:
                 deal_damage(state, dragon, attacker, 1)
 
@@ -126,7 +129,7 @@ class SarkhanTheMasterless(Planeswalker):
 
         def dragon_token(game, controller):
             create_token(game, controller, factory=lambda: make_creature_token(
-                'Dragon', {'Dragon'}, [Color.RED], 4, 4, keywords=Keyword.FLYING))
+                'Dragon Token', {'Dragon'}, [Color.RED], 4, 4, keywords=Keyword.FLYING))
 
         return [
             LoyaltyAbility(1, planeswalkers_become_dragons,

@@ -97,11 +97,23 @@ class EndStepTriggeredEvent(TriggeredEvent):
 
 
 @dataclass
-class CreatureDiesTriggeredEvent(TriggeredEvent):
+class DiesTriggeredEvent(TriggeredEvent):
+    """A permanent, *creature*, was put into a graveyard from the battlefield
+    (rule 700.4).
+
+    "When this creature dies" means the object itself, whatever it has become
+    since, so such an ability watches this event and not only its subclass."""
+
     creature: Any = None
     controller: Any = None
     owner: Any = None
     last_known: LastKnownInformation | None = None
+
+
+@dataclass
+class CreatureDiesTriggeredEvent(DiesTriggeredEvent):
+    """What died was a creature as it last existed (rule 603.10a), which is
+    all that an ability about "a creature" asks for."""
 
 
 @dataclass

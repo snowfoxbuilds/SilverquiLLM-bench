@@ -104,8 +104,8 @@ class StackObject:
         printed: For an activated, loyalty or triggered ability, the predefined
             class of the printed ability it comes from (see ADR-017); ``None``
             otherwise.
-        target_requirements: For a cast spell, the target requirements its
-            caster chose targets for — fixed by the choices made while casting
+        target_requirements: For a cast spell, the target requirement each of
+            its ``targets`` was chosen for — fixed by the choices made while casting
             (a modal spell's mode decides them). A copy keeps those choices
             (rule 707.10), so choosing new targets for a copy reads these rather
             than asking the card again. ``None`` when not captured.
@@ -173,7 +173,7 @@ def copyable_occurrence(stack_obj: StackObject) -> StackObject:
 
 def _requirement_rebound(requirement: Any, card: Any, snapshot: Any) -> Any:
     """*requirement* with its ``filter_fn`` reading *snapshot* wherever it read
-    *card*; the requirement itself is returned when its filter never refers to
+    *card* (or one player for another); the requirement itself is returned when its filter never refers to
     the card. Shared callbacks are never mutated."""
     filter_fn = getattr(requirement, "filter_fn", None)
     rebound = _rebound(filter_fn, card, snapshot)
@@ -420,6 +420,45 @@ def stint_checked_targets(
     return checked
 
 
+def targets_on_resolution(game: GameState, stack_obj: StackObject) -> list[Any]:
+    """The targets of the spell *stack_obj* as it resolves, with ``None`` in the
+    place of each one that is illegal now: it left its zone stint
+    (:func:`stint_checked_targets`), it is no longer what the requirement it was
+    chosen for asks, or protection or hexproof stops the spell (rule 608.2b)."""
+    from engine.protection import has_hexproof_from, has_protection_from
+
+    remaining = stint_checked_targets(game, stack_obj.activation_context, stack_obj.targets)
+    return [
+        None
+        if target is None
+        or not _still_fulfils(stack_obj, index, remaining)
+        or has_protection_from(target, stack_obj.source)
+        or has_hexproof_from(game, target, stack_obj.controller)
+        else target
+        for index, target in enumerate(remaining)
+    ]
+
+
+def _still_fulfils(stack_obj: StackObject, index: int, remaining: list[Any]) -> bool:
+    """Whether the target at *index* of *remaining* is still what its requirement
+    asks. One that depends on earlier targets is judged by them while they are
+    the objects chosen, legal now or not."""
+    from engine.casting import _safe_filter
+
+    requirements = stack_obj.target_requirements or ()
+    filter_fn = getattr(requirements[index], "filter_fn", None) if index < len(requirements) else None
+    return filter_fn is None or _safe_filter(filter_fn, remaining[index], remaining[:index])
+
+
+def has_lost_its_targets(stack_obj: StackObject, targets: list[Any]) -> bool:
+    """Whether *stack_obj* has targets and *targets*, what
+    :func:`targets_on_resolution` made of them, has no legal one left, so that
+    it doesn't resolve (rule 608.2b)."""
+    return any(target is not None for target in stack_obj.targets or ()) and all(
+        target is None for target in targets
+    )
+
+
 class Stack:
     """The game stack — a LIFO structure for spells and abilities.
 
@@ -432,11 +471,16 @@ class Stack:
         self._game = game
 
     def push(self, obj: StackObject) -> None:
-        """Push *obj* onto the top of the stack; a spell copy the game made is
-        recorded (see GameState.record_made)."""
+        """Push *obj* onto the top of the stack, which makes its targets the
+        targets of a spell or ability; a spell copy the game made is recorded
+        (see GameState.record_made)."""
         self._items.append(obj)
         if self._game is not None and getattr(obj, "is_spell", False):
             self._game.record_made(self._game.refs.physical_card(obj), Zone.STACK)
+        if self._game is not None and getattr(obj, "targets", None):
+            from engine.ward import trigger_ward
+
+            trigger_ward(self._game, obj)
 
     def pop(self) -> StackObject:
         """Remove and return the top object from the stack.
@@ -507,6 +551,7 @@ def move_spell_off_stack(
     to_zone: Zone = Zone.GRAVEYARD,
     *,
     resolving: bool = False,
+    fizzled: bool = False,
 ) -> bool:
     """Move the spell represented by *stack_obj* off the stack.
 
@@ -522,6 +567,8 @@ def move_spell_off_stack(
     * **Countering** (``resolving=False``, the default) — a counterspell effect,
       with *stack_obj* still on the stack. The default *to_zone* sends an
       ordinary countered spell to its owner's graveyard (rule 701.5a).
+    * **Not resolving** (``resolving=True, fizzled=True``) — the resolver popped
+      *stack_obj*, but every target it had is illegal (rule 608.2b).
 
     Contract:
 
@@ -569,7 +616,7 @@ def move_spell_off_stack(
 
         destination = stack_obj.departure_zone or to_zone
         # CR 715.4: a resolving Adventure is exiled instead of going anywhere else.
-        adventure = resolving and is_adventure(card)
+        adventure = resolving and not fizzled and is_adventure(card)
         if adventure:
             destination = Zone.EXILE
         if destination == Zone.GRAVEYARD and stack_obj.graveyard_departure_zone:
@@ -643,7 +690,7 @@ def copy_spell(
         # (CR 707.10); only the original keeps its link to the card.
         copied_card.whole_card = None
     copied_card.controller = controller
-    copied_card.owner = getattr(original.source, "owner", controller)
+    copied_card.owner = controller  # rule 707.10
     game.created_copies.append(copied_card)
     copied_card.was_cast = False
     copied_card.is_card_copy = True
@@ -680,15 +727,20 @@ def copy_spell(
         # targeted/countered like the original. Its departure_zone stays None —
         # a copy is not a flashback cast even when the original was.
         is_spell=True,
-        target_requirements=original.target_requirements,
+        # "You" in a requirement is the copy's controller.
+        target_requirements=tuple(
+            _requirement_rebound(
+                _requirement_rebound(requirement, original.source, copied_card), original.controller, controller
+            )
+            for requirement in original.target_requirements or ()
+        ),
     )
 
     def _copy_resolve(g: GameState) -> None:
-        # Stint-revalidate (position-preserving) before the copy resolves, the
-        # same check _resolve_spell applies to a normal cast.
-        copied_card.chosen_targets = stint_checked_targets(
-            g, copy_obj.activation_context, copy_obj.targets
-        )
+        # The same check _resolve_spell applies to a normal cast.
+        copied_card.chosen_targets = targets_on_resolution(g, copy_obj)
+        if has_lost_its_targets(copy_obj, copied_card.chosen_targets):
+            return
         copied_card.on_resolve(g)
         from engine.types import CardType
         if copied_card.card_types & {CardType.CREATURE, CardType.ARTIFACT,

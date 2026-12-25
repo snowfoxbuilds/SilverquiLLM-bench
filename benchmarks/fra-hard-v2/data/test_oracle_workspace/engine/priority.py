@@ -46,6 +46,7 @@ from engine.card import LoyaltyAbility, ManaAbility
 from engine.casting import (
     CastingError,
     CastMode,
+    flashback_costs,
     is_sorcery_speed,
     permitted_cards,
     play_land,
@@ -259,7 +260,7 @@ def _graveyard_cast_mode(game: GameState, player: Player, card: Any) -> CastMode
     ):
         return CastMode.NORMAL
     owner = getattr(card, "owner", None)
-    if getattr(card, "flashback_cost", None) is not None and owner in (None, player):
+    if owner in (None, player) and flashback_costs(game, card):
         return CastMode.FLASHBACK
     return None
 
@@ -332,5 +333,6 @@ def _activation(game: GameState, player: Player, source: Any, ability: Any) -> A
             targeting=getattr(ability, "targeting", None),
             can_activate=getattr(ability, "can_activate", None),
             printed=getattr(ability, "printed", None),
+            granted=getattr(ability, "granted", False),
         )
     return lambda: activate_ability(game, player, instance)

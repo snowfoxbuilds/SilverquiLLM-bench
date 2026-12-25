@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import enum
 import inspect
+import sys
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from engine.card import CardImpl
@@ -34,10 +36,11 @@ from engine.faces import whole_card
 from engine.stack import (
     StackObject,
     capture_activation_context,
+    has_lost_its_targets,
     move_spell_off_stack,
-    stint_checked_targets,
+    targets_on_resolution,
 )
-from engine.types import CardType, Keyword, ManaCost, Phase, Zone
+from engine.types import CardType, Keyword, ManaCost, ManaType, Phase, Zone
 from engine.zones import move_zone
 
 if TYPE_CHECKING:
@@ -223,6 +226,8 @@ def _query_target(
     zone = getattr(spec, "zone", None)
     optional = bool(getattr(spec, "optional", False))
 
+    from engine.protection import has_hexproof_from
+
     _has_protection = None
     if protect_from is not None:
         from engine.protection import has_protection_from as _has_protection
@@ -251,6 +256,8 @@ def _query_target(
         # *exclude* is also the already-chosen target list for this cast, so a
         # dependent filter (rule 601.2c) sees the earlier targets it depends on.
         if filter_fn is not None and not _safe_filter(filter_fn, candidate, exclude):
+            continue
+        if has_hexproof_from(game, candidate, player):
             continue
         # Protection (rule 509.1b): a candidate protected from *protect_from* is
         # not a legal target and is dropped from the option set entirely.
@@ -447,13 +454,16 @@ def _choose_cost(
     player: Player,
     card: CardImpl,
     payable: list[tuple[int, ManaCost]],
+    flashback_printed: dict[int, type | None] | None = None,
 ) -> ManaCost:
     """Return the (already-reduced) mana cost the caster pays.
 
     *payable* is a list of ``(base_index, reduced_cost)`` pairs — one per base
     cost the player can actually pay — where ``base_index`` is the candidate's
-    position in ``[normal_cost, *alternatives]``. Unpayable candidates are never
+    position in ``[normal_cost, *alternatives, *flashback_costs]``. Unpayable candidates are never
     offered (rule 601.2f: a player can only choose to pay a cost they can pay).
+    *flashback_printed* gives, by base index, the ability that gives the card each
+    flashback cost, ``None`` for the card's own.
 
     When only one candidate is payable it is returned without asking. Otherwise
     the caster answers a Player Query whose option indices are the base indices,
@@ -467,11 +477,14 @@ def _choose_cost(
     from engine.queries import PlayerQuery, ask
 
     # Index 0 is the normal mana cost; each alternative carries the printed
-    # ability that grants it.
-    alternative_printed = dict(enumerate(card.alternative_cost_printed, start=1))
+    # ability that grants it. Flashback, where it is offered, comes last.
+    alternative_printed = {
+        **dict(enumerate(card.alternative_cost_printed, start=1)),
+        **{i: granted or _flashback_printed(card) for i, granted in (flashback_printed or {}).items()},
+    }
     options = tuple(
         Decision.ability(index=i, printed=alternative_printed[i])
-        if i in alternative_printed
+        if alternative_printed.get(i) is not None
         else Decision.ability(index=i)
         for i, _ in payable
     )
@@ -486,6 +499,57 @@ def _choose_cost(
     idx = dict(answer.selected[0].attrs)["index"]
     by_index = {i: cost for i, cost in payable}
     return by_index[idx]
+
+
+def _flashback_printed(card: CardImpl) -> type | None:
+    """The predefined class of *card*'s printed flashback ability, if it has one."""
+    from engine.card import printed_class
+
+    module = sys.modules[(printed_class(card) or type(card)).__module__]
+    return next((value for value in vars(module).values()
+                 if getattr(value, "text", "").startswith("Flashback ")), None)
+
+
+@dataclass(frozen=True)
+class FlashbackGrant:
+    """Flashback that an effect gives *card* until end of turn, for as long as
+    it stays the object it is in its graveyard (rule 400.7)."""
+
+    card: Any
+    stint: int
+    cost: ManaCost
+    printed: type
+
+
+def grant_flashback(game: GameState, card: Any, cost: ManaCost, printed: type) -> None:
+    """Give *card*, in a graveyard, flashback *cost* until end of turn, beside
+    any it has already; *printed* is the ability that gives it."""
+    stint = game.refs.instance_id(card, Zone.GRAVEYARD.value)
+    game.flashback_grants.append(FlashbackGrant(card, stint, cost, printed))
+
+
+def flashback_costs(game: GameState, card: Any) -> list[tuple[ManaCost, type | None]]:
+    """Every flashback cost *card* has in its graveyard: its own first, then
+    what effects give it, each with the printed ability that gives it."""
+    own = getattr(card, "flashback_cost", None)
+    return [
+        *([(own, None)] if own is not None else []),
+        *((grant.cost, grant.printed) for grant in game.flashback_grants
+          if grant.card is card and grant.stint == game.refs.instance_id(card, Zone.GRAVEYARD.value)),
+    ]
+
+
+def _payable_flashback_costs(
+    game: GameState, player: Player, card: CardImpl, mode: CastMode, permission: dict | None
+) -> list[tuple[ManaCost, type | None]]:
+    """The flashback costs *player* may pay for *card*: in a flashback cast,
+    and with a *permission* to cast the card from its owner's graveyard, which
+    leaves the choice of cost open (rules 118.9, 702.34a)."""
+    if mode is CastMode.FLASHBACK or (
+        permission is not None and permission["zone"] is Zone.GRAVEYARD and card.owner is player
+    ):
+        return flashback_costs(game, card)
+    return []
 
 
 def _apply_cost_reduction(cost: ManaCost, reduction: int) -> ManaCost:
@@ -567,17 +631,25 @@ def _announce_x(
     """Choose the value of X while casting (rule 601.2b).
 
     A spell cast without paying its mana cost has X = 0 (rule 107.3b). The
-    offered maximum counts the generic *reduction* the payment will get.
+    offered maximum counts the generic *reduction* the payment will get and the
+    mana the player can still make while paying.
     """
     from engine.card_queries import choose_number
 
     card.x_value = 0  # type: ignore[attr-defined]
     x_count = card.mana_cost.x_count
     if x_count and not free:
-        maximum = max(0, player.mana_pool.total() + reduction - card.mana_cost.cmc) // x_count
+        maximum = max(0, available_mana(game, player) + reduction - card.mana_cost.cmc) // x_count
         card.x_value = choose_number(  # type: ignore[attr-defined]
             game, player, 0, maximum, "Choose X", source_card=card
         )
+
+
+def _rederive_effects(game: GameState) -> None:
+    """A spell has left its zone: an effect that counts the cards there, such
+    as one that sets a power, applies anew before the total cost is worked out."""
+    if len(game.effect_manager):
+        game.effect_manager.apply_all(game)
 
 
 def _with_x(cost: ManaCost, x_value: int) -> ManaCost:
@@ -592,55 +664,123 @@ def _with_x(cost: ManaCost, x_value: int) -> ManaCost:
     )
 
 
-def _place_deferred_cast_triggers(game, spell, deferred):
-    if not deferred:
-        return
-    cast_triggers = []
-    while game.stack.peek() is not spell:
-        cast_triggers.append(game.stack.pop())
-    triggers = [*deferred, *reversed(cast_triggers)]
-    for active in (True, False):
-        for trigger in triggers:
-            if (trigger.controller is game.active_player) == active:
-                game.stack.push(trigger)
+def _usable_mana_abilities(game: GameState, player: Player) -> list[tuple[Any, int, Any]]:
+    """``(permanent, index, ability)`` for each mana ability *player* could
+    activate now, on any permanent they control; *index* is the ability's among
+    all the permanent's abilities."""
+    from engine.abilities import _summoning_sick, has_tap_symbol_cost
+    from engine.card import ManaAbility
+    from engine.priority import _controlled_permanents, _may_begin_activating, activatable_abilities
+
+    usable = []
+    for permanent in _controlled_permanents(game, player):
+        cannot_tap = getattr(permanent, "is_tapped", False) or _summoning_sick(game, permanent)
+        for index, ability in enumerate(activatable_abilities(permanent, game)):
+            if (
+                isinstance(ability, ManaAbility)
+                and _may_begin_activating(game, player, permanent, ability)
+                and not (cannot_tap and has_tap_symbol_cost(ability.printed, ability.granted))
+            ):
+                usable.append((permanent, index, ability))
+    return usable
 
 
-def _mana_payment_window(game, player, spell, costs):
-    """Let the caster activate mana abilities while paying (rule 601.2g)."""
-    from engine.abilities import AbilityError, ActivatedAbilityInstance, activate_ability
-    from engine.card_queries import choose_number, choose_object
-    blocked = set()
-    deferred = []
-    while not any(player.mana_pool.can_pay(cost) for cost in costs):
-        sources = [c for c in game.get_battlefield(player).get_all()
-                   if c.object_id not in blocked and not getattr(c, 'is_tapped', False)
-                   and callable(getattr(c, 'get_mana_abilities', None)) and c.get_mana_abilities()]
-        if not sources:
-            break
-        source = choose_object(game, player, sources, 'Activate a mana ability',
-                               source_card=spell, optional=True)
-        if source is None:
-            break
-        abilities = source.get_mana_abilities()
-        index = (choose_number(game, player, 0, len(abilities)-1, 'Mana ability', source_card=source)
-                 if len(abilities) > 1 else 0)
-        ability = abilities[index]
-        before = player.mana_pool.total()
-        stack_size = len(game.stack)
+def _types_made(ability: Any) -> set[ManaType]:
+    """The types of mana the printed *ability* can add."""
+    added = getattr(ability.printed, "text", "").rpartition("Add ")[2]
+    return {mana_type for mana_type in ManaType if f"{{{mana_type.value}}}" in added} or set(ManaType)
+
+
+def available_mana(game: GameState, player: Player, only: ManaType | None = None) -> int:
+    """The most mana — of the type *only*, when given — that *player* could have
+    for a cost: their pool and one mana ability of each permanent that has any
+    (rule 601.2g)."""
+    most: dict[int, int] = {}
+    for permanent, _, ability in _usable_mana_abilities(game, player):
+        if only is None or only in _types_made(ability):
+            most[id(permanent)] = max(most.get(id(permanent), 0), ability.most(game))
+    pool = player.mana_pool
+    return (pool.total() if only is None else pool.get(only)) + sum(most.values())
+
+
+def could_pay(game: GameState, player: Player, cost: ManaCost) -> bool:
+    """Whether *player*'s pool pays *cost*, or might with the mana they can
+    still make."""
+    return player.mana_pool.can_pay(cost) or (
+        cost.cmc <= available_mana(game, player)
+        and all(count <= available_mana(game, player, mana_type) for mana_type, count in cost.pips.items())
+    )
+
+
+def offer_mana_abilities(game: GameState, player: Player, source: Any) -> None:
+    """Let *player* activate mana abilities while they pay a cost of *source*,
+    until they decline (rules 601.2g, 605.3a)."""
+    from engine.abilities import AbilityError
+    from engine.priority import _ability_decision, _activation, as_choice_error
+    from engine.queries import PlayerQuery, ask
+
+    seat = game.refs.seat_of(player)
+    while True:
+        actions = {
+            _ability_decision(game, seat, permanent, index, ability): _activation(game, player, permanent, ability)
+            for permanent, index, ability in _usable_mana_abilities(game, player)
+        }
+        if not actions:
+            return
+        answer = ask(player, PlayerQuery(
+            source=(_source_decision(game, source),),
+            prompt="Activate a mana ability",
+            options=tuple(actions),
+            min=0,
+            max=1,
+        ))
+        if not answer.selected:
+            return
         try:
-            activate_ability(game, player, ActivatedAbilityInstance(
-                source=source, controller=player, cost=ability.cost,
-                effect=ability.mana_produced, is_mana_ability=True,
-                printed=getattr(ability, 'printed', None)))
-        except AbilityError:
-            blocked.add(source.object_id)
-        added = []
-        while len(game.stack) > stack_size:
-            added.append(game.stack.pop())
-        deferred.extend(reversed(added))
-        if player.mana_pool.total() <= before:
-            blocked.add(source.object_id)
-    return deferred
+            actions[answer.selected[0]]()
+        except AbilityError as error:
+            raise as_choice_error(error) from error
+
+
+def _choose_generic_mana(game: GameState, player: Player, cost: ManaCost, source: Any) -> ManaCost:
+    """*cost* with the mana *player* chose for its generic part, one mana at a
+    time while there is a choice; what they decline to choose stays generic and
+    is paid with colorless mana first (rule 601.2h)."""
+    from engine.additional_costs import plus
+    from engine.decisions import Decision
+    from engine.queries import PlayerQuery, ask
+
+    pool = player.mana_pool
+    while cost.generic and pool.total() > cost.cmc:
+        narrowed = {
+            Decision.mana(mana_type.value): plus(_apply_cost_reduction(cost, 1), ManaCost(pips={mana_type: 1}))
+            for mana_type in ManaType
+        }
+        narrowed = {option: paid for option, paid in narrowed.items() if pool.can_pay(paid)}
+        if len(narrowed) < 2:
+            break
+        answer = ask(player, PlayerQuery(
+            source=(_source_decision(game, source),),
+            prompt="Choose mana for the generic cost",
+            options=tuple(narrowed),
+            min=0,
+            max=1,
+        ))
+        if not answer.selected:
+            break
+        cost = narrowed[answer.selected[0]]
+    return cost
+
+
+def pay_mana(game: GameState, player: Player, cost: ManaCost, source: Any) -> bool:
+    """Have *player* pay *cost* for *source*, activating mana abilities first
+    if they like. Returns ``False``, with nothing paid, when their pool cannot
+    pay it then."""
+    offer_mana_abilities(game, player, source)
+    if not player.mana_pool.can_pay(cost):
+        return False
+    player.mana_pool.pay(_choose_generic_mana(game, player, cost, source))
+    return True
 
 
 def grant_cast_permission(game, player, card, *, from_zone=Zone.EXILE,
@@ -655,6 +795,11 @@ def grant_cast_permission(game, player, card, *, from_zone=Zone.EXILE,
                       normal_face_only=normal_face_only,
                       source_epoch=game.refs.zone_epoch(controller_source) if controller_source else None)
     game.cast_permissions.append(permission)
+
+
+def expire_cast_permissions(game):
+    """End every permission that lasts "this turn" (rule 514.2)."""
+    game.cast_permissions[:] = [p for p in game.cast_permissions if p['until_turn'] is None]
 
 
 def cast_permission(game, player, card):
@@ -780,7 +925,7 @@ def _cast_spell(
                 f"Cannot flashback {card.name!r} — flashback casts from the "
                 f"graveyard, not {from_zone.name}"
             )
-        if getattr(card, "flashback_cost", None) is None:
+        if not flashback_costs(game, card):
             raise CastingError(
                 f"Cannot flashback {card.name!r} — card has no flashback cost"
             )
@@ -807,6 +952,8 @@ def _cast_spell(
     if permission is not None and permission['normal_face_only'] and whole is not card:
         raise CastingError(f"Cannot cast {card.name!r} — only the card's main face may be cast")
 
+    flashback = _payable_flashback_costs(game, player, card, mode, permission)
+
     from engine.stack import object_current_zone
     card.cast_from_zone = Zone(object_current_zone(game, whole))
     card.controller = player
@@ -817,6 +964,7 @@ def _cast_spell(
     stack_zone = player.zones[Zone.STACK]
     hand.remove(whole)
     stack_zone.add(card)
+    _rederive_effects(game)
 
     # Clear any stale colors_spent from a prior cast before new payment.
     if hasattr(card, "colors_spent"):
@@ -834,46 +982,39 @@ def _cast_spell(
     #     known yet, so a cost they alone make affordable is rejected at payment.
     from engine import additional_costs
 
+    candidate_costs = [] if mode is CastMode.FLASHBACK else [card.mana_cost, *card.alternative_costs(game)]
+    flashback_printed = dict(enumerate((printed for _, printed in flashback), start=len(candidate_costs)))
+    candidate_costs.extend(cost for cost, _ in flashback)
     if permission and permission['life_cost']:
         announced_bases = [ManaCost()]
     else:
-        announced_bases = (
-            [card.flashback_cost]  # type: ignore[attr-defined]
-            if mode is CastMode.FLASHBACK
-            else [card.mana_cost, *card.alternative_costs(game)]
-        )
+        announced_bases = candidate_costs
     untargeted_reduction = _raw_cost_reduction(game, card, player, targets=[])
 
     # Mana abilities may still be activated while paying (rule 601.2g), so an
-    # alternative counts as affordable when the pool plus one mana from each
-    # untapped mana source could cover it; an exact shortfall is rejected at
-    # payment like any other unpaid cost.
-    untapped_sources = sum(
-        1 for c in game.get_battlefield(player).get_all()
-        if not getattr(c, 'is_tapped', False)
-        and callable(getattr(c, 'get_mana_abilities', None)) and c.get_mana_abilities()
-    )
+    # alternative counts as affordable when all the mana the player could make
+    # covers it; an exact shortfall is rejected at payment like any other
+    # unpaid cost.
 
     def _affordable(extra: ManaCost | None) -> bool:
         for base in announced_bases:
             total = additional_costs.plus(_with_x(base, card.x_value), extra)  # type: ignore[attr-defined]
             reduced = _apply_cost_reduction(total, min(untargeted_reduction, total.generic))
-            if player.mana_pool.can_pay(reduced) or (
-                untapped_sources and player.mana_pool.total() + untapped_sources >= reduced.cmc
-            ):
+            if could_pay(game, player, reduced):
                 return True
         return False
 
     chosen_additional = additional_costs.announce(game, player, card, _affordable)
     if chosen_additional is None:
         stack_zone.remove(card)
-        hand.add(card)
+        hand.add(whole)
         raise CastingError(f"Cannot cast {card.name!r} — cannot pay its additional cost")
     added_mana = additional_costs.extra_mana(chosen_additional)
 
     # 5. Choose targets
     target_specs = card.get_targets(game)
     chosen_targets: list[Any] = []
+    fulfilled: list[Any] = []
     if target_specs:
         for spec in target_specs:
             target = _query_target(game, player, card, spec, exclude=chosen_targets)
@@ -894,6 +1035,7 @@ def _cast_spell(
                     f"satisfy filter: {getattr(spec, 'description', '')}"
                 )
             chosen_targets.append(target)
+            fulfilled.append(spec)
 
     # 5b. Protection check — reject targets that have protection from this
     #     spell (the T in DEBT).
@@ -933,46 +1075,36 @@ def _cast_spell(
     #      is a separate base cost, not a reduction of the normal one.
     #   2. Apply cost reductions to each base cost afterward, clamped to that
     #      cost's own generic component so colored pips are never reduced.
-    #   3. Keep only the candidates the player can actually pay, then choose
-    #      among them (a Player Query fires only when more than one is payable).
-    #   Flashback is itself an alternative cost (rule 702.34a), so a flashback
-    #   cast pays only the flashback cost.
+    #   3. Keep only the candidates the player could pay, then choose among
+    #      them (a Player Query fires only when there is more than one); mana
+    #      abilities are activated once the cost is known (rule 601.2g).
     raw_reduction = _raw_cost_reduction(game, card, player, targets=chosen_targets)
-    candidate_costs = (
-        [card.flashback_cost]  # type: ignore[attr-defined]
-        if mode is CastMode.FLASHBACK
-        else [card.mana_cost, *card.alternative_costs(game)]
-    )
     pay_life = bool(permission and permission['life_cost'])
     life_amount = card.mana_cost.cmc if pay_life else 0
     base_costs = [additional_costs.plus(ManaCost(), added_mana)] if pay_life else [
         additional_costs.plus(_with_x(base, card.x_value), added_mana)  # type: ignore[attr-defined]
         for base in candidate_costs
     ]
-    payable: list[tuple[int, ManaCost]] = []
-    reduced_costs = [_apply_cost_reduction(base, raw_reduction) for base in base_costs]
-    deferred = _mana_payment_window(game, player, card, reduced_costs)
-    for index, base in enumerate(base_costs):
-        clamped = min(raw_reduction, base.generic) if raw_reduction > 0 else 0
-        reduced = _apply_cost_reduction(base, clamped) if clamped > 0 else base
-        if player.mana_pool.can_pay(reduced):
-            payable.append((index, reduced))
-
-    if not payable or player.life < life_amount:
+    payable = [
+        (index, reduced)
+        for index, reduced in enumerate(_apply_cost_reduction(base, raw_reduction) for base in base_costs)
+        if could_pay(game, player, reduced)
+    ]
+    chosen_cost = _choose_cost(game, player, card, payable, flashback_printed) if payable else None
+    if (
+        chosen_cost is None
+        or player.life < life_amount
+        or not pay_mana(game, player, chosen_cost, card)
+    ):
         # Rollback: move card from stack zone back to hand
         stack_zone.remove(card)
         hand.add(whole)
-        for trigger in deferred:
-            game.stack.push(trigger)
         raise CastingError(f"Cannot cast {card.name!r} — insufficient mana")
-
-    effective_cost = _choose_cost(game, player, card, payable)
-
-    # TODO: Phase 3 — support player choice for generic mana payment to optimize Converge color count
-    player.mana_pool.pay(effective_cost)
     if pay_life:
         from engine.game import lose_life
         lose_life(game, player, life_amount)
+
+    flashed_back = any(reduced is chosen_cost and index in flashback_printed for index, reduced in payable)
 
     # Store colors of mana spent on the card for mechanics like Converge
     # that care about the colors used to cast the spell.
@@ -1004,9 +1136,9 @@ def _cast_spell(
         targets=chosen_targets,
         on_resolve=lambda g: None,  # replaced below
         activation_context=activation_context,
-        target_requirements=tuple(target_specs or ()),
+        target_requirements=tuple(fulfilled),
         prior_qualifying_casts=prior_qualifying_casts,
-        departure_zone=Zone.EXILE if mode is CastMode.FLASHBACK else None,
+        departure_zone=Zone.EXILE if flashed_back else None,
         is_spell=True,
         graveyard_departure_zone=departure_zone or (permission['departure_zone'] if permission else None),
     )
@@ -1016,8 +1148,6 @@ def _cast_spell(
 
     stack_obj.on_resolve = _on_resolve
     game.stack.push(stack_obj)
-    from engine.ward import trigger_ward
-    trigger_ward(game, stack_obj)
 
     # 9. The spell is now on the stack (rule 601.2i complete). Fire the
     #    cast-triggered event so "whenever you cast …" abilities queue on top of
@@ -1025,7 +1155,9 @@ def _cast_spell(
     #    can correlate to this exact occurrence, and after the cast history is
     #    recorded so a cast-count reader sees this spell counted.
     _fire_spell_cast_event(game, player, card)
-    _place_deferred_cast_triggers(game, stack_obj, deferred)
+
+    # The permission named the object that has now left its zone (rule 400.7).
+    game.cast_permissions[:] = [p for p in game.cast_permissions if p is not permission]
     return stack_obj
 
 
@@ -1115,7 +1247,7 @@ def cast_spell_free(
                 f"Cannot flashback {card.name!r} — flashback casts from the "
                 f"graveyard, not {from_zone.name}"
             )
-        if getattr(card, "flashback_cost", None) is None:
+        if not flashback_costs(game, card):
             raise CastingError(
                 f"Cannot flashback {card.name!r} — card has no flashback cost"
             )
@@ -1165,6 +1297,7 @@ def cast_spell_free(
     stack_zone = player.zones[Zone.STACK]
     source_zone_container.remove(whole)
     stack_zone.add(card)
+    _rederive_effects(game)
     _announce_x(game, player, card, free=True)
 
     # 2b. A spell cast without paying its mana cost still owes its additional
@@ -1182,7 +1315,7 @@ def cast_spell_free(
         game,
         player,
         card,
-        lambda extra: player.mana_pool.can_pay(_free_total(extra, [])),
+        lambda extra: could_pay(game, player, _free_total(extra, [])),
     )
     if chosen_additional is None:
         stack_zone.remove(card)
@@ -1193,6 +1326,7 @@ def cast_spell_free(
     try:
         target_specs = card.get_targets(game)
         chosen_targets: list[Any] = []
+        fulfilled: list[Any] = []
         if target_specs:
             for spec in target_specs:
                 target = _query_target(game, player, card, spec, exclude=chosen_targets)
@@ -1211,6 +1345,7 @@ def cast_spell_free(
                         f"satisfy filter: {getattr(spec, 'description', '')}"
                     )
                 chosen_targets.append(target)
+                fulfilled.append(spec)
 
         # Protection check — reject targets that have protection from this spell
         from engine.protection import has_protection_from
@@ -1238,12 +1373,10 @@ def cast_spell_free(
     # 3c. Pay the additional costs (rule 601.2h), reduced now that the targets
     #     a reduction may depend on are known.
     total = _free_total(additional_costs.extra_mana(chosen_additional), chosen_targets)
-    if not player.mana_pool.can_pay(total):
+    if total.cmc and not pay_mana(game, player, total, card):
         stack_zone.remove(card)
-        source_zone_container.add(card)
+        source_zone_container.add(whole)
         raise CastingError(f"Cannot cast {card.name!r} — cannot pay its additional cost")
-    if total.cmc:
-        player.mana_pool.pay(total)
     additional_costs.pay_nonmana(game, player, card, chosen_additional)
 
     # 4. Call on_cast hook
@@ -1280,7 +1413,7 @@ def cast_spell_free(
         targets=chosen_targets,
         on_resolve=lambda g: None,  # replaced below
         activation_context=activation_context,
-        target_requirements=tuple(target_specs or ()),
+        target_requirements=tuple(fulfilled),
         prior_qualifying_casts=prior_qualifying_casts,
         departure_zone=departure_zone,
         is_spell=True,
@@ -1291,8 +1424,6 @@ def cast_spell_free(
 
     stack_obj.on_resolve = _on_resolve
     game.stack.push(stack_obj)
-    from engine.ward import trigger_ward
-    trigger_ward(game, stack_obj)
 
     # 6. The free-cast spell is on the stack (rule 601.2i complete). Fire the
     #    cast-triggered event, exactly as on the normal path — a spell cast
@@ -1331,16 +1462,18 @@ def _resolve_spell(
     # First apply the shared zone-stint check (rule 608.2b): a target that left
     # its selected zone before resolution — whether it stayed gone or left and
     # returned (a new object in the same Python instance) — is nulled at its
-    # position. Position is preserved so heterogeneous/dependent targets still
+    # position, and so is one that protection or hexproof stops the spell from
+    # targeting now. Position is preserved so heterogeneous/dependent targets still
     # read by index; the card's own predicate re-check then handles a ``None`` (a
     # target still present but no longer satisfying its restriction is caught
     # there). A stack object with no captured context (``activation_context is
     # None``) passes through unchanged; spell copies carry their own context and
     # are revalidated the same way (see :func:`~engine.stack.copy_spell`).
-    targets = stack_obj.targets
-    if targets is not None:
-        targets = stint_checked_targets(game, stack_obj.activation_context, targets)
-        card.chosen_targets = targets  # type: ignore[attr-defined]
+    if stack_obj.targets is not None:
+        card.chosen_targets = targets_on_resolution(game, stack_obj)  # type: ignore[attr-defined]
+        if has_lost_its_targets(stack_obj, card.chosen_targets):
+            move_spell_off_stack(game, stack_obj, Zone.GRAVEYARD, resolving=True, fizzled=True)
+            return
 
     card.on_resolve(game)
 

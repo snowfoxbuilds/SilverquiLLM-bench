@@ -5,15 +5,15 @@ registered an end-of-turn cleanup trigger behind a ``hasattr(EventType, ...)``
 guard on an undefined ``EventType`` name, so every resolution raised
 ``NameError`` (`resolve Fake Your Own Death (stack exit)` in the replay layer).
 This test drives ``on_resolve`` and asserts the whole resolution completes:
-the +2/+0 buff applies and both the death trigger and its end-of-turn cleanup
-trigger are registered.
+the +2/+0 buff applies and the creature has the death trigger until end of turn.
 """
 
 from __future__ import annotations
 
 from cards.fdn.fdn_174.card_impl import FakeYourOwnDeath
 from engine.card import Creature, Instant
-from engine.events import CreatureDiesTriggeredEvent, EndOfTurnTriggeredEvent
+from engine.events import DiesTriggeredEvent
+from engine.turn import cleanup_mechanical
 from engine.types import ManaCost, ManaType
 from test_utils import cast_spell, create_game, set_board_state
 
@@ -47,13 +47,11 @@ class TestFakeYourOwnDeathResolution:
         assert target.power == 4  # 2 base + 2
         assert target.toughness == 2
 
-    def test_registers_death_and_eot_cleanup_triggers(self) -> None:
+    def test_grants_the_death_trigger_until_end_of_turn(self) -> None:
         game, spell, target = self._resolve_on_target()
-        event_types = {t.event_type for t in game.trigger_manager.get_triggers()}
-        # The death trigger and the end-of-turn cleanup (the line that used to
-        # crash) are both registered.
-        assert CreatureDiesTriggeredEvent in event_types
-        assert EndOfTurnTriggeredEvent in event_types
+        assert [t.event_type for t in game.trigger_manager.get_triggers()] == [DiesTriggeredEvent]
+        cleanup_mechanical(game)
+        assert game.trigger_manager.get_triggers() == []
 
     def test_no_target_is_a_safe_noop(self) -> None:
         game = create_game()
@@ -103,8 +101,5 @@ class TestFakeYourOwnDeathThroughStack:
         assert target.power == 4  # 2 base + 2
         assert target.toughness == 2
 
-        # The death trigger and its end-of-turn cleanup trigger (the line that
-        # used to crash) are both registered.
-        event_types = {t.event_type for t in game.trigger_manager.get_triggers()}
-        assert CreatureDiesTriggeredEvent in event_types
-        assert EndOfTurnTriggeredEvent in event_types
+        # The creature has the death trigger.
+        assert [t.event_type for t in game.trigger_manager.get_triggers()] == [DiesTriggeredEvent]

@@ -123,7 +123,7 @@ class TestMeteorGolemETB:
         bear.controller = p1  # caster now controls it
         resolve_top_of_stack(game)
         assert game.stack.is_empty()
-        assert game.get_battlefield(p2).contains(bear)          # not destroyed
+        assert game.get_battlefield(p1).contains(bear)          # not destroyed
         assert not p2.zones[Zone.GRAVEYARD].contains(bear)
 
     def test_target_becomes_land_before_resolution_not_destroyed(self):

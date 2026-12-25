@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Any
 from engine.card import ArtifactCreature, Creature
 from engine.card_queries import choose_object
 from engine.types import CardType, Keyword, ManaCost, Supertype, Zone
-from engine.events import CreatureDiesTriggeredEvent, EntersBattlefieldTriggeredEvent
+from engine.events import DiesTriggeredEvent, EntersBattlefieldTriggeredEvent
 if TYPE_CHECKING:
     from engine.game_state import GameState
     from cards.registry import CardRegistry
@@ -59,6 +59,7 @@ class SolemnSimulacrum(ArtifactCreature):
 
     def register_triggers(self, game: GameState) -> None:
         from engine.triggers import TriggerRegistration
+        from engine.zones import move_to_zone
         from engine.game import draw_card
         source = self
 
@@ -73,11 +74,9 @@ class SolemnSimulacrum(ArtifactCreature):
                 chosen = basics[0]
             else:
                 chosen = choose_object(game, controller, basics, 'Choose a basic land to put onto the battlefield', source_card=source)
-            library.remove(chosen)
             chosen.controller = controller
             chosen.is_tapped = True
-            bf = game.get_battlefield(controller)
-            bf.add(chosen)
+            move_to_zone(game, chosen, Zone.LIBRARY, Zone.BATTLEFIELD)
             library.shuffle(game)
 
         def _dies_effect(game: GameState, controller: Any) -> None:
@@ -87,4 +86,4 @@ class SolemnSimulacrum(ArtifactCreature):
                 draw_card(game, controller)
         controller = getattr(self, 'controller', None) or game.active_player
         game.trigger_manager.register(TriggerRegistration(event_type=EntersBattlefieldTriggeredEvent, condition=_self_etb_condition(self), effect=_etb_effect, source=self, controller=controller, printed=SolemnSimulacrumAbility1))
-        game.trigger_manager.register(TriggerRegistration(event_type=CreatureDiesTriggeredEvent, condition=_self_dies_condition(self), effect=_dies_effect, source=self, controller=controller, printed=SolemnSimulacrumAbility2))
+        game.trigger_manager.register(TriggerRegistration(event_type=DiesTriggeredEvent, condition=_self_dies_condition(self), effect=_dies_effect, source=self, controller=controller, printed=SolemnSimulacrumAbility2))

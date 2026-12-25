@@ -134,6 +134,13 @@ class TriggerRegistration:
             ``effect`` is called ``effect(game, targets, context, event_state)``.
         printed: The predefined class of the printed ability this trigger
             comes from (see ADR-017); its stack objects carry it.
+        marker: For a delayed triggered ability, an object of its own that it
+            is registered under: it does not end as *source* leaves, and it
+            stays under *controller*, whoever controls *source* (rule 603.7d).
+        granted_at: When an effect gave *source* this ability, on the clock of
+            the continuous effects; ``None`` for one that is printed on it or
+            that it was made with. Set by :func:`grant_trigger`.
+        until_end_of_turn: Whether a granted ability ends in the cleanup step.
     """
 
     event_type: type[TriggeredEvent]
@@ -144,6 +151,9 @@ class TriggerRegistration:
     targeting: Callable[..., Any] | None = None
     capture: Callable[..., Any] | None = None
     printed: type | None = None
+    marker: Any = None
+    granted_at: int | None = None
+    until_end_of_turn: bool = False
 
 
 @dataclass(frozen=True)
@@ -194,6 +204,7 @@ class TriggerManager:
         self._triggers: list[TriggerRegistration] = []
         self._batch_depth = 0
         self._pending: list[_Occurrence] = []
+        self._held: list[Any] | None = None
 
     @contextmanager
     def batch(self, game: GameState) -> Iterator[None]:
@@ -220,9 +231,38 @@ class TriggerManager:
         """Register a triggered ability."""
         self._triggers.append(trigger)
 
+    @contextmanager
+    def hold(self) -> Iterator[None]:
+        """Keep the triggers of what is unregistered in the block until it
+        ends, so permanents that leave together see one another leave."""
+        outer, self._held = self._held, []
+        try:
+            yield
+        finally:
+            held, self._held = self._held, outer
+            for source in held:
+                self.unregister(source)
+
     def unregister(self, source: Any) -> None:
         """Remove all triggers registered by *source* (identity-based)."""
-        self._triggers = [t for t in self._triggers if t.source is not source]
+        if self._held is not None:
+            self._held.append(source)
+            return
+        self._triggers = [t for t in self._triggers if (t.marker or t.source) is not source]
+
+    def unregister_own(self, source: Any) -> None:
+        """Remove the triggers of what *source* is, which it stops being, and
+        keep those that effects have given it. One that has left keeps them all
+        until the end of the block that holds them (:meth:`hold`)."""
+        if any(held is source for held in self._held or ()):
+            return
+        self._triggers = [
+            t for t in self._triggers if (t.marker or t.source) is not source or t.granted_at is not None
+        ]
+
+    def remove_expired(self) -> None:
+        """End the abilities granted until end of turn (rule 514.2)."""
+        self._triggers = [t for t in self._triggers if not t.until_end_of_turn]
 
     def fire_event(self, game: GameState, event: TriggeredEvent) -> None:
         """Fire an event: every matching trigger's occurrence waits, with the
@@ -238,9 +278,13 @@ class TriggerManager:
         for trigger in self._triggers:
             if not isinstance(event, trigger.event_type):
                 continue
+            left = self._last_known(game, trigger, event)
+            if _is_lost(trigger, left):
+                continue
             if trigger.condition is not None:
-                if not trigger.condition(game, event):
-                    continue
+                with _as_it_left(trigger.source, left):
+                    if not trigger.condition(game, event):
+                        continue
             matching.append(trigger)
 
         if not matching:
@@ -255,17 +299,28 @@ class TriggerManager:
         # target selection, and the ActivationContext — so a source that changed
         # hands after registration triggers, orders, and resolves under its new
         # controller.
-        # A leaves-the-battlefield ability's source is already a new object
+        # The source of an ability that looks back may already be a new object
         # (rule 400.7), so its controller is read as it last existed (603.10a).
-        last_known = getattr(event, "last_known", None)
-
         def _fire_controller(trigger: TriggerRegistration) -> Any:
-            if last_known is not None and last_known.card is trigger.source:
-                return last_known.controller or trigger.controller
+            if trigger.marker is not None:
+                return trigger.controller
+            left = self._last_known(game, trigger, event)
+            if left is not None:
+                return left.controller or trigger.controller
             return getattr(trigger.source, "controller", None) or trigger.controller
 
         for trigger in matching:
             self._wait(game, trigger, _fire_controller(trigger), event)
+
+    def _last_known(self, game: GameState, trigger: TriggerRegistration, event: TriggeredEvent) -> Any:
+        """The source of *trigger* as it last existed on the battlefield, if it is
+        what left in *event* or left together with it; otherwise ``None``."""
+        left = getattr(event, "last_known", None)
+        if left is not None and left.card is trigger.source:
+            return left
+        if any(source is trigger.source for source in self._held or ()):
+            return game.leaving_together.get(id(trigger.source))
+        return None
 
     def trigger_now(self, game: GameState, trigger: TriggerRegistration, controller: Player) -> None:
         """*trigger* — an ability no event registration watches, such as a
@@ -367,8 +422,6 @@ class TriggerManager:
                     _resolve_targeted(g, _obj, _trigger, _req)
                 )
                 game.stack.push(stack_obj)
-                from engine.ward import trigger_ward
-                trigger_ward(game, stack_obj)
             elif trigger.capture is not None:
                 # Untargeted trigger that captured per-fire event state when it
                 # triggered (rule 603.3), stored on this trigger's own
@@ -430,29 +483,36 @@ class TriggerManager:
         self._triggers.clear()
 
 
+def grant_trigger(game: GameState, trigger: TriggerRegistration, *, until_end_of_turn: bool = False) -> None:
+    """Give the permanent ``trigger.source`` the triggered ability *trigger*
+    from now on: until it leaves the battlefield, or the turn ends."""
+    game.trigger_manager.register(replace(
+        trigger, granted_at=game.effect_manager.new_timestamp(), until_end_of_turn=until_end_of_turn,
+    ))
+
+
 def register_delayed_trigger(
     game: GameState,
     event_type: type[TriggeredEvent],
     controller: Player,
     effect: Callable[..., None],
     *,
+    source: Any,
     condition: Callable[..., bool] | None = None,
-    name: str = "Delayed trigger",
     printed: type | None = None,
 ) -> None:
     """Create a delayed triggered ability (rule 603.7).
 
     It triggers only once, the next time an *event_type* event satisfies
-    *condition* (603.7b), and is controlled by *controller* (603.7d-e). It is
-    registered under a marker object of its own, so it survives the creating
-    object leaving the battlefield. *effect* follows the untargeted
+    *condition* (603.7b), and is controlled by *controller* (603.7d-e). Its
+    source is *source*, the spell or the source of the ability that creates it
+    (603.7d-e). It is registered under a marker of its own, so it survives
+    *source* leaving the battlefield. *effect* follows the untargeted
     :class:`TriggerRegistration`
     contract: ``effect(game)`` or ``effect(game, controller)``. *printed* is
     the predefined class of the printed ability that creates it.
     """
-    from engine.card import CardImpl
-
-    marker = CardImpl(name=name, owner=controller)
+    marker = object()
 
     def _once(game: GameState, event: TriggeredEvent) -> bool:
         if condition is not None and not condition(game, event):
@@ -465,9 +525,10 @@ def register_delayed_trigger(
             event_type=event_type,
             condition=_once,
             effect=effect,
-            source=marker,
+            source=source,
             controller=controller,
             printed=printed,
+            marker=marker,
         )
     )
 
@@ -495,13 +556,39 @@ def _resolve_targeted(game: GameState, obj: StackObject, trigger: TriggerRegistr
 
     targets = stint_checked_targets(game, obj.activation_context, obj.targets)
     if requirements is not None:
-        targets = still_legal_targets(game, trigger.source, requirements, targets)
+        targets = still_legal_targets(game, trigger.source, requirements, targets, obj.controller)
     if obj.targets and all(t is None for t in targets):
         return
     if trigger.capture is not None:
         trigger.effect(game, targets, obj.activation_context, obj.event_state)
     else:
         trigger.effect(game, targets, obj.activation_context)
+
+
+def _is_lost(trigger: TriggerRegistration, left: Any) -> bool:
+    """Whether *trigger* is an ability its source has lost to an effect, now or
+    as it *left* the battlefield (rules 113.10b, 603.10a). One granted after that
+    effect began stays (613.7), and a delayed one is not the source's to lose."""
+    lost_at = getattr(left if left is not None else trigger.source, "abilities_lost_at", None)
+    return (
+        trigger.marker is None
+        and lost_at is not None
+        and (trigger.granted_at is None or trigger.granted_at < lost_at)
+    )
+
+
+@contextmanager
+def _as_it_left(source: Any, left: Any) -> Iterator[None]:
+    """For a condition that looks back: *source* has the controller it had as it
+    *left* the battlefield, if it did (rule 603.10a)."""
+    if left is None or not hasattr(source, "controller"):
+        yield
+        return
+    controller, source.controller = source.controller, left.controller
+    try:
+        yield
+    finally:
+        source.controller = controller
 
 
 class _Occurrence(NamedTuple):
@@ -562,15 +649,17 @@ def choose_trigger_targets(
     return ChosenTargets(chosen, chosen_for)
 
 
-def still_legal_targets(game: GameState, source: Any, requirements: list[Any], targets: list[Any]) -> list[Any]:
+def still_legal_targets(
+    game: GameState, source: Any, requirements: list[Any], targets: list[Any], controller: Player
+) -> list[Any]:
     """*targets* with each one no longer legal on resolution replaced by
     ``None`` (rule 608.2b): it must still be in its requirement's zone, satisfy
     the requirement's whole predicate — the one built for the ability's
-    controller when it was put on the stack — and not have protection from
-    *source*. ``requirements[i]`` is the requirement ``targets[i]`` was chosen
+    *controller* when it was put on the stack — and not have protection from
+    *source* or hexproof. ``requirements[i]`` is the requirement ``targets[i]`` was chosen
     for. Targets are never re-chosen."""
     from engine.casting import _safe_filter
-    from engine.protection import has_protection_from
+    from engine.protection import has_hexproof_from, has_protection_from
 
     def _in_zone(obj: Any, zone: Any) -> bool:
         from engine.types import Zone
@@ -590,6 +679,7 @@ def still_legal_targets(game: GameState, source: Any, requirements: list[Any], t
             and _in_zone(target, getattr(requirement, "zone", None))
             and (filter_fn is None or _safe_filter(filter_fn, target, earlier))
             and not has_protection_from(target, source)
+            and not has_hexproof_from(game, target, controller)
         )
         checked.append(target if legal else None)
         if legal:

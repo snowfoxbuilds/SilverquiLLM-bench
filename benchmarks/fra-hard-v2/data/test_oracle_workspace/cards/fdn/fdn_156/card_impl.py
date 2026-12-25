@@ -99,7 +99,7 @@ def _imprisonable(game: Any, perm: Any, name: str) -> Any:
 
     def getter(*_: Any) -> list[Any]:
         if _imprisoned(game, perm):
-            return [colorless] if name == "get_mana_abilities" else []
+            return [colorless] if name in ("get_mana_abilities", "_printed_mana_method") else []
         # Resolved now, not at install: the permanent may have become a copy.
         own = before if before is not None else getattr(type(perm), name, None)
         if own is None:
@@ -120,8 +120,10 @@ def _remove_abilities(game: Any, perm: Any) -> None:
     :func:`_imprisonable` once and answer by whether the permanent is still
     imprisoned when asked; ``_reset_characteristics`` never has to undo them.
     """
-    perm.keywords = Keyword(0)
+    perm.lose_abilities(game)
     for name in _ABILITY_GETTERS:
+        if name == "get_mana_abilities" and "_printed_mana_method" in perm.__dict__:
+            name = "_printed_mana_method"  # the getter over it adds the granted ones
         has_getter = name == "get_mana_abilities" or hasattr(perm, name)
         if has_getter and not getattr(perm.__dict__.get(name), "imprisonable", False):
             setattr(perm, name, _imprisonable(game, perm, name))
@@ -204,9 +206,9 @@ class ImprisonedInTheMoon(Aura):
     # Layer 6 (ABILITY): The permanent loses its keywords and its activated,
     #   mana and loyalty abilities, and has "{T}: Add {C}".
     #
-    # ENGINE LIMITATION: triggered and static abilities are registered by the
-    # card itself rather than read from its characteristics, so the engine
-    # cannot take them away; an imprisoned permanent keeps them.
+    # ENGINE LIMITATION: static abilities are registered by the card itself
+    # rather than read from its characteristics, so the engine cannot take
+    # them away; an imprisoned permanent keeps them.
 
     def _imprisons(self, game: GameState, perm: Any) -> bool:
         return (

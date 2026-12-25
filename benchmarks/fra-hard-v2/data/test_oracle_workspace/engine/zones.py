@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import random
-from typing import TYPE_CHECKING, Any, Mapping
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping
 
 from engine.types import CardType, Zone
 
@@ -21,10 +22,14 @@ class ZoneContainer:
     Internal list convention: index 0 is the *bottom*, index -1 is the *top*.
     This matches the intuitive model where ``add(obj, position="top")``
     appends, and ``top(n)`` returns the last *n* items.
+
+    A face of a multi-face card stands for the card only where *holds_faces*,
+    on the stack; any other zone takes the card itself (rule 715.4).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, holds_faces: bool = False) -> None:
         self._objects: list[Any] = []
+        self._holds_faces = holds_faces
 
     # ------------------------------------------------------------------
     # Mutators
@@ -38,6 +43,9 @@ class ZoneContainer:
             position: ``"top"`` (default) appends to the end of the internal
                 list; ``"bottom"`` inserts at position 0.
         """
+        if not self._holds_faces and getattr(obj, "whole_card", None) is not None:
+            face, obj = obj, obj.whole_card
+            face.whole_card = None
         if position == "top":
             self._objects.append(obj)
         elif position == "bottom":
@@ -103,6 +111,48 @@ class ZoneContainer:
         return f"ZoneContainer({self._objects!r})"
 
 
+class Battlefield(ZoneContainer):
+    """One player's part of the battlefield, which is one zone that all players
+    share (rule 400.1). A permanent is stored where it entered and stays there
+    when its control changes, but every query answers for who controls it.
+    """
+
+    def __init__(self, stored: ZoneContainer, player: Any, game: GameState) -> None:
+        super().__init__()
+        self._objects = stored._objects
+        self._player = player
+        self._game = game
+
+    def stored(self) -> list[Any]:
+        """The permanents that are kept here, whoever controls them: for moving
+        them and for looking at each permanent once."""
+        return list(self._objects)
+
+    def remove(self, obj: Any) -> None:
+        """Remove *obj*, wherever on the battlefield it is stored."""
+        for player in self._game.players:
+            if any(item is obj for item in player.zones[Zone.BATTLEFIELD].stored()):
+                ZoneContainer.remove(player.zones[Zone.BATTLEFIELD], obj)
+                return
+        raise ValueError(f"{obj!r} not in zone")
+
+    def contains(self, obj: Any) -> bool:
+        """Whether this player controls *obj*."""
+        return any(item is obj for item in self.get_all())
+
+    def get_all(self) -> list[Any]:
+        return self._game.controlled_permanents(self._player)
+
+    def top(self, n: int) -> list[Any]:
+        return self.get_all()[-n:] if n > 0 else []
+
+    def bottom(self, n: int) -> list[Any]:
+        return self.get_all()[:n] if n > 0 else []
+
+    def __len__(self) -> int:
+        return len(self.get_all())
+
+
 class Zones:
     """Per-player collection mapping each :class:`Zone` to a :class:`ZoneContainer`."""
 
@@ -112,13 +162,17 @@ class Zones:
     @classmethod
     def new_player(cls) -> Zones:
         """Create a fresh set of empty zones for a player."""
-        return cls({zone: ZoneContainer() for zone in Zone})
+        return cls({zone: ZoneContainer(holds_faces=zone is Zone.STACK) for zone in Zone})
 
     def __getitem__(self, zone: Zone) -> ZoneContainer:
         return self._zones[zone]
 
     def __contains__(self, zone: Zone) -> bool:
         return zone in self._zones
+
+    def share_battlefield(self, player: Any, game: GameState) -> None:
+        """Make this player's battlefield part of the one the game's players share."""
+        self._zones[Zone.BATTLEFIELD] = Battlefield(self._zones[Zone.BATTLEFIELD], player, game)
 
     def __repr__(self) -> str:
         return f"Zones({self._zones!r})"
@@ -206,8 +260,9 @@ def move_to_zone(
     3. Add *card* to the (possibly redirected) destination zone.
     4. If leaving the battlefield:
        a. Fire ``LeavesBattlefieldTriggeredEvent``.
-       b. Fire ``CreatureDiesTriggeredEvent`` if the card is a creature
-          **and** the final destination is the graveyard.
+       b. Fire ``DiesTriggeredEvent`` — for a creature its subclass
+          ``CreatureDiesTriggeredEvent`` — if the final destination is
+          the graveyard.
        c. Unregister triggers and replacement effects (fires happen
           **before** unregister so self-referencing triggers still match).
     5. If entering the battlefield:
@@ -233,6 +288,7 @@ def move_to_zone(
     """
     from engine.events import (
         CreatureDiesTriggeredEvent,
+        DiesTriggeredEvent,
         EntersBattlefieldTriggeredEvent,
         LeavesBattlefieldTriggeredEvent,
     )
@@ -284,7 +340,7 @@ def move_to_zone(
     if leaving_battlefield:
         from engine.last_known import lki_key, snapshot
 
-        lki = snapshot(card, Zone.BATTLEFIELD)
+        lki = game.leaving_together.get(id(card)) or snapshot(card, Zone.BATTLEFIELD)
         game.last_known[lki_key(card)] = lki
         # Keyed by the stint it ends, before note_zone_change below starts a
         # new one, so pending abilities of this stint can still find it.
@@ -350,6 +406,9 @@ def move_to_zone(
         card.was_cast = False
     card._game = game
 
+    if from_zone == Zone.STACK and dest_zone != Zone.BATTLEFIELD:
+        _begin_new_object(card)
+
     # --- Leaving battlefield hooks ---
     removed_source_effects = False
     if leaving_battlefield:
@@ -375,8 +434,8 @@ def move_to_zone(
                 removed_source_effects = True
 
         # A permanent that leaves the battlefield stops producing its
-        # continuous effects immediately (rule 603/611) — remove every effect
-        # this card sources so a lord/anthem's buff vanishes without waiting
+        # continuous effects immediately (rule 603/611) — remove every static
+        # effect this card sources so a lord/anthem's buff vanishes without waiting
         # for the next turn-boundary cleanup. Mirrors the replay executor's
         # per-card cleanup so the executor can rely on the engine. (For an
         # Equipment the detach above already removed its buff effects; this
@@ -384,6 +443,9 @@ def move_to_zone(
         effect_manager = getattr(game, "effect_manager", None)
         if effect_manager is not None:
             for effect in effect_manager.get_effects_by_source(card):
+                if effect.bound_to:
+                    # Made by a resolved ability, it outlasts its source (rule 611.2a).
+                    continue
                 effect_manager.remove(effect)
                 removed_source_effects = True
             # Effects locked onto this permanent stop applying to it: it
@@ -401,14 +463,14 @@ def move_to_zone(
                 permanent=card, controller=controller, last_known=lki
             ),
         )
-        if is_creature and dest_zone == Zone.GRAVEYARD:
+        if dest_zone == Zone.GRAVEYARD:
             # "Dies" means put into a graveyard from the battlefield (700.4).
-            game.creature_died_this_turn = True
+            if is_creature:
+                game.creature_died_this_turn = True
+            died = CreatureDiesTriggeredEvent if is_creature else DiesTriggeredEvent
             game.trigger_manager.fire_event(
                 game,
-                CreatureDiesTriggeredEvent(
-                    creature=card, controller=controller, owner=owner, last_known=lki
-                ),
+                died(creature=card, controller=controller, owner=owner, last_known=lki),
             )
 
         # Now unregister triggers and replacement effects.
@@ -473,6 +535,23 @@ def move_to_zone(
             refresh_mana_grants(game)
 
 
+@contextmanager
+def leaving_together(game: GameState, permanents: Iterable[Any]) -> Iterator[None]:
+    """For a block that moves *permanents* off the battlefield at once: each
+    leaves as it was before any of them moved, and their abilities see one
+    another leave (rule 603.10a)."""
+    from engine.last_known import snapshot
+
+    outer = game.leaving_together
+    game.leaving_together = {id(card): snapshot(card, Zone.BATTLEFIELD) for card in permanents}
+    try:
+        with game.trigger_manager.hold():
+            yield
+    finally:
+        game.leaving_together = outer
+    game.effect_manager.apply_all(game)
+
+
 def _remove_from_combat(game: GameState, card: Any) -> None:
     """Remove *card* from the combat state (rule 506.4)."""
     combat = getattr(game, "combat_state", None)
@@ -494,8 +573,11 @@ def _remove_from_combat(game: GameState, card: Any) -> None:
 
 
 def _begin_new_object(card: Any) -> None:
-    """Make *card* the new object it becomes on leaving the battlefield
-    (rule 400.7). Its last-known information was snapshotted before the move."""
+    """Make *card* the new object it becomes on leaving the battlefield or
+    the stack (rule 400.7). Its last-known information was snapshotted before the move."""
+    from engine.abilities import forget_loyalty_activations
+
+    forget_loyalty_activations(card)
     reset = getattr(card, "reset_for_zone_change", None)
     if callable(reset):
         # see ADR-016: the zone-change Known Defect is this call

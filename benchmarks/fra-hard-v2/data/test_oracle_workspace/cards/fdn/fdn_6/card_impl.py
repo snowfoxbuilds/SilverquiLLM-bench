@@ -65,24 +65,24 @@ class ClawsOut(Instant):
 
     def on_resolve(self, game: GameState) -> None:
         """Creatures you control get +2/+2 until end of turn."""
-        source = self
         controller = self.controller
         if controller is None:
             return
 
+        # Only the creatures there are now get the bonus (rule 611.2c).
+        creatures = [
+            obj for obj in game.controlled_permanents(controller)
+            if CardType.CREATURE in getattr(obj, "card_types", set())
+        ]
+
         def _apply_buff(game: Any) -> None:
-            ctrl = getattr(source, "controller", None)
-            if ctrl is None:
-                return
-            battlefield = game.get_battlefield(ctrl)
-            for obj in battlefield.get_all():
-                if CardType.CREATURE not in getattr(obj, "card_types", set()):
-                    continue
+            for obj in creatures:
                 obj.modified_power += 2
                 obj.modified_toughness += 2
 
         game.effect_manager.add(ContinuousEffect(
             source=self,
+            bound_to=creatures,
             layer=Layer.POWER_TOUGHNESS,
             sublayer=SubLayer.MODIFY_PT,
             apply=_apply_buff,

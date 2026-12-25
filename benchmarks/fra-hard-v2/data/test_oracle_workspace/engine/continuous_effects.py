@@ -225,6 +225,7 @@ class EffectManager:
     def __init__(self) -> None:
         self._effects: list[ContinuousEffect] = []
         self._next_timestamp: int = 1
+        self._applying: ContinuousEffect | None = None
 
     # ------------------------------------------------------------------
     # Public API
@@ -248,6 +249,16 @@ class EffectManager:
                 self._next_timestamp = effect.timestamp + 1
         self._effects.append(effect)
         return effect
+
+    def new_timestamp(self) -> int:
+        """The timestamp of something that begins now (rule 613.7)."""
+        self._next_timestamp += 1
+        return self._next_timestamp - 1
+
+    @property
+    def applying_timestamp(self) -> int:
+        """The timestamp of the effect being applied, or else of the last one."""
+        return self._applying.timestamp if self._applying is not None else self._next_timestamp - 1
 
     def remove(self, effect: ContinuousEffect) -> bool:
         """Remove a specific effect by identity.
@@ -325,8 +336,12 @@ class EffectManager:
         in timestamp order.  This method should be called whenever the
         game state needs a fresh recalculation of continuous effects —
         for example, after state-based actions or any game event that
-        could change the set of applicable effects.
+        could change the set of applicable effects. While permanents leave
+        together (:func:`engine.zones.leaving_together`) nothing changes until
+        they all have.
         """
+        if game.leaving_together:
+            return
         settled = {
             id(obj): (obj, obj.controller)
             for player in game.players
@@ -342,8 +357,9 @@ class EffectManager:
         if control:
             first = sorted_effects.index(control[0])
             sorted_effects[first:first + len(control)] = _in_dependency_order(control)
-        for effect in sorted_effects:
-            effect.apply(game)
+        for self._applying in sorted_effects:
+            self._applying.apply(game)
+        self._applying = None
         from engine.planeswalker import refresh_granted_abilities
         refresh_granted_abilities(game)
         from engine.mana_grants import refresh_mana_grants
@@ -374,6 +390,8 @@ class EffectManager:
             for obj in game.get_battlefield(player).get_all():
                 if _CONTROLLER_BEFORE_EFFECTS in obj.__dict__:
                     obj.controller = obj.__dict__.pop(_CONTROLLER_BEFORE_EFFECTS)
+        # Only now does each permanent count for the player it is reset for.
+        for player in game.players:
             for obj in game.get_battlefield(player).get_all():
                 reset = getattr(obj, "_reset_characteristics", None)
                 if callable(reset):
