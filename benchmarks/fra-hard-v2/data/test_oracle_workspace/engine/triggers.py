@@ -252,7 +252,10 @@ class TriggerManager:
 
     def unregister_own(self, source: Any) -> None:
         """Remove the triggers of what *source* is, which it stops being, and
-        keep those that effects have given it."""
+        keep those that effects have given it. One that has left keeps them all
+        until the end of the block that holds them (:meth:`hold`)."""
+        if any(held is source for held in self._held or ()):
+            return
         self._triggers = [
             t for t in self._triggers if (t.marker or t.source) is not source or t.granted_at is not None
         ]

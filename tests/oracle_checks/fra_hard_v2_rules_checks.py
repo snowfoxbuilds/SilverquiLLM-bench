@@ -5,7 +5,7 @@ Comprehensive Rules. Run by ``tests/test_fra_hard_v2_oracle_rules.py``.
 
 import pytest
 from engine import game as rules
-from engine.casting import available_mana, cast_spell, could_pay
+from engine.casting import CastMode, available_mana, cast_spell, could_pay
 from engine.copying import become_copy, end_copy
 from engine.stack import resolve_top_of_stack
 from engine.turn import cleanup_mechanical
@@ -802,25 +802,120 @@ def test_the_end_step_ability_of_an_electroduplicate_token_is_its_own(aura, sacr
     assert w.where(token) == ([] if sacrificed else [(0, Zone.BATTLEFIELD)])
 
 
-def test_what_kykar_and_the_sphinx_set_up_happens_though_they_lost_their_abilities():
+def test_what_kykar_set_up_happens_though_it_lost_its_abilities():
     """A delayed ability is not its source's (603.7a)."""
-    from engine.events import AttacksTriggeredEvent, EndOfTurnTriggeredEvent, EndStepTriggeredEvent
-    w = World(["Kykar, Zephyr Awakener", "Savannah Lions", "Sphinx of Forgotten Lore"], [], ["Think Twice"], (), ["Fleeting Distraction"])
-    kykar, lions, sphinx, spell, card = w.all[:5]
+    from engine.events import EndStepTriggeredEvent
+    w = World(["Kykar, Zephyr Awakener", "Savannah Lions"], [], ["Think Twice"])
+    kykar, lions, spell = w.all[:3]
     w.mana(w.me, BLUE=1, COLORLESS=1)
-    w.says = {"mode": lambda q: [q.options[0]], "Choose one": lambda q: [q.options[0]], "": w.pick(lions, card)}
+    w.says = {"mode": lambda q: [q.options[0]], "Choose one": lambda q: [q.options[0]], "": w.pick(lions)}
     cast_spell(w.g, w.me, spell)
     w.resolve()
     assert w.where(lions) == [(0, Zone.EXILE)]
-    w.g.trigger_manager.fire_event(w.g, AttacksTriggeredEvent(creature=sphinx, attacker=sphinx))
-    w.resolve()
-    assert card.has_flashback
-    for source in (kykar, sphinx):
-        w.enchant("Witness Protection", source)
+    w.enchant("Witness Protection", kykar)
     w.g.trigger_manager.fire_event(w.g, EndStepTriggeredEvent())
-    w.g.trigger_manager.fire_event(w.g, EndOfTurnTriggeredEvent())
     w.resolve()
-    assert w.where(lions) == [(0, Zone.BATTLEFIELD)] and not card.has_flashback
+    assert w.where(lions) == [(0, Zone.BATTLEFIELD)]
+
+
+# ---- the flashback that Sphinx of Forgotten Lore gives (702.34a, 514.2, 400.7)
+
+def _sphinx_gives_flashback(name, then="stays", attacks=1):
+    """The Sphinx's attack ability has resolved for the card ``name`` in the graveyard, and the end step has begun."""
+    from engine.events import AttacksTriggeredEvent, EndOfTurnTriggeredEvent, EndStepTriggeredEvent
+    w = World(["Sphinx of Forgotten Lore"], [], [], (), [name])
+    sphinx, card = w.all[:2]
+    w.says = {"": w.pick(card)}
+    for _ in range(attacks):
+        w.g.trigger_manager.fire_event(w.g, AttacksTriggeredEvent(creature=sphinx, attacker=sphinx))
+        w.resolve()
+    if then == "leaves":
+        rules.sacrifice(w.g, w.me, sphinx)
+    if then == "loses its abilities":
+        w.enchant("Witness Protection", sphinx)
+    w.g.trigger_manager.fire_event(w.g, EndStepTriggeredEvent(player=w.me))
+    w.g.trigger_manager.fire_event(w.g, EndOfTurnTriggeredEvent())
+    w.settle()
+    assert not len(w.g.stack)
+    return w, card
+
+
+def _flashes_back(w, card, **mana):
+    """Whether ``card`` can be flashed back for exactly this mana, and is exiled then."""
+    from engine.casting import CastingError
+    w.me.mana_pool.empty()
+    w.mana(w.me, **mana)
+    try:
+        cast_spell(w.g, w.me, card, from_zone=Zone.GRAVEYARD, mode=CastMode.FLASHBACK, ignore_timing=True)
+    except CastingError:
+        assert w.where(card) == [(0, Zone.GRAVEYARD)]
+        return False
+    w.resolve()
+    assert (w.where(card), w.me.mana_pool.total()) == ([(0, Zone.EXILE)], 0)
+    return True
+
+
+@pytest.mark.parametrize("then", ["stays", "leaves", "loses its abilities"])
+@pytest.mark.parametrize("name, mana, own", [
+    ("Boltwave", {"RED": 1}, None),
+    ("Think Twice", {"BLUE": 1, "COLORLESS": 1}, {"BLUE": 1, "COLORLESS": 2}),
+])
+def test_flashback_from_the_sphinx_lasts_through_the_end_step_and_leaves_the_cards_own(name, mana, own, then):
+    from engine.priority import _graveyard_cast_mode
+    for cleaned_up in (False, True):
+        w, card = _sphinx_gives_flashback(name, then)
+        if cleaned_up:
+            cleanup_mechanical(w.g)
+        flashback = not cleaned_up or own is not None
+        assert _graveyard_cast_mode(w.g, w.me, card) is (CastMode.FLASHBACK if flashback else None)
+        assert _flashes_back(w, card, **mana) is not cleaned_up
+        if own is not None and cleaned_up:
+            assert _flashes_back(w, card, **own)
+
+
+@pytest.mark.parametrize("wanted, left", [(0, 0), (1, 1)])
+def test_a_player_chooses_between_a_cards_own_flashback_cost_and_a_given_one(wanted, left):
+    w, card = _sphinx_gives_flashback("Think Twice")
+    w.mana(w.me, BLUE=1, COLORLESS=2)
+    w.says = {"Choose a cost": lambda q: [q.options[wanted]]}
+    cast_spell(w.g, w.me, card, from_zone=Zone.GRAVEYARD, mode=CastMode.FLASHBACK, ignore_timing=True)
+    offered = [dict(o.attrs)["printed"].__name__ for q in w.asked if "Choose a cost" in q.prompt for o in q.options]
+    assert offered == ["ThinkTwiceAbility2", "SphinxOfForgottenLoreAbility3"]
+    assert w.me.mana_pool.total() == left
+    w.resolve()
+    assert w.where(card) == [(0, Zone.EXILE)]
+
+
+@pytest.mark.parametrize("attacks", [1, 2])
+def test_a_card_that_left_the_graveyard_and_returned_has_only_its_own_flashback(attacks):
+    w, card = _sphinx_gives_flashback("Think Twice", attacks=attacks)
+    move_to_zone(w.g, card, Zone.GRAVEYARD, Zone.HAND)
+    move_to_zone(w.g, card, Zone.HAND, Zone.GRAVEYARD)
+    assert not _flashes_back(w, card, BLUE=1, COLORLESS=1)
+    assert _flashes_back(w, card, BLUE=1, COLORLESS=2)
+
+
+# ---- a copy that dies with others (603.10a)
+
+@pytest.mark.parametrize("hall_dies", ["first", "last"])
+def test_a_hall_that_copies_bloodwitch_sees_what_dies_with_it(hall_dies):
+    names = ["Hall of Echoes", "Savannah Lions"][::1 if hall_dies == "first" else -1]
+    w = World([*names, "Vengeful Bloodwitch"], ["Savannah Lions"])
+    hall, (lions, other), witch = w["Hall of Echoes"], w["Savannah Lions"], w["Vengeful Bloodwitch"]
+    w.mana(w.me, COLORLESS=5)
+    w.says = {"Target creature": w.pick(witch)}
+    w.use(hall, 0)
+    w.resolve()
+    move_to_zone(w.g, witch, Zone.BATTLEFIELD, Zone.EXILE)
+    for creature in (hall, lions):
+        creature.damage_marked = 9
+    w.resolve()
+    assert [death[0] for death in w.g.battlefield_deaths] == ([hall, lions] if hall_dies == "first" else [lions, hall])
+    assert (w.me.life, w.you.life) == (22, 18)
+    assert w.g.trigger_manager.get_triggers_for_source(hall) == []
+    rules.destroy(w.g, other)
+    w.resolve()
+    assert (w.me.life, w.you.life) == (22, 18)
 
 
 # ---- every way onto the battlefield is the same zone change (400.7, 603.6a, 614.1c)

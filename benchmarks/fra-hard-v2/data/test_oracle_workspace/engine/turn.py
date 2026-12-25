@@ -74,6 +74,7 @@ def cleanup_mechanical(game: GameState) -> None:
     from engine.priority import expire_graveyard_cast_grants
 
     expire_graveyard_cast_grants(game)
+    game.flashback_grants.clear()
     expire_cast_permissions(game)
     if hasattr(game, "effect_manager"):
         game.effect_manager.remove_expired(game)

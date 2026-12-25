@@ -27,6 +27,7 @@ from __future__ import annotations
 import enum
 import inspect
 import sys
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from engine.card import CardImpl
@@ -453,13 +454,16 @@ def _choose_cost(
     player: Player,
     card: CardImpl,
     payable: list[tuple[int, ManaCost]],
+    flashback_printed: dict[int, type | None] | None = None,
 ) -> ManaCost:
     """Return the (already-reduced) mana cost the caster pays.
 
     *payable* is a list of ``(base_index, reduced_cost)`` pairs — one per base
     cost the player can actually pay — where ``base_index`` is the candidate's
-    position in ``[normal_cost, *alternatives]``. Unpayable candidates are never
+    position in ``[normal_cost, *alternatives, *flashback_costs]``. Unpayable candidates are never
     offered (rule 601.2f: a player can only choose to pay a cost they can pay).
+    *flashback_printed* gives, by base index, the ability that gives the card each
+    flashback cost, ``None`` for the card's own.
 
     When only one candidate is payable it is returned without asking. Otherwise
     the caster answers a Player Query whose option indices are the base indices,
@@ -474,13 +478,13 @@ def _choose_cost(
 
     # Index 0 is the normal mana cost; each alternative carries the printed
     # ability that grants it. Flashback, where it is offered, comes last.
-    alternative_printed = dict(enumerate(card.alternative_cost_printed, start=1))
-    flashback = _flashback_printed(card)
-    if flashback is not None:
-        alternative_printed.setdefault(len(card.alternative_costs(game)) + 1, flashback)
+    alternative_printed = {
+        **dict(enumerate(card.alternative_cost_printed, start=1)),
+        **{i: granted or _flashback_printed(card) for i, granted in (flashback_printed or {}).items()},
+    }
     options = tuple(
         Decision.ability(index=i, printed=alternative_printed[i])
-        if i in alternative_printed
+        if alternative_printed.get(i) is not None
         else Decision.ability(index=i)
         for i, _ in payable
     )
@@ -506,16 +510,46 @@ def _flashback_printed(card: CardImpl) -> type | None:
                  if getattr(value, "text", "").startswith("Flashback ")), None)
 
 
-def _may_flash_back(player: Player, card: CardImpl, mode: CastMode, permission: dict | None) -> bool:
-    """Whether *player* may pay *card*'s flashback cost: in a flashback cast,
+@dataclass(frozen=True)
+class FlashbackGrant:
+    """Flashback that an effect gives *card* until end of turn, for as long as
+    it stays the object it is in its graveyard (rule 400.7)."""
+
+    card: Any
+    stint: int
+    cost: ManaCost
+    printed: type
+
+
+def grant_flashback(game: GameState, card: Any, cost: ManaCost, printed: type) -> None:
+    """Give *card*, in a graveyard, flashback *cost* until end of turn, beside
+    any it has already; *printed* is the ability that gives it."""
+    stint = game.refs.instance_id(card, Zone.GRAVEYARD.value)
+    game.flashback_grants.append(FlashbackGrant(card, stint, cost, printed))
+
+
+def flashback_costs(game: GameState, card: Any) -> list[tuple[ManaCost, type | None]]:
+    """Every flashback cost *card* has in its graveyard: its own first, then
+    what effects give it, each with the printed ability that gives it."""
+    own = getattr(card, "flashback_cost", None)
+    return [
+        *([(own, None)] if own is not None else []),
+        *((grant.cost, grant.printed) for grant in game.flashback_grants
+          if grant.card is card and grant.stint == game.refs.instance_id(card, Zone.GRAVEYARD.value)),
+    ]
+
+
+def _payable_flashback_costs(
+    game: GameState, player: Player, card: CardImpl, mode: CastMode, permission: dict | None
+) -> list[tuple[ManaCost, type | None]]:
+    """The flashback costs *player* may pay for *card*: in a flashback cast,
     and with a *permission* to cast the card from its owner's graveyard, which
     leaves the choice of cost open (rules 118.9, 702.34a)."""
-    return mode is CastMode.FLASHBACK or (
-        getattr(card, "flashback_cost", None) is not None
-        and permission is not None
-        and permission["zone"] is Zone.GRAVEYARD
-        and card.owner is player
-    )
+    if mode is CastMode.FLASHBACK or (
+        permission is not None and permission["zone"] is Zone.GRAVEYARD and card.owner is player
+    ):
+        return flashback_costs(game, card)
+    return []
 
 
 def _apply_cost_reduction(cost: ManaCost, reduction: int) -> ManaCost:
@@ -891,7 +925,7 @@ def _cast_spell(
                 f"Cannot flashback {card.name!r} — flashback casts from the "
                 f"graveyard, not {from_zone.name}"
             )
-        if getattr(card, "flashback_cost", None) is None:
+        if not flashback_costs(game, card):
             raise CastingError(
                 f"Cannot flashback {card.name!r} — card has no flashback cost"
             )
@@ -917,6 +951,8 @@ def _cast_spell(
         )
     if permission is not None and permission['normal_face_only'] and whole is not card:
         raise CastingError(f"Cannot cast {card.name!r} — only the card's main face may be cast")
+
+    flashback = _payable_flashback_costs(game, player, card, mode, permission)
 
     from engine.stack import object_current_zone
     card.cast_from_zone = Zone(object_current_zone(game, whole))
@@ -946,10 +982,9 @@ def _cast_spell(
     #     known yet, so a cost they alone make affordable is rejected at payment.
     from engine import additional_costs
 
-    may_flash_back = _may_flash_back(player, card, mode, permission)
     candidate_costs = [] if mode is CastMode.FLASHBACK else [card.mana_cost, *card.alternative_costs(game)]
-    if may_flash_back:
-        candidate_costs.append(card.flashback_cost)  # type: ignore[attr-defined]
+    flashback_printed = dict(enumerate((printed for _, printed in flashback), start=len(candidate_costs)))
+    candidate_costs.extend(cost for cost, _ in flashback)
     if permission and permission['life_cost']:
         announced_bases = [ManaCost()]
     else:
@@ -1055,7 +1090,7 @@ def _cast_spell(
         for index, reduced in enumerate(_apply_cost_reduction(base, raw_reduction) for base in base_costs)
         if could_pay(game, player, reduced)
     ]
-    chosen_cost = _choose_cost(game, player, card, payable) if payable else None
+    chosen_cost = _choose_cost(game, player, card, payable, flashback_printed) if payable else None
     if (
         chosen_cost is None
         or player.life < life_amount
@@ -1069,8 +1104,7 @@ def _cast_spell(
         from engine.game import lose_life
         lose_life(game, player, life_amount)
 
-    flashed_back = may_flash_back and any(
-        reduced is chosen_cost and index == len(candidate_costs) - 1 for index, reduced in payable)
+    flashed_back = any(reduced is chosen_cost and index in flashback_printed for index, reduced in payable)
 
     # Store colors of mana spent on the card for mechanics like Converge
     # that care about the colors used to cast the spell.
@@ -1213,7 +1247,7 @@ def cast_spell_free(
                 f"Cannot flashback {card.name!r} — flashback casts from the "
                 f"graveyard, not {from_zone.name}"
             )
-        if getattr(card, "flashback_cost", None) is None:
+        if not flashback_costs(game, card):
             raise CastingError(
                 f"Cannot flashback {card.name!r} — card has no flashback cost"
             )
