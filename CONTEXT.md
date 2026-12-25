@@ -23,10 +23,11 @@ _Avoid_: "judging" (judges only match Findings with the Defect List), "triage"
 
 **Affected Card** *(analysis)*
 
-A card that a confirmed Defect List entry's Root Cause makes misbehave: a target card, or an existing card that worked before the reviewed change (grilling 2026-12-24).
+A card that a confirmed Defect List entry's Root Cause makes go wrong: a target card, or an existing card that worked before the reviewed change (grilling 2026-12-24).
+A target card goes wrong by its own doing, or is the card that an entry of that Root Cause names as the example of a general fault (grilling 2026-12-25).
 Each Affected Card of an entry is one listed defect.
 
-_Avoid_: "broken card" (a Net Card Score count), a card that only takes part in the scenario
+_Avoid_: "broken card" (a Net Card Score count), a card that only takes part in the scenario, any other card a general fault can happen to
 
 **Agent Container** *(legacy image-based candidate)*
 
@@ -572,13 +573,6 @@ An unmodified Workspace scores 0 and the Known-Best Workspace with the Test Orac
 
 _Avoid_: "overall score", the target-card test pass rate as the headline
 
-**Net Review Score** *(analysis)*
-
-The headline score of a candidate's reviews over the whole Review Set, never of one review: distinct defects found and root causes named, minus distinct false claims, over the number of listed defects and of the distinct root causes behind them (grilling 2026-12-22, 2026-12-23).
-Reporting nothing scores 0 and a perfect review scores 1, with no floor.
-
-_Avoid_: "review accuracy", "F1", using it for one review (that has Review Counts)
-
 **Output Snapshot** *(run data)*
 
 A periodic runner-retained copy of the Workspace during a Benchmark Run, used as progress evidence and a possible fallback for grading.
@@ -717,6 +711,14 @@ What one review came to: defects found, Defect List entries found and missed, ro
 
 _Avoid_: "review score" (only the whole Review Set has one)
 
+**Review F1** *(analysis)*
+
+The headline score of a candidate's reviews over the whole Review Set, never of one review: the harmonic mean of its recall and its precision (grilling 2026-12-25).
+Recall is the share of the listed defects and distinct Root Causes that it finds and names; precision is the share of its claims that are right, one claim for each Root Cause or false claim.
+A candidate that finds nothing scores 0 and a perfect one scores 1; neutral claims count in neither part.
+
+_Avoid_: "Net Review Score" (the earlier score, which subtracted false claims), "review accuracy", using it for one review (that has Review Counts)
+
 **Review Item**
 
 One finished implementation, with the baseline it started from, that a Benchmark Candidate reviews (grilling 2026-12-22).
@@ -725,7 +727,7 @@ _Avoid_: "sample", "submission", "PR"
 
 **Review Set**
 
-The ten scored Review Items every candidate reviews, which one Net Review Score covers (grilling 2026-12-22).
+The ten scored Review Items every candidate reviews, which one Review F1 covers (grilling 2026-12-22).
 The practice Review Items are not in it.
 
 _Avoid_: "Card Pool", "Cohort"
