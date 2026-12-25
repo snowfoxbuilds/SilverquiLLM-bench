@@ -138,6 +138,7 @@ def _login(view: ProfileView) -> dict:
         "pending_run": status.pending_run,
         "cooldown_until": _time(status.cooldown_until),
         "cooldowns": [cooldown.document() for cooldown in status.cooldowns],
+        "account_slots": list(view.account_slots) if status.account is not None else None,
         "usage_limit": (status.usage_limit or UsageLimit()).document(),
         "blocked": status.blocked,
         "blocked_run": status.blocked_run,

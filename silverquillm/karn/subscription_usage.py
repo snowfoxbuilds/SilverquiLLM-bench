@@ -167,6 +167,11 @@ def _documents(content: bytes, marker: bytes):
         position = content.find(marker, end)
 
 
+def json_lines(content: bytes, marker: bytes):
+    """The JSON objects among the bounded lines of ``content`` that hold ``marker``."""
+    return (row for row in _documents(content, marker) if isinstance(row, dict))
+
+
 def claude_usage(stdout: Path) -> dict[str, Any]:
     try:
         content = read_regular(stdout, limit=MAX_STDOUT_BYTES)

@@ -53,7 +53,7 @@ from .snapshots import WorkspaceSnapshots, retain_git_history
 from .subscription_usage import codex_usage, subscription_usage
 from .subscription_usage import provider_for as usage_provider
 from .toolchain import prepare_toolchain
-from .usage_limit import check_quietly, has_limit, run_readings, run_spend
+from .usage_limit import check_quietly, pool_has_limit, run_readings, run_spend
 from .workspace_archive import ArchiveRefused, archive_run
 
 
@@ -704,7 +704,7 @@ def _collect(
                 if (
                     selected_login is not None
                     and state_root is not None
-                    and has_limit(selected_login.directory)
+                    and pool_has_limit(selected_login.directory)
                 ):
                     # The native sessions were harvested before the login was, so the
                     # reconciled spend the record will charge is known now; measured once,

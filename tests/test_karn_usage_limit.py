@@ -309,7 +309,7 @@ def test_a_profile_without_a_limit_makes_no_estimate(tmp_path, monkeypatch):
     def refuse(*args, **kwargs):
         raise AssertionError("estimated without a limit")
 
-    monkeypatch.setattr("silverquillm.monitor.usage.estimate_profile_usage", refuse)
+    monkeypatch.setattr("silverquillm.monitor.usage.estimate_account_usage", refuse)
     assert check(Host(tmp_path)) == []
 
 
@@ -317,7 +317,7 @@ def test_a_failed_check_is_reported_not_raised(tmp_path, monkeypatch, capsys):
     def broken(*args, **kwargs):
         raise OSError("disk gone")
 
-    monkeypatch.setattr(usage_limit, "check_usage_limit", broken)
+    monkeypatch.setattr(usage_limit, "check_account", broken)
     set_limit(tmp_path, UsageLimit(80.0), now=NOW)
     usage_limit.check_quietly(tmp_path, PROFILE, "claude", state_root=tmp_path)
     assert "usage_limit_check_failed: OSError" in capsys.readouterr().err
@@ -640,7 +640,7 @@ def test_a_failed_check_never_fails_the_run(tmp_path, monkeypatch, capsys):
     def broken(*args, **kwargs):
         raise RuntimeError("history unreadable")
 
-    monkeypatch.setattr(usage_limit, "check_usage_limit", broken)
+    monkeypatch.setattr(usage_limit, "check_account", broken)
     host = DockerHost(
         docker=SoonResettingDocker(), plugin_cache=state / "plugins", plugin_python=sys.executable
     )
@@ -736,23 +736,23 @@ def spend_only_in_the_record(monkeypatch):
     def estimate(login, provider, *, results_repo, readings, now, **kwargs):
         seen.append((recorded(results_repo), list(readings)))
         weekly = reading(resets=now + timedelta(days=2))
-        return usage(100.0 if recorded(results_repo) else 0.0, weekly_reading=weekly)
+        return {login: usage(100.0 if recorded(results_repo) else 0.0, weekly_reading=weekly)}
 
-    monkeypatch.setattr(monitor_usage, "estimate_profile_usage", estimate)
+    monkeypatch.setattr(monitor_usage, "estimate_account_usage", estimate)
     return seen
 
 
 def observed_estimates(monkeypatch):
     """Each estimate the checks make, and whether a record had been written when it was."""
     seen = []
-    estimate = monitor_usage.estimate_profile_usage
+    estimate = monitor_usage.estimate_account_usage
 
     def observed(*args, **kwargs):
         found = estimate(*args, **kwargs)
-        seen.append((recorded(kwargs["results_repo"]), found))
+        seen.append((recorded(kwargs["results_repo"]), next(iter(found.values()))))
         return found
 
-    monkeypatch.setattr(monitor_usage, "estimate_profile_usage", observed)
+    monkeypatch.setattr(monitor_usage, "estimate_account_usage", observed)
     return seen
 
 
@@ -826,7 +826,7 @@ def test_a_failed_check_after_the_record_never_fails_the_run(tmp_path, monkeypat
     state, common = login_common(tmp_path)
     profile = pool_slot(state).directory
     set_limit(profile, UsageLimit(5.0), now=NOW)
-    check = usage_limit.check_usage_limit
+    check = usage_limit.check_account
     calls = []
 
     def fails_after_the_record(*args, **kwargs):
@@ -835,7 +835,7 @@ def test_a_failed_check_after_the_record_never_fails_the_run(tmp_path, monkeypat
             raise RuntimeError("history unreadable")
         return check(*args, **kwargs)
 
-    monkeypatch.setattr(usage_limit, "check_usage_limit", fails_after_the_record)
+    monkeypatch.setattr(usage_limit, "check_account", fails_after_the_record)
     record = run_benchmark(**common, host=soon_resetting_host(state), grader=local_grader())
     assert calls == [False, True]
     assert record.run_metadata["execution"]["status"] == "completed"

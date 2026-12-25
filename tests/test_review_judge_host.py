@@ -15,11 +15,13 @@ import pytest
 from silverquillm.karn.definition import KarnError
 from silverquillm.karn.login_pool import LoginPoolBusyError
 from silverquillm.karn.records import KarnIdentity
+from silverquillm.karn.unrecorded_usage import read_unrecorded
 from silverquillm.review import judge_host
 from silverquillm.review.judge_host import JudgeContainers, load_judges, read_answers
 from silverquillm.review.judgments import Judge, Judges
 
 from .test_karn_host import FakeDocker, make_candidate
+from .test_karn_subscription_usage import codex_line, write_lines
 
 
 def answers(directory: Path, *lines: object) -> Path:
@@ -141,8 +143,16 @@ class Host:
     """A host whose container writes *lines*, then ends as told."""
 
     def __init__(
-        self, *lines, status="completed", document=None, during=None, knows=quotes, stopped=True
+        self,
+        *lines,
+        status="completed",
+        document=None,
+        during=None,
+        knows=quotes,
+        stopped=True,
+        native=None,
     ):
+        self.native = native
         self.knows, self.confirmed = knows, stopped
         self.lines, self.status, self.document = lines, status, document
         self.during, self.ran, self.stopped = during, [], []
@@ -158,6 +168,8 @@ class Host:
         output = answers(Path(evidence) / "mounts" / "output", *self.lines)
         if self.during:
             self.during(options["run_id"])
+        if self.native is not None:
+            options["after_stop"](None, self.native)
         return SimpleNamespace(
             status=self.status,
             exit_code=0 if self.status == "completed" else 1,
@@ -282,3 +294,31 @@ def test_a_judge_waits_for_a_login_and_stops_waiting_when_told(tmp_path, monkeyp
     judging.stop()
     worker.join(5)
     assert not worker.is_alive() and given[0].stopped == "interrupted" and not host.ran
+
+
+def test_a_codex_judges_reading_reaches_the_usage_limit_check(tmp_path, monkeypatch):
+    """Its sessions are read before the login harvest clears them, and no record holds it."""
+    slot = tmp_path / "state/logins/karn-codex-login/slot-1"
+    slot.mkdir(parents=True)
+
+    class Pool:
+        def acquire(self, held, **options):
+            return SimpleNamespace(directory=slot, name="slot-1")
+
+        def ref(self, profile):
+            return "karn-codex-login/slot-1"
+
+    checked = []
+
+    def check(directory, login, provider, **options):
+        checked.append((login, provider, read_unrecorded(directory).readings))
+
+    monkeypatch.setattr(judge_host, "_login_pool", lambda root, candidate: Pool())
+    monkeypatch.setattr(judge_host, "check_quietly", check)
+    write_lines(tmp_path / "native/sessions/rollout-1.jsonl", [codex_line(93)])
+    candidate = SimpleNamespace(plugins=(SimpleNamespace(row={"artifact": "x"}),), model="m")
+    host = Host(ok("q1"), native=tmp_path / "native")
+    assert containers(tmp_path, host, candidate).ask("first", [("q1", "?")]).stopped is None
+    [(login, provider, [reading])] = checked
+    assert (login, provider) == ("karn-codex-login/slot-1", "codex")
+    assert reading.utilization_percent == 93

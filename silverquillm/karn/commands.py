@@ -304,14 +304,11 @@ def list_slots(ctx, agent, state_root):
     """List every enrolled slot with its state: free, busy, cooldown, blocked or pending."""
     from silverquillm.monitor.headless import login_state
     from silverquillm.monitor.locks import held_locks
-    from silverquillm.monitor.pools import login_profiles
+    from silverquillm.monitor.pools import account_slots, login_profiles
 
     state_root = _login_state_root(ctx, state_root)
-    profiles = [
-        status
-        for status in login_profiles(state_root, held_locks())
-        if agent is None or status.plugin_id == AGENTS[agent]
-    ]
+    enrolled = login_profiles(state_root, held_locks())
+    profiles = [s for s in enrolled if agent is None or s.plugin_id == AGENTS[agent]]
     if not profiles:
         click.echo("no login slots enrolled")
         return
@@ -332,6 +329,8 @@ def list_slots(ctx, agent, state_root):
             detail = "cooldown from " + _local_stamp(status.next_cooldown)
         if status.usage_limit is not None:
             detail = "; ".join(filter(None, (detail, _limit_text(status.usage_limit))))
+        if shared := [other.slot for other in account_slots(status, enrolled)]:
+            detail = "; ".join(filter(None, (detail, "same account as " + ", ".join(shared))))
         line = f"{status.provider:<7} {status.slot:<12} {login_state(status):<9} {detail}"
         click.echo(line.rstrip())
 
@@ -531,7 +530,7 @@ def limit(ctx, agent, slots, every, weekly, fable, clear, more_slots, state_root
     from datetime import UTC, datetime
 
     from .login_pool import enrolled_slots, logins_root
-    from .usage_limit import check_usage_limit, clear_limit, host_locations, set_limit, usage_limit
+    from .usage_limit import check_account, clear_limit, host_locations, set_limit, usage_limit
 
     state_root = _login_state_root(ctx, state_root)
     names = [*slots, *more_slots]
@@ -568,14 +567,54 @@ def limit(ctx, agent, slots, every, weekly, fable, clear, more_slots, state_root
     for name in chosen:
         ref = f"{plugin_id}/{name}"
         try:
-            written = check_usage_limit(pool_root / name, ref, agent, now=now, **locations)
+            written = check_account(pool_root / name, ref, agent, now=now, **locations)
         except Exception as error:  # noqa: BLE001 -- the limit is set; the next release checks it.
             reason = str(error) if isinstance(error, KarnError) else type(error).__name__
             click.echo(f"{ref}: usage_limit_check_failed: {reason}", err=True)
             continue
-        for cooldown in written:
-            held = "Fable runs held" if cooldown.scope == "fable" else "cooling down"
-            click.echo(f"{ref}: limit reached; {held} until {_local_stamp(cooldown.end)}")
+        for limited, cooldowns in written.items():
+            for cooldown in cooldowns:
+                held = "Fable runs held" if cooldown.scope == "fable" else "cooling down"
+                click.echo(f"{limited}: limit reached; {held} until {_local_stamp(cooldown.end)}")
+
+
+@enroll.command("usage-reset")
+@AGENT_ARGUMENT
+@click.argument("slots", nargs=-1, required=True, metavar="SLOT...")
+@STATE_ROOT_OPTION
+@click.pass_context
+def usage_reset(ctx, agent, slots, state_root):
+    """Say that the provider reset the weekly usage of SLOTS early.
+
+    Every reading and all spend up to now stops counting toward the weekly usage and the Fable
+    limit of the slots and of every other slot on the same subscription account, and the
+    Cooldowns their Usage Limits wrote are removed, even one lengthened since; other Cooldowns
+    stay. The next run's reading sets the new window.
+    """
+    from datetime import UTC, datetime
+
+    from .login_pool import logins_root
+    from .usage_limit import note_reset, slots_of_account
+
+    state_root = _login_state_root(ctx, state_root)
+    plugin_id = AGENTS[agent]
+    pool_root = logins_root(state_root) / plugin_id
+    names = list(dict.fromkeys(_enrolled(state_root, agent, slot) for slot in slots))
+    now = datetime.now(UTC)
+    found = {}
+    for name in names:
+        found.update(slots_of_account(pool_root / name, f"{plugin_id}/{name}", now=now))
+    try:
+        for ref, slot in found.items():
+            click.echo(f"{ref}: usage counts from now")
+            for hold in note_reset(slot.directory, now=now):
+                scope = "Fable runs" if hold.scope == "fable" else "every run"
+                click.echo(
+                    f"{ref}: removed the usage-limit cooldown on {scope}"
+                    f" until {_local_stamp(hold.end)}"
+                )
+    except (KarnError, OSError) as error:
+        raise click.ClickException(str(error)) from None
 
 
 @click.command()

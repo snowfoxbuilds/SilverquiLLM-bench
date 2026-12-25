@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from silverquillm.karn.accounts import AccountMark, read_mark
 from silverquillm.karn.cooldowns import Cooldown, read_schedule
 from silverquillm.karn.login import LOGIN_PLUGINS
 from silverquillm.karn.login_block import login_block
 from silverquillm.karn.login_pool import enrolled_slots
 from silverquillm.karn.subscription_usage import PROVIDERS
-from silverquillm.karn.usage_limit import UsageLimit, read_limit
+from silverquillm.karn.unrecorded_usage import UnrecordedUsage, read_unrecorded
+from silverquillm.karn.usage_limit import UsageLimit, read_limit, read_reset
 
 from ._read import read_json
 from .locks import lock_held
@@ -44,6 +47,12 @@ class ProfileStatus:
     """When the next Cooldown starts, while none is in force."""
     usage_limit: UsageLimit | None = None
     """The profile's ceilings on its Estimated Weekly Usage and Fable limit, when set."""
+    account: AccountMark | None = None
+    """The subscription account it is signed in to, when that can be told."""
+    usage_reset: datetime | None = None
+    """When the operator last said the provider had reset its usage early."""
+    unrecorded: UnrecordedUsage = field(default_factory=UnrecordedUsage)
+    """What it spent in containers that leave no Run Record, such as judges."""
 
     @property
     def free(self) -> bool:
@@ -103,6 +112,23 @@ def login_profiles(
                     fable,
                     upcoming,
                     read_limit(directory),
+                    read_mark(directory),
+                    read_reset(directory),
+                    read_unrecorded(directory),
                 )
             )
     return profiles
+
+
+def account_slots(status: ProfileStatus, profiles: Iterable[ProfileStatus]) -> list[ProfileStatus]:
+    """The other profiles signed in to the same subscription account as ``status``."""
+    if status.account is None:
+        return []
+    return [
+        other
+        for other in profiles
+        if other.ref != status.ref
+        and other.plugin_id == status.plugin_id
+        and other.account is not None
+        and other.account.account == status.account.account
+    ]

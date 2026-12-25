@@ -21,6 +21,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path, PurePosixPath
 
 from silverquillm.safe_files import TreeLimitExceeded, iter_regular_files, open_directory
@@ -241,10 +242,20 @@ def secret_values(opaque: str) -> set[bytes]:
 
 
 class _CallbackServer(socketserver.UnixStreamServer):
-    def __init__(self, path: str, profile: LoginProfile, token: str):
-        self.profile, self.token = profile, token
+    def __init__(self, path: str, profile: LoginProfile, plugin_id: str, token: str):
+        self.profile, self.plugin_id, self.token = profile, plugin_id, token
         self.redactions = set()
+        self.signing_in = False
         super().__init__(path, _Callback)
+
+    def set_secret(self, name: str, value: str) -> None:
+        if not self.signing_in:
+            self.profile.set_secret(name, value)
+            return
+        from .accounts import store_signed_in  # accounts builds on this module
+
+        store = partial(self.profile.set_secret, name, value)
+        store_signed_in(self.profile.directory, self.plugin_id, value, store)
 
 
 class _Callback(socketserver.StreamRequestHandler):
@@ -272,7 +283,7 @@ class _Callback(socketserver.StreamRequestHandler):
             elif method == "set_secret":
                 if isinstance(params.get("value"), str):
                     self.server.redactions.update(secret_values(params["value"]))
-                self.server.profile.set_secret(params.get("name"), params.get("value"))
+                self.server.set_secret(params.get("name"), params.get("value"))
                 result = {"stored": True}
             else:
                 raise KarnError("capability_unavailable")
@@ -294,7 +305,10 @@ class PluginProcess:
         self.socket_directory = Path(tempfile.mkdtemp(prefix="sq-login-"))
         token = secrets.token_hex(32)
         self.server = _CallbackServer(
-            str(self.socket_directory / "callback.sock"), self.profile, token
+            str(self.socket_directory / "callback.sock"),
+            self.profile,
+            self.artifact.row["id"],
+            token,
         )
         self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.server_thread.start()
@@ -391,12 +405,16 @@ class PluginProcess:
         return set(self.server.redactions)
 
     def setup(self) -> int:
-        result = subprocess.run(
-            [str(self.python), "-I", "-m", self.artifact.manifest["module"], "--setup"],
-            env=self.environment,
-            cwd=self.profile.state,
-            check=False,
-        )
+        self.server.signing_in = True
+        try:
+            result = subprocess.run(
+                [str(self.python), "-I", "-m", self.artifact.manifest["module"], "--setup"],
+                env=self.environment,
+                cwd=self.profile.state,
+                check=False,
+            )
+        finally:
+            self.server.signing_in = False
         return result.returncode
 
     def status(self) -> list[dict]:

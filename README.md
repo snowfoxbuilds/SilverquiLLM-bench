@@ -116,6 +116,7 @@ See [Karn benchmarking](docs/KARN-BENCHMARKING.md) for batches, recovery, retain
 | `silverquillm queue pause\|drain\|resume` | Stop launching new runs (drain also stops the scheduler once nothing is in flight), or launch again; runs in flight are never interrupted. |
 | `silverquillm top` | Monitor: live runs, the queue, Login Profiles with Estimated Weekly Usage, history, and run details with live output (`q` quits; needs the `monitor` extra). The LOGINS pane can also cool down, add, re-enroll and remove slots (`?` lists the keys). `--json` prints one snapshot for scripts and agents without a terminal. |
 | `silverquillm login ls\|add\|refresh\|remove\|unblock claude\|codex [SLOT]` | Manage a provider's Login Pool: list slots, sign a new one in, sign one in again after its login expired, delete one, or lift the block on a slot whose login was reported expired. A slot is `3` or `slot-3`. |
+| `silverquillm login usage-reset claude\|codex SLOT...` | Say that the provider reset the weekly usage early, so older readings stop closing the account's slots. |
 | `silverquillm login --build-output … --construct …` | Enroll through a construct's own login plugin, on a host where no run has installed it yet. |
 | `silverquillm grader build [--python X.Y]` | Build the pinned, network-less grader images, one per graded Python version; each run is graded on its candidate's version. |
 | `silverquillm results-init PATH` | Lay out an empty private results repository and, if none exists, a minimal host configuration. |
