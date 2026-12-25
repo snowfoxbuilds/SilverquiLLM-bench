@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import json
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,14 @@ from click.testing import CliRunner
 
 from silverquillm.cli import main
 from silverquillm.karn import accounts, usage_limit
-from silverquillm.karn.accounts import ACCOUNT_FILE, KEY_FILE, mark_accounts, read_mark, signing_in
+from silverquillm.karn.accounts import (
+    ACCOUNT_FILE,
+    KEY_FILE,
+    SIGN_IN_FILE,
+    mark_accounts,
+    read_mark,
+    store_signed_in,
+)
 from silverquillm.karn.cooldowns import (
     add_cooldown,
     cooldown,
@@ -22,6 +30,7 @@ from silverquillm.karn.cooldowns import (
     edited,
     read_schedule,
 )
+from silverquillm.karn.login import write_private
 from silverquillm.karn.unrecorded_usage import add_quietly, add_unrecorded, read_unrecorded
 from silverquillm.karn.usage_limit import UsageLimit, check_account, note_reset, set_limit
 from silverquillm.monitor import usage as monitor_usage
@@ -61,14 +70,15 @@ def claude_secret(account=ACCOUNT, user=USER):
 
 
 def sign_in(directory: Path, secret: str):
-    """As ``enroll_login`` runs a sign-in."""
-    with signing_in(directory, directory.parent.name):
-        (directory / "secret.json").write_text(secret)
+    """As the login plugin stores the login of a sign-in."""
+    value = secret if secret == "not json" else json.loads(secret)
+    store = partial(write_private, directory / "secret.json", secret.encode())
+    store_signed_in(directory, directory.parent.name, value, store)
 
 
 def refresh_token(directory: Path, secret: str):
     """As a run's login harvest leaves another secret, with no sign-in."""
-    (directory / "secret.json").write_text(secret)
+    write_private(directory / "secret.json", secret.encode())
 
 
 class Pool:
@@ -249,6 +259,8 @@ def test_a_lower_untimed_reading_wins_only_in_a_window_of_its_own():
     assert newest_reading("claude", [old, after_reset]) == after_reset
     same = overlapping(3.0, ended=NOW)
     assert newest_reading("claude", [old, same]) == old
+    seconds_apart = overlapping(3.0, ended=NOW, resets=RESET + timedelta(seconds=3))
+    assert newest_reading("claude", [old, seconds_apart]) == old
     timed = reading(3.0)
     assert newest_reading("claude", [old, timed]) == timed
 
@@ -312,16 +324,162 @@ def test_signing_in_to_the_same_account_changes_nothing(tmp_path):
     assert pool.held("one") == [RESET]
 
 
-def test_a_look_that_failed_after_a_sign_in_is_made_up_for(tmp_path, monkeypatch):
-    pool = Pool(tmp_path, moved=claude_secret("old"))
-    known = pool.mark()["moved"]
-    add_cooldown(pool["moved"], cooldown(NOW, RESET, now=NOW, source="usage-limit"), now=NOW)
+class Clock(datetime):
+    """The clock a sign-in is dated by, in the fixture's time."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return NOW
+
+
+@pytest.fixture
+def fixture_time(monkeypatch):
+    monkeypatch.setattr(accounts, "datetime", Clock)
+
+
+def unseen_sign_in(pool, name, secret, monkeypatch):
+    """A sign-in whose own look at the new login failed."""
+
+    def fails(*args, **kwargs):
+        raise OSError("disk full")
+
     with monkeypatch.context() as patch:
-        patch.setattr(accounts, "mark_accounts", lambda *a, **k: 1 / 0)
-        sign_in(pool["moved"], claude_secret("new"))
-    assert read_mark(pool["moved"]) == known
-    assert pool.mark(NOW)["moved"].own_since == NOW
+        patch.setattr(accounts, "_mark", fails)
+        sign_in(pool[name], secret)
+    assert (pool[name] / SIGN_IN_FILE).exists()
+
+
+def later(hours):
+    return NOW + timedelta(hours=hours)
+
+
+def test_a_sign_in_is_made_up_for_from_when_it_was(tmp_path, monkeypatch, fixture_time):
+    pool = Pool(tmp_path, moved=claude_secret("old"), stays=claude_secret("new"))
+    pool.mark()
+    pool.limit(90.0, "moved", "stays")
+    pool.publish("r1", "moved", 98.0)
+    pool.check("moved")
+    unseen_sign_in(pool, "moved", claude_secret("new"), monkeypatch)
+    pool.host.now = later(3)
+    assert "stays" not in [
+        slot for view in pool.host.snapshot().profiles for slot in view.account_slots
+    ]
+    # The first run after the sign-in ended two hours before the look that makes up for it.
+    pool.check("stays", readings=[reading(20.0, at=later(3))])
+    mark = read_mark(pool["moved"])
+    assert (mark.since, mark.own_since) == (NOW, NOW)
     assert pool.held("moved") == []
+    stdout = write_lines(tmp_path / "out.log", [claude_event(0.96, int(RESET.timestamp()))])
+    add_unrecorded(pool["moved"], "claude", codex=None, stdout=stdout, model="m", now=later(1))
+    pool.host.now = later(4)
+    assert all(pool.check("moved").values()) and pool.held("moved") == [RESET]
+
+
+def test_a_first_run_after_an_unseen_sign_in_trips_the_limit(tmp_path, monkeypatch, fixture_time):
+    pool = Pool(tmp_path, moved=claude_secret("old"))
+    pool.mark()
+    pool.limit(90.0, "moved")
+    unseen_sign_in(pool, "moved", claude_secret("new"), monkeypatch)
+    pool.host.now = later(2)
+    pool.check("moved", readings=[reading(98.0, at=later(1))])
+    assert pool.held("moved") == [RESET]
+
+
+@pytest.mark.parametrize("later_event", ["lost key", "another user", "no ids"])
+def test_a_sign_in_made_up_for_is_used_up(tmp_path, monkeypatch, fixture_time, later_event):
+    pool = Pool(tmp_path, moved=claude_secret("old"))
+    pool.mark()
+    pool.limit(90.0, "moved")
+    unseen_sign_in(pool, "moved", claude_secret("new"), monkeypatch)
+    pool.host.now = later(2)
+    pool.check("moved", readings=[reading(98.0, at=later(1))])
+    known = read_mark(pool["moved"])
+    assert not (pool["moved"] / SIGN_IN_FILE).exists()
+    if later_event == "lost key":
+        (pool.root.parent / KEY_FILE).unlink()
+    elif later_event == "another user":
+        refresh_token(pool["moved"], claude_secret("new", "spelled-differently"))
+    else:
+        refresh_token(pool["moved"], '"opaque"')
+    assert pool.mark(later(3))["moved"].own_since == known.own_since == NOW
+    assert pool.held("moved") == [RESET]
+
+
+def test_a_sign_in_stopped_before_its_login_was_stored_changes_nothing(tmp_path, fixture_time):
+    pool = Pool(tmp_path, one=claude_secret())
+    known = pool.mark()["one"]
+    add_cooldown(pool["one"], cooldown(NOW, RESET, now=NOW, source="usage-limit"), now=NOW)
+
+    class Killed(BaseException):
+        pass
+
+    def killed():
+        raise Killed
+
+    with pytest.MonkeyPatch.context() as patch, pytest.raises(Killed):
+        patch.setattr(accounts, "_mark", lambda *a, **k: None)
+        store_signed_in(pool["one"], CLAUDE, json.loads(claude_secret("new")), killed)
+    assert (pool["one"] / SIGN_IN_FILE).exists()
+    (pool.root.parent / KEY_FILE).unlink()
+    assert pool.mark(NOW)["one"].own_since is known.own_since is None
+    assert pool.held("one") == [RESET]
+    assert not (pool["one"] / SIGN_IN_FILE).exists()
+
+
+def test_a_look_during_a_sign_in_waits_for_its_login(tmp_path, fixture_time):
+    """The word of a sign-in and its login come together under the lock of the marks."""
+    pool = Pool(tmp_path, moved=claude_secret("old"))
+    pool.mark()
+    busy = []
+
+    def store():
+        with pytest.raises(usage_limit.KarnError, match="login_accounts_busy"):
+            mark_accounts(pool.root, CLAUDE, ["moved"], now=NOW, wait=0)
+        busy.append(True)
+        write_private(pool["moved"] / "secret.json", claude_secret("new").encode())
+
+    store_signed_in(pool["moved"], CLAUDE, json.loads(claude_secret("new")), store)
+    assert busy and read_mark(pool["moved"]).own_since == NOW
+
+
+def test_a_sign_in_that_cannot_get_the_lock_is_still_stored_and_seen(
+    tmp_path, monkeypatch, fixture_time
+):
+    pool = Pool(tmp_path, moved=claude_secret("old"))
+    pool.mark()
+    monkeypatch.setattr(accounts, "SIGN_IN_WAIT", 0)
+    with accounts._locked(pool.root.parent, 0):
+        sign_in(pool["moved"], claude_secret("new"))
+    assert (pool["moved"] / "secret.json").read_text() == claude_secret("new")
+    assert pool.mark(later(5))["moved"].own_since == NOW
+
+
+def test_back_to_the_first_account_through_an_unseen_one_drops_both(
+    tmp_path, monkeypatch, fixture_time
+):
+    pool = Pool(tmp_path, moved=claude_secret("first"))
+    pool.mark()
+    unseen_sign_in(pool, "moved", claude_secret("second"), monkeypatch)
+    sign_in(pool["moved"], claude_secret("first"))
+    assert pool.mark(later(1))["moved"].own_since == NOW
+
+
+def test_a_busy_schedule_keeps_the_word_until_the_old_hold_is_gone(
+    tmp_path, monkeypatch, fixture_time
+):
+    pool = Pool(tmp_path, moved=claude_secret("old"))
+    pool.mark()
+    add_cooldown(pool["moved"], cooldown(NOW, RESET, now=NOW, source="usage-limit"), now=NOW)
+
+    def busy(*args, **kwargs):
+        raise usage_limit.KarnError("cooldown_schedule_busy")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(accounts, "remove_usage_limit_holds", busy)
+        sign_in(pool["moved"], claude_secret("new"))
+    assert pool.held("moved") == [RESET]
+    pool.mark(later(1))
+    assert pool.held("moved") == [] and not (pool["moved"] / SIGN_IN_FILE).exists()
 
 
 @pytest.mark.parametrize("damage", [None, b"short"])
@@ -338,7 +496,10 @@ def test_a_lost_key_costs_no_hold_and_no_reading(tmp_path, damage):
     marks = pool.mark(NOW)
     assert marks["one"].account == marks["two"].account != marks["alone"].account
     assert [pool.held(name) for name in ("one", "two", "alone")] == [[RESET]] * 3
-    assert pool.percents() == before
+    # Its own readings stay; what it is lent starts anew, as nothing shows the ids are the same.
+    after = pool.percents()
+    assert (after["one"], after["alone"]) == (before["one"], before["alone"])
+    assert (marks["one"].since, marks["one"].own_since) == (NOW, None)
 
 
 def test_a_token_naming_another_user_without_a_sign_in_lifts_nothing(tmp_path):
@@ -353,6 +514,17 @@ def test_a_token_naming_another_user_without_a_sign_in_lifts_nothing(tmp_path):
     assert (mark.since, mark.own_since) == (NOW, None)
     assert pool.held("one") == [RESET]
     assert pool.percents()["one"] >= 98.0
+
+
+def test_a_lost_key_and_another_users_id_lend_nothing_older(tmp_path):
+    pool = Pool(tmp_path, one=claude_secret("x"), two=claude_secret("y"))
+    pool.mark()
+    pool.limit(90.0, "one", "two")
+    pool.publish("r1", "one", 98.0)
+    (pool.root.parent / KEY_FILE).unlink()
+    refresh_token(pool["one"], claude_secret("y"))
+    assert list(pool.check("two")) == [f"{CLAUDE}/two", f"{CLAUDE}/one"]
+    assert (pool.held("one"), pool.held("two")) == ([RESET], [])
 
 
 @pytest.mark.parametrize("told_before", [True, False])
@@ -404,7 +576,7 @@ def test_a_new_slot_under_a_removed_ones_name_starts_afresh(tmp_path):
     before = datetime.now(UTC)
     sign_in(directory, claude_secret())
     assert read_mark(directory).own_since >= before
-    assert not (directory / accounts.SIGN_IN_FILE).exists()
+    assert not (directory / SIGN_IN_FILE).exists()
 
 
 # Failures ----------------------------------------------------------------------------
@@ -567,6 +739,58 @@ def test_one_slots_damaged_file_costs_nobody_else(tmp_path, damaged):
     assert 60.0 <= pool.percents()["two"] < 90.0
     assert not any(pool.check("one").values())
     assert all(pool.check("two", readings=[reading(98.0)]).values())
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        ("usage-reset.json", "usage_reset_unreadable"),
+        (ACCOUNT_FILE, "login_account_unreadable"),
+        ("unrecorded-usage.json", "unrecorded_usage_unreadable"),
+    ],
+)
+def test_a_damaged_file_is_named_by_the_check_without_its_content(tmp_path, capsys, name, code):
+    pool = Pool(tmp_path, one=claude_secret(), two=claude_secret())
+    pool.mark()
+    pool.limit(90.0, "one", "two")
+    pool.check("one")
+    assert capsys.readouterr().err == ""
+    (pool["two"] / name).write_text('{"private-content": 1')
+    pool.host.snapshot()
+    assert capsys.readouterr().err == ""  # the monitor's screen is no place for it
+    pool.check("one")
+    assert capsys.readouterr().err == f"{CLAUDE}/two: {code}\n"
+
+
+def test_codex_reset_times_seconds_apart_are_one_window(tmp_path):
+    reset = datetime(2026, 10, 9, 19, 52, 49, tzinfo=UTC)
+
+    def codex(percent, hours, seconds):
+        at = NOW - timedelta(hours=hours)
+        resets = reset + timedelta(seconds=seconds)
+        return UsageReading("codex", percent, 10080, resets, at, window=WEEKLY)
+
+    first, second, third = codex(88.0, 3, 0), codex(91.0, 2, 4), codex(92.0, 1, 1)
+    assert newest_reading("codex", [first, second, third]) == third
+    pool = tmp_path / "logins" / CODEX
+    for slot in ("slot-1", "slot-2"):
+        set_limit(enroll_slot(tmp_path, CODEX, slot, codex_secret()), UsageLimit(90.0), now=NOW)
+    mark_accounts(pool, CODEX, ["slot-1", "slot-2"], now=EARLIER)
+    for readings in ([first, second], [first, second, third]):
+        check_account(
+            pool / "slot-1",
+            f"{CODEX}/slot-1",
+            "codex",
+            state_root=tmp_path,
+            runs_dir=tmp_path / "runs",
+            results_repo=tmp_path / "repo",
+            now=NOW,
+            config=CONFIG,
+            readings=readings,
+        )
+    # The later reading of the same window adds no second hold beside the first.
+    for slot in ("slot-1", "slot-2"):
+        assert [c.end for c in read_schedule(pool / slot, now=NOW)] == [second.resets_at]
 
 
 def test_a_judge_whose_usage_cannot_be_kept_goes_on(tmp_path, capsys):

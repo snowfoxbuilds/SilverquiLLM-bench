@@ -20,8 +20,8 @@ import os
 import re
 import secrets
 import time
-from collections.abc import Iterator
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -33,9 +33,11 @@ from .login_pool import SECRET_FILE_LIMIT
 ACCOUNT_FILE = "account.json"
 KEY_FILE = ".account-key"
 LOCK_FILE = ".account.lock"
-SIGN_IN_FILE = "account-sign-in"
+SIGN_IN_FILE = "account-sign-in.json"
 KEY_BYTES = 32
 LOCK_WAIT = 10.0
+SIGN_IN_WAIT = 5.0
+"""The login plugin waits for its login to be stored, so a sign-in waits less."""
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _UNREADABLE = (KarnError, OSError, KeyError, TypeError, ValueError, RecursionError)
 
@@ -161,13 +163,18 @@ def _store(directory: Path, stored: AccountMark) -> None:
 
 
 def read_mark(directory: Path) -> AccountMark | None:
-    """The slot's mark; None when its account cannot be told or was never looked at."""
+    """The slot's mark; None when its account cannot be told or was never looked at, or while
+    a sign-in has yet to be told from it."""
+    if (Path(directory) / SIGN_IN_FILE).exists():
+        return None
     state = read_state(directory)
     return state if state is not None and state.account is not None else None
 
 
 def still_signed_in(directory: Path, before: AccountMark | None) -> bool:
     """Whether no sign-in has changed the slot's account since its state was ``before``."""
+    if (Path(directory) / SIGN_IN_FILE).exists():
+        return False
     now = read_state(directory)
     if (now and now.own_since) != (before and before.own_since):
         return False
@@ -177,55 +184,85 @@ def still_signed_in(directory: Path, before: AccountMark | None) -> bool:
     return now.account == before.account or now.key != before.key
 
 
-def _mark(
-    directory: Path, plugin_id: str, key: bytes, *, now: datetime, wait: float
-) -> AccountMark | None:
+@dataclass(frozen=True)
+class _SignIn:
+    """A sign-in that stored a login the marks do not know yet."""
+
+    at: datetime
+    moved: bool
+    """The login it replaced was of another account, or there was none. Where False, the ids
+    of one of the two could not be told, so only the marks can say."""
+
+
+def _unseen_sign_in(directory: Path, now: datetime) -> _SignIn | None:
+    path = directory / SIGN_IN_FILE
+    if not path.exists():
+        return None
+    try:
+        document = strict_json(read_regular(path, limit=4096))
+        if document["replaces"] is not None and document["replaces"] == _login_file(directory):
+            return None  # it was stopped before its login was stored
+        return _SignIn(_moment(document["at"]), document["moved"] is True)
+    except _UNREADABLE:
+        return _SignIn(now, False)
+
+
+def _login_file(directory: Path) -> list[int] | None:
+    """Which file holds the stored login; storing one always makes another."""
+    try:
+        info = os.stat(directory / "secret.json", follow_symlinks=False)
+    except OSError:
+        return None
+    return [info.st_ino, info.st_mtime_ns]
+
+
+def _stored_identity(directory: Path, plugin_id: str) -> tuple[str, str] | None:
     try:
         secret = strict_json(read_regular(directory / "secret.json", limit=SECRET_FILE_LIMIT))
     except KarnError:
-        secret = None
-    identity = _identity(plugin_id, secret)
-    known, now = read_state(directory), now.astimezone(UTC)
-    # Only a sign-in changes a slot's account. Without one, a new digest is a new key, or an
-    # id that a refreshed token spells differently, and ids that are gone are the login's.
-    signed_in = (directory / SIGN_IN_FILE).exists()
+        return None
+    return _identity(plugin_id, secret)
+
+
+def _mark(
+    directory: Path, plugin_id: str, key: bytes, *, now: datetime, wait: float
+) -> AccountMark | None:
+    """Bring one slot's mark up to date, under the lock every writer of marks holds."""
+    now = now.astimezone(UTC)
+    identity = _stored_identity(directory, plugin_id)
+    known = read_state(directory)
+    # Only a sign-in changes a slot's account, and it leaves word of it. Without that, a new
+    # digest is a new key or an id spelled differently, and missing ids are the login's fault.
+    sign_in = _unseen_sign_in(directory, now)
     name = _key_name(key)
     if identity is None:
-        if known is None or not signed_in:
-            return read_mark(directory)
-        if known.account is not None:
-            _store(directory, AccountMark(None, now, now, name))
-        return None
-    # JSON keeps the parts apart, so no two identities share one message.
-    message = json.dumps([plugin_id, *identity]).encode()
-    account = hmac.new(key, message, hashlib.sha256).hexdigest()
-    if known is not None and (known.account, known.key) == (account, name):
-        return read_mark(directory)
-    changed = signed_in and (known is not None or _first_sign_in(directory))
-    if changed:
-        stored = AccountMark(account, now, now, name)
-    elif known is not None and known.account is not None and known.key != name:
-        stored = replace(known, account=account, key=name)
+        found = AccountMark(None, sign_in.at, sign_in.at, name) if sign_in and known else known
     else:
-        stored = AccountMark(account, now, known.own_since if known is not None else None, name)
-    _store(directory, stored)
-    if changed and known is not None:
+        # JSON keeps the parts apart, so no two identities share one message.
+        message = json.dumps([plugin_id, *identity]).encode()
+        account = hmac.new(key, message, hashlib.sha256).hexdigest()
+        same = known is not None and (known.account, known.key) == (account, name)
+        if sign_in is not None and (sign_in.moved or not same):
+            changed = sign_in.moved or known is not None
+            found = AccountMark(account, sign_in.at, sign_in.at if changed else None, name)
+        elif same:
+            found = known
+        else:
+            # The old digest cannot vouch for the new one, so nothing older is lent.
+            found = AccountMark(account, now, known.own_since if known else None, name)
+    if found != known:
+        _store(directory, found)
+    if sign_in is not None and identity is not None and found.own_since == sign_in.at:
         # They rest on the account the slot has left. Whoever writes one looks at the mark
         # under the schedule's lock, so none can follow this for that account.
-        with contextlib.suppress(KarnError, OSError):
-            remove_usage_limit_holds(directory, now=now, wait=wait)
-    return read_mark(directory)
+        remove_usage_limit_holds(directory, now=now, wait=wait)
+    # Last, so whatever failed before this is done again at the next look.
+    (directory / SIGN_IN_FILE).unlink(missing_ok=True)
+    return found if found is not None and found.account is not None else None
 
 
 def _key_name(key: bytes) -> str:
     return hmac.new(key, b"name", hashlib.sha256).hexdigest()[:16]
-
-
-def _first_sign_in(directory: Path) -> bool:
-    try:
-        return read_regular(directory / SIGN_IN_FILE, limit=16) == b"first"
-    except KarnError:
-        return False
 
 
 def mark_accounts(
@@ -240,37 +277,51 @@ def mark_accounts(
     with _locked(root, wait):
         key = _key(root)
         for slot in slots:
-            with contextlib.suppress(OSError):  # one slot removed meanwhile leaves the others
-                mark = _mark(Path(pool) / slot, plugin_id, key, now=now, wait=wait)
+            directory = Path(pool) / slot
+            # A slot removed meanwhile, or whose schedule is busy, leaves the others.
+            with contextlib.suppress(KarnError, OSError):
+                mark = _mark(directory, plugin_id, key, now=now, wait=wait)
                 if mark is not None:
                     marks[slot] = mark
     return marks
 
 
-@contextlib.contextmanager
-def signing_in(directory: Path, plugin_id: str) -> Iterator[None]:
-    """Mark one slot around its sign-in, so a change of account counts from then.
+def store_signed_in(
+    directory: Path, plugin_id: str, secret: object, store: Callable[[], None]
+) -> None:
+    """``store`` the login a sign-in brought, so that a change of account counts from now.
 
-    A small file says that a sign-in ran until its login has been looked at, so a look that
-    fails here is made up for by the next Usage Limit check. No failure fails the sign-in.
+    Word of the change goes in first and comes out once the slot's mark holds it, all under
+    the lock of the marks, so a look finds the slot before the sign-in or after it, and one
+    that fails or never runs here is made up for by the next. Only ``store`` can fail this.
     """
     directory = Path(directory)
     if directory.parent.name != plugin_id:
-        yield
+        store()
         return
+    root, note, now = directory.parent.parent, directory / SIGN_IN_FILE, datetime.now(UTC)
+    before, after = _stored_identity(directory, plugin_id), _identity(plugin_id, secret)
+    replaces = _login_file(directory)
+    # One not seen yet may have been to a third account.
+    moved = replaces is None or None not in (before, after) or note.exists()
 
-    def look() -> None:
-        mark_accounts(directory.parent, plugin_id, [directory.name], now=datetime.now(UTC))
+    def leave_word(replaces: list[int] | None) -> None:
+        if before is None or before != after:
+            document = {"at": now.isoformat(), "moved": moved, "replaces": replaces}
+            with contextlib.suppress(KarnError, OSError):
+                write_private(note, canonical(document))
 
-    first = not (directory / "secret.json").exists()
-    if not first:
-        with contextlib.suppress(Exception):
-            look()
-    with contextlib.suppress(Exception):
-        write_private(directory / SIGN_IN_FILE, b"first" if first else b"again")
-    try:
-        yield
-    finally:
-        with contextlib.suppress(Exception):
-            look()
-            (directory / SIGN_IN_FILE).unlink(missing_ok=True)
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(_locked(root, SIGN_IN_WAIT))
+        except (KarnError, OSError):
+            # A look may run at any moment, so word comes only once it is true.
+            store()
+            leave_word(None)
+            return
+        leave_word(replaces)
+        try:
+            store()
+        finally:
+            with contextlib.suppress(KarnError, OSError):
+                _mark(directory, plugin_id, _key(root), now=now, wait=SIGN_IN_WAIT)

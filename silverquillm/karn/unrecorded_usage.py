@@ -8,6 +8,7 @@ with its spend only where the native CLI gave no weekly reading to cover it.
 from __future__ import annotations
 
 import contextlib
+import os
 import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
     from silverquillm.monitor.history import UsageReading
 
 USAGE_FILE = "unrecorded-usage.json"
+DAMAGED = "unrecorded_usage_unreadable"
 FILE_LIMIT = 1024 * 1024
 KEPT = timedelta(days=14)
 """A reading speaks for one week past its reset at most, and spend for one week."""
@@ -86,6 +88,22 @@ def read_unrecorded(directory: Path) -> UnrecordedUsage:
         return UnrecordedUsage(tuple(r for r in readings if r is not None), tuple(_spend(document)))
     except _UNREADABLE:
         return UnrecordedUsage()
+
+
+def is_damaged(directory: Path) -> bool:
+    """Whether the slot has unrecorded usage of which some or all cannot be read."""
+    if not os.path.lexists(Path(directory) / USAGE_FILE):
+        return False
+    try:
+        document = _document(directory)
+        kept = [window for window in WINDOWS if document.get(window) is not None]
+        return (
+            document.get("format") != 1
+            or any(_reading(document[window], window) is None for window in kept)
+            or len(_spend(document)) != len(document.get("spend", []))
+        )
+    except _UNREADABLE:
+        return True
 
 
 def reported_spend(provider: str | None, stdout: Path, model: str | None) -> Decimal:
@@ -153,8 +171,14 @@ def add_quietly(directory: Path, provider: str | None, **arguments) -> None:
     """``add_unrecorded``, its failure reported and never raised: it must not cost a judge its
     answers."""
     try:
+        if is_damaged(directory):  # and replaced below
+            _report(f"{Path(directory).parent.name}/{Path(directory).name}: {DAMAGED}")
         add_unrecorded(directory, provider, **arguments)
     except Exception as error:  # noqa: BLE001 -- only the estimate misses this usage.
         reason = str(error) if isinstance(error, KarnError) else type(error).__name__
-        with contextlib.suppress(Exception):  # nor may reporting it, on a closed stderr
-            print(f"unrecorded_usage_not_kept: {reason}", file=sys.stderr)
+        _report(f"unrecorded_usage_not_kept: {reason}")
+
+
+def _report(message: str) -> None:
+    with contextlib.suppress(Exception):  # nor may reporting it, on a closed stderr
+        print(message, file=sys.stderr)

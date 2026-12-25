@@ -13,6 +13,8 @@ from .live import LiveRun
 
 LIVE_CAP = 99.0
 WEEK = timedelta(days=7)
+RESET_JITTER = timedelta(minutes=1)
+"""Codex's readings of one window give reset times a few seconds apart."""
 
 
 def estimated_percent(run: LiveRun, history: Iterable[RunSummary], now: datetime) -> float | None:
@@ -78,7 +80,7 @@ def newest_reading(
 
     An untimed reading's run may have gone on long after it, so among readings of runs that
     overlap, the last to stop need not be the newest. Usage only rises within one window, so
-    there the highest reading with the same reset is. A timed reading is taken at its word,
+    there the highest reading of that window is. A timed reading is taken at its word,
     since a lower one after an early reset is right."""
     usable = [
         r
@@ -93,7 +95,7 @@ def newest_reading(
     newest = max(usable, key=lambda r: r.effective_at, default=None)
     if newest is None or newest.observed_at is not None:
         return newest
-    same_window = [r for r in usable if r.resets_at == newest.resets_at]
+    same_window = [r for r in usable if abs(r.resets_at - newest.resets_at) < RESET_JITTER]
     return max(same_window, key=lambda r: (r.utilization_percent, r.effective_at))
 
 

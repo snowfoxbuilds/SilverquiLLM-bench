@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import socket
+import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,6 +15,7 @@ import pytest
 
 from silverquillm.karn import host as host_module
 from silverquillm.karn import login, login_admin, login_pool
+from silverquillm.karn.accounts import mark_accounts, read_mark
 from silverquillm.karn.definition import KarnError, PluginArtifact, canonical, digest
 from silverquillm.karn.host import DockerHost
 from silverquillm.karn.login import (
@@ -27,6 +30,7 @@ from silverquillm.karn.login_pool import LoginPool, LoginPoolBusyError
 
 from . import test_karn_claude_login as claude_plugin
 from . import test_karn_login as codex_plugin
+from .test_karn_accounts import claude_secret, codex_secret
 from .test_karn_login_pool import enroll, pend
 
 PROVIDERS = {
@@ -326,3 +330,50 @@ def test_the_capacity_hint_counts_a_slot_blocked_while_it_looked(tmp_path, monke
     target = pool(tmp_path, "slot-1")
     blocked_on_release(monkeypatch, target.root / "slot-1")
     assert not target.has_claimable_slot()
+
+
+# ---- the slot's subscription account -----------------------------------------------------------
+
+
+def account_secret(agent: str, account: str) -> str:
+    """A stored login of ``account``, in the shape the provider's plugin writes."""
+    secret = {"codex": codex_secret, "claude": claude_secret}[agent](account)
+    return json.loads(secret)
+
+
+def test_only_a_login_the_sign_in_stores_can_change_the_slots_account(
+    tmp_path, plugin, monkeypatch
+):
+    artifact, python, *_ = plugin
+    plugin_id = artifact.row["id"]
+    agent = plugin_id.split("-")[1]
+    pool = LoginPool.of(tmp_path, plugin_id)
+    profile = pool.new_slot()
+    profile.set_secret("login.slot-1", account_secret(agent, "old"))
+    first = mark_accounts(pool.root, plugin_id, ["slot-1"], now=NOW)["slot-1"]
+
+    def stores(command, *, env, **options):
+        """The setup process, which stores its login through the host's callback."""
+        assert command[-1] == "--setup"
+        request = {
+            "token": env["THEOZOLITH_CALLBACK_TOKEN"],
+            "method": "set_secret",
+            "params": {"name": "login.slot-1", "value": account_secret(agent, "new")},
+        }
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.connect(env["THEOZOLITH_CALLBACK_SOCKET"])
+            connection.sendall(canonical(request) + b"\n")
+            assert json.loads(connection.makefile().readline()) == {"result": {"stored": True}}
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(login.subprocess, "run", stores)
+    host = DockerHost(docker=Stops(), plugin_cache=Path("/nonexistent"))
+    assert host.enroll_login(profile, artifact, executable=python) == 0
+    moved = read_mark(profile.directory)
+    assert moved.account != first.account and moved.own_since > NOW
+    # A run's login harvest goes the same way, but is no sign-in.
+    with profile.exclusive(), PluginProcess(artifact, python, profile) as process:
+        process.server.set_secret("login.slot-1", account_secret(agent, "respelled"))
+    assert read_mark(profile.directory) == moved
+    again = mark_accounts(pool.root, plugin_id, ["slot-1"], now=NOW)["slot-1"]
+    assert again.own_since == moved.own_since

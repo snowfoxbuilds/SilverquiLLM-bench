@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import os
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -127,6 +128,25 @@ def note_reset(directory: Path, *, now: datetime) -> list[Cooldown]:
     return remove_usage_limit_holds(directory, now=now)
 
 
+def _report_damage(ref: str, directory: Path) -> None:
+    """Name the slot's files that count as absent because they cannot be read."""
+    from . import accounts, unrecorded_usage
+
+    def twice(damaged: Callable[[], bool]) -> bool:
+        # A file replaced while it is being read looks damaged once.
+        return damaged() and damaged()
+
+    def lost(name: str, read: Callable[[Path], object]) -> bool:
+        return twice(lambda: os.path.lexists(directory / name) and read(directory) is None)
+
+    if lost(accounts.ACCOUNT_FILE, accounts.read_state):
+        _report(f"{ref}: login_account_unreadable")
+    if lost(RESET_FILE, read_reset):
+        _report(f"{ref}: usage_reset_unreadable")
+    if twice(lambda: unrecorded_usage.is_damaged(directory)):
+        _report(f"{ref}: {unrecorded_usage.DAMAGED}")
+
+
 @dataclass(frozen=True)
 class AccountSlot:
     directory: Path
@@ -146,10 +166,11 @@ def slots_of_account(directory: Path, login: str, *, now: datetime) -> dict[str,
     # A pre-pool login names no slot, and one elsewhere is in no pool.
     if (directory.parent.name, directory.name) != (plugin_id, slot):
         return found
+    names = enrolled_slots(directory.parent, plugin_id)
+    for name in names:
+        _report_damage(f"{plugin_id}/{name}", directory.parent / name)
     try:
-        marks = mark_accounts(
-            directory.parent, plugin_id, enrolled_slots(directory.parent, plugin_id), now=now
-        )
+        marks = mark_accounts(directory.parent, plugin_id, names, now=now)
     except (KarnError, OSError) as error:
         _report(f"{login}: login_accounts_not_compared: {_reason(error)}")
         return found

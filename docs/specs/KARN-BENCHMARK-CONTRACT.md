@@ -158,13 +158,16 @@ A profile may have a Usage Limit, a ceiling on its [Estimated Weekly Usage](RUN-
 An estimate rises only through runs and judges that hold a profile, so limits are checked when one releases its profile, the moment a Login Block is written, and when a recovery settles a login, and again whenever the operator sets or lowers one; a check needs no monitor running.
 Each check covers the profile and every other one signed in to the same subscription account, each against its own limit, since the provider meters the account and a slot's own last reading may be days older than another's.
 A failed check is reported and never fails the run or the judge, and one profile's failure leaves the others checked.
+A slot's account mark, early reset or unrecorded usage that cannot be read counts as absent, and the check names the slot and which it was on stderr (`login_account_unreadable`, `usage_reset_unreadable`, `unrecorded_usage_unreadable`), never its contents.
 
 Which slots of a pool share an account is told from their stored logins: the organization or workspace id together with the user's id, since members of one organization have allowances of their own.
 A check and a sign-in keep the answer beside each stored login (`account.json`) as a digest keyed with a random secret of the host, so that slots can be compared and nothing says which account it is; neither the ids nor the digest is ever printed, recorded, or written outside the state root.
 Only a sign-in changes a slot's account.
 The mark says since when the slot is known to be on its account, and other slots count its readings and spend only from then; after a sign-in to another account the slot's own older ones no longer count for itself either, and the `usage-limit` Cooldowns they left are removed.
-Anything else that changes what the host can tell, such as a lost or replaced key, a refreshed login that gives an id differently, or one a run left without its ids, never removes a Cooldown or a slot's own readings; at most the slots count apart until the next comparison.
-A sign-in whose comparison failed is made up for by the next check, since it leaves a note beside the login until then.
+Anything else that changes what the host can tell, such as a lost or replaced key, a refreshed login that gives an id differently, or one a run left without its ids, never removes a Cooldown or a slot's own readings; with a new key or a differing id, a slot lends the others only what it reads and spends from then on, since nothing shows that the account is the same.
+When a sign-in stores a login of another account, or one whose account cannot be compared with the last, it records that and when beside the login (`account-sign-in.json`) until the slot's mark holds it, storing and marking under one lock.
+A sign-in stopped or failing in between is thus made up for by the next check, dated from the sign-in and not from the check, and only once; one stopped before its login was stored changes nothing.
+Until then the slot counts alone.
 A check looks at a slot's mark once more while it holds the slot's Cooldown Schedule, so a slot signed in to another account during the check takes no Cooldown from the old one.
 A slot whose login never gave both ids is treated as on an account of its own.
 The check uses the same estimator as the monitor, so the figure the operator sees is the one that trips it; without a provider rate there is no estimate, and the limit never trips.

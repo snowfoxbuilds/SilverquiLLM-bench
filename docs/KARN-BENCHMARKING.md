@@ -142,7 +142,7 @@ silverquillm login limit --agent codex --clear --slots slot-2
 When a run or a review judge releases a slot, or a recovery settles its login, the host checks the slot's estimate, the one `top` shows; at or above the weekly ceiling it adds a `usage-limit` Cooldown until the weekly window's next reset (seven days when no reading tells when that is), and at or above the Fable ceiling one that holds back only Fable runs until the Fable limit's reset.
 Setting or lowering a limit checks it at once.
 A limit only keeps new runs off the slot: a run in flight is never stopped, so set the ceiling with room for what one run spends.
-A failed check is reported on stderr (`usage_limit_check_failed`) and never fails the run; without a `[usage_rates]` rate for the provider there is no estimate, and the limit never trips.
+A failed check is reported on stderr (`usage_limit_check_failed`) and never fails the run, and a line ending in `_unreadable` names a slot whose usage file is damaged and counts as absent; without a `[usage_rates]` rate for the provider there is no estimate, and the limit never trips.
 `login ls` shows each slot's limit, and `top --json` reports it as `usage_limit`.
 A `usage-limit` Cooldown can be removed like any other; the slot's next run checks again when it ends.
 
