@@ -1,5 +1,5 @@
 from engine.abilities import tap_cost
-from engine.card import ActivatedAbility, Land, ManaAbility
+from engine.card import ActivatedAbility, CreatureLand, ManaAbility
 from engine.card_queries import choose_object
 from engine.casting import pay_mana
 from engine.copying import become_copy
@@ -22,7 +22,7 @@ class HallOfEchoesAbility2:
 # endregion Printed abilities
 
 
-class HallOfEchoes(Land):
+class HallOfEchoes(CreatureLand):
 
     def __init__(self, **kwargs):
         defaults = {
@@ -32,7 +32,6 @@ class HallOfEchoes(Land):
         }
         defaults.update(kwargs)
         super().__init__(**defaults)
-        self.summoning_sick = True
 
     def get_mana_abilities(self):
         return [ManaAbility(tap_cost,

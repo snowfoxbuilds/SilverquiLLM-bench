@@ -44,28 +44,10 @@ class TimeStop(Instant):
 
     def on_resolve(self, game: "GameState") -> None:
         """End the turn — exile everything on the stack, clean up."""
-        # Exile all spells and abilities on the stack
-        stack_items = list(game.stack._items)  # noqa: SLF001
-        game.stack._items.clear()  # noqa: SLF001
+        from engine.stack import move_spell_off_stack
 
-        for stack_obj in stack_items:
-            card = getattr(stack_obj, "source", None)
-            if card is None:
-                continue
-            controller = getattr(stack_obj, "controller", None)
-            owner = getattr(card, "owner", controller)
-            # Check if this is a spell (card is in the stack zone) vs an ability
-            # For spells, exile the card. For abilities, just remove from stack.
-            is_spell_on_stack = False
-            if controller is not None:
-                stack_zone = controller.zones[Zone.STACK]
-                if stack_zone.contains(card):
-                    stack_zone.remove(card)
-                    is_spell_on_stack = True
-            # Only exile cards that were spells on the stack
-            if is_spell_on_stack and owner is not None:
-                exile = owner.zones[Zone.EXILE]
-                exile.add(card)
+        for stack_obj in list(game.stack.objects()):
+            move_spell_off_stack(game, stack_obj, Zone.EXILE)
 
         # Discard down to max hand size for active player
         active = game.active_player

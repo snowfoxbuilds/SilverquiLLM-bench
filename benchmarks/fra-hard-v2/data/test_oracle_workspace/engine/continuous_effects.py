@@ -421,6 +421,9 @@ class EffectManager:
         """Return all effects created by a given source object."""
         return [e for e in self._effects if e.source is source]
 
+    def __contains__(self, effect: Any) -> bool:
+        return any(e is effect for e in self._effects)
+
     def clear(self) -> None:
         """Remove all effects."""
         self._effects.clear()

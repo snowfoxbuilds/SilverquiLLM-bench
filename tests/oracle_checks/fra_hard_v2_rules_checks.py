@@ -1065,3 +1065,346 @@ def test_a_mana_ability_granted_after_the_loss_stays(steps, granted):
     printed = [ability.printed for ability in land.get_mana_abilities()]
     assert printed.count(EmrakulTheExigentDoomAbility5) == granted
     assert (ImprisonedInTheMoonAbility2 in printed) is not steps.endswith("end")
+
+
+# ---- costs that are paid with life, and the mana made for them
+
+def _exiled_by_inside_information(w, name, owner=None):
+    """A ``name`` that ``w.me`` may cast from exile this turn for life."""
+    from engine.casting import grant_cast_permission
+    card = cls(name)(owner=owner or w.you)
+    (owner or w.you).zones[Zone.EXILE].add(card)
+    grant_cast_permission(w.g, w.me, card, until_turn=w.g.turn_number, life_cost=True)
+    return card
+
+
+@pytest.mark.parametrize("name, life, left", [("Savannah Lions", 20, 19), ("Savannah Lions", 1, 0), ("Slaughter Pact", -1, -1)])
+def test_a_cast_for_life_offers_no_mana_ability(name, life, left):
+    """601.2g: its total cost has no mana payment. 119.4b: 0 life can be paid at any life total."""
+    w = World(["Swamp"], ["Savannah Lions"])
+    w.me.life = life
+    spell = _exiled_by_inside_information(w, name)
+    w.me.mana_pool.last_payment_colors.clear()
+    cast_spell(w.g, w.me, spell)
+    assert not [q for q in w.asked if "mana ability" in q.prompt]
+    assert (w.me.life, spell.colors_spent, w.where(spell)) == (left, [], [(0, Zone.STACK)])
+
+
+def test_a_spell_from_hand_can_be_cast_at_a_negative_life_total():
+    w = World([], [], ["Savannah Lions"])
+    w.me.life = -1
+    w.mana(w.me, WHITE=1)
+    cast_spell(w.g, w.me, w.all[0])
+    assert w.where(w.all[0]) == [(0, Zone.STACK)] and w.me.life == -1
+
+
+def test_more_life_than_the_player_has_cannot_be_paid():
+    from engine.casting import CastingError
+    w = World()
+    w.me.life = 0
+    spell = _exiled_by_inside_information(w, "Savannah Lions")
+    with pytest.raises(CastingError):
+        cast_spell(w.g, w.me, spell)
+    assert w.me.life == 0
+
+
+@pytest.mark.parametrize("first, life_when_asked", [("life", 18), ("additional cost", 20), (None, 20)])
+def test_the_caster_orders_the_life_and_the_discard(first, life_when_asked):
+    """601.2h"""
+    w = World([], [], ["Savannah Lions"])
+    spell = _exiled_by_inside_information(w, "Thrill of Possibility")
+    seen = []
+    w.says = {
+        "which cost": lambda q: [o for o in q.options if dict(o.attrs)["name"] == first] or None,
+        "discard": lambda q: seen.append(w.me.life),
+    }
+    cast_spell(w.g, w.me, spell)
+    assert (seen, w.me.life, w.where(w.all[0])) == ([life_when_asked], 18, [(0, Zone.GRAVEYARD)])
+
+
+@pytest.mark.parametrize("swamps", [1, 3])
+def test_mana_can_be_made_for_a_pact_that_cannot_be_paid(swamps):
+    """605.3a: and what was made stays when the player stops."""
+    from engine.events import BeginningOfUpkeepTriggeredEvent
+    w = World(["Swamp"] * swamps, ["Savannah Lions"], ["Slaughter Pact"])
+    lands, lions, pact = w.all[:swamps], w.all[swamps], w.all[swamps + 1]
+    w.says = {"target": w.pick(lions)}
+    cast_spell(w.g, w.me, pact)
+    w.resolve()
+    made = []
+
+    def make_one(q):
+        if made:
+            return []
+        made.append(q)
+        return [q.options[0]]
+    w.says = {"mana ability": make_one, "Pay {2}{B}": lambda q: [q.options[0]]}
+    w.g.trigger_manager.fire_event(w.g, BeginningOfUpkeepTriggeredEvent())
+    w.resolve()
+    assert made and w.me.has_lost and w.me.mana_pool.total() == 1 and [land.is_tapped for land in lands].count(True) == 1
+
+
+def test_a_grant_to_cast_from_the_graveyard_ends_as_the_card_leaves_it():
+    """400.7: exiled from there, it is cast by the permission it has in exile."""
+    from engine.priority import grant_graveyard_cast
+    w = World([], [], (), (), ["Savannah Lions"])
+    lions = w.all[0]
+    grant_graveyard_cast(w.g, w.me, lions)
+    move_to_zone(w.g, lions, Zone.GRAVEYARD, Zone.EXILE)
+    from engine.casting import grant_cast_permission
+    grant_cast_permission(w.g, w.me, lions, until_turn=w.g.turn_number, life_cost=True)
+    cast_spell(w.g, w.me, lions, from_zone=Zone.EXILE)
+    assert (w.where(lions), w.me.life) == ([(0, Zone.STACK)], 19)
+
+
+def test_a_rejected_cast_leaves_the_grant_to_cast_from_the_graveyard():
+    from engine.casting import CastingError
+    from engine.priority import grant_graveyard_cast
+    w = World(["Plains"], [], (), (), ["Savannah Lions"])
+    lions = w.all[1]
+    grant_graveyard_cast(w.g, w.me, lions)
+    w.says = {"mana ability": lambda q: []}
+    with pytest.raises(CastingError):
+        cast_spell(w.g, w.me, lions, from_zone=Zone.GRAVEYARD)
+    assert w.where(lions) == [(0, Zone.GRAVEYARD)]
+    w.says = {"mana ability": lambda q: [q.options[0]]}
+    cast_spell(w.g, w.me, lions, from_zone=Zone.GRAVEYARD)
+    assert w.where(lions) == [(0, Zone.STACK)]
+
+
+# ---- what a land or planeswalker keeps, or not, while it is and was a creature
+
+def _citizen(w, permanent):
+    """Witness Protection comes onto *permanent* while something else makes it a creature, and that ends."""
+    if permanent.name == "Hall of Echoes":
+        lions = _enter(w, w.me, "Savannah Lions")
+        become_copy(w.g, permanent, lions)
+        move_to_zone(w.g, lions, Zone.BATTLEFIELD, Zone.HAND)
+    else:
+        w.mana(w.me, COLORLESS=4 if permanent.name == "Soulstone Sanctuary" else 0)
+        w.use(permanent, 0)
+        w.resolve()
+    aura = w.enchant("Witness Protection", permanent)
+    during = set(permanent.subtypes), getattr(permanent, "all_creature_types", False)
+    cleanup_mechanical(w.g)
+    end_copy(permanent, w.g)
+    w.g.effect_manager.apply_all(w.g)
+    assert during == (set(permanent.subtypes), False) == ({"Citizen"}, False)
+    return aura
+
+
+def test_a_hall_keeps_its_counters_through_every_copy():
+    """122.1, 306.5c, 707.2"""
+    w = World(["Hall of Echoes", "Savannah Lions", "Sarkhan the Masterless", "Sanctum Lurker"])
+    hall, lions, sarkhan = w.all[:3]
+    become_copy(w.g, hall, sarkhan)
+    rules.add_counter(w.g, hall, "loyalty", 2)
+    become_copy(w.g, hall, lions)
+    rules.add_counter(w.g, hall, "+1/+1", 1)
+    assert (hall.counters, hall.power) == ({"loyalty": 2, "+1/+1": 1}, 3)
+    become_copy(w.g, hall, sarkhan)
+    assert (hall.counters, hall.loyalty) == ({"loyalty": 2, "+1/+1": 1}, 2)
+    end_copy(hall, w.g)
+    assert hall.counters == {"loyalty": 2, "+1/+1": 1}
+    become_copy(w.g, hall, lions)
+    assert hall.power == 3
+
+
+@pytest.mark.parametrize("name", ["Hall of Echoes", "Soulstone Sanctuary"])
+@pytest.mark.parametrize("was", ["Savannah Lions", "Sarkhan the Masterless"])
+def test_a_land_that_was_a_creature_returns_with_nothing(name, was):
+    """400.7, and 302.6 should it become a creature again."""
+    w = World([name, was, "Sanctum Lurker"])
+    land, other = w.all[:2]
+    if name == "Hall of Echoes":
+        become_copy(w.g, land, other)
+    rules.add_counter(w.g, land, "+1/+1", 1)
+    land.damage_marked = 1
+    assert not land.summoning_sick
+    move_to_zone(w.g, land, Zone.BATTLEFIELD, Zone.HAND)
+    move_to_zone(w.g, land, Zone.HAND, Zone.BATTLEFIELD)
+    assert (land.name, land.counters, land.damage_marked, land.summoning_sick) == (name, {}, 0, True)
+    rules.add_counter(w.g, land, "+1/+1", 1)
+    _citizen(w, land)
+    assert (land.power, land.toughness) == (2, 2)
+
+
+def test_counters_put_on_sarkhan_before_he_is_a_creature_count():
+    """122.1a"""
+    w = World(["Sarkhan the Masterless"])
+    sarkhan = w.all[0]
+    rules.add_counter(w.g, sarkhan, "+1/+1", 1)
+    for _ in range(2):
+        w.use(sarkhan, 0)
+        w.resolve()
+        w.g.effect_manager.apply_all(w.g)
+        assert (sarkhan.power, sarkhan.toughness, sarkhan.counters["+1/+1"]) == (5, 5, 1)
+        cleanup_mechanical(w.g)
+        assert CardType.CREATURE not in sarkhan.card_types and sarkhan.counters["+1/+1"] == 1
+        from engine.abilities import forget_loyalty_activations
+        forget_loyalty_activations(sarkhan)
+
+
+def test_a_second_copy_effect_keeps_the_prevention_of_combat_damage():
+    """615.1: the shield is on the permanent, whatever it copies."""
+    w = World(["Hall of Echoes", "Savannah Lions", "Llanowar Elves"], ["Savannah Lions"])
+    hall, lions, elves, blocker = w.all[:4]
+    become_copy(w.g, hall, lions)
+    hall.combat_damage_prevented = True
+    become_copy(w.g, hall, elves)
+    w.fight({hall: w.you}, {blocker: [hall]})
+    w.damage()
+    assert w.where(hall) == [(0, Zone.BATTLEFIELD)] and hall.damage_marked == 0
+    cleanup_mechanical(w.g)
+    assert not hall.combat_damage_prevented
+
+
+@pytest.mark.parametrize("name", ["Hall of Echoes", "Sarkhan the Masterless", "Soulstone Sanctuary"])
+def test_what_only_an_aura_makes_a_creature_fights(name):
+    """506.2, 509.1a: combat asks for the type."""
+    from engine.combat import _untapped_creatures
+    w = World([name], ["Savannah Lions"])
+    permanent = w.all[0]
+    aura = _citizen(w, permanent)
+    assert _untapped_creatures(w.g, w.me) == [permanent]
+    w.fight({permanent: w.you})
+    w.damage()
+    assert w.you.life == 19
+    move_to_zone(w.g, aura, Zone.BATTLEFIELD, Zone.HAND)
+    assert _untapped_creatures(w.g, w.me) == []
+
+
+# ---- entering, leaving together, and what comes back
+
+@pytest.mark.parametrize("token", [True, False])
+def test_what_enters_is_seen_with_its_continuous_effects(token):
+    """603.6a: a 3/3 that an anthem makes a 4/4 enters with power 4."""
+    w = World(["Anthem of Champions", "Garruk's Uprising"])
+    from cards.fdn.tokens import make_creature_token
+    before = len(w.me.zones[Zone.HAND].get_all())
+    if token:
+        rules.create_token(w.g, w.me, make_creature_token("Beast", {"Beast"}, [Color.GREEN], 3, 3))
+    else:
+        beast = make_creature_token("Beast", {"Beast"}, [Color.GREEN], 3, 3)
+        beast.is_token, beast.owner, beast.controller = False, w.me, w.me
+        w.me.zones[Zone.HAND].add(beast)
+        move_to_zone(w.g, beast, Zone.HAND, Zone.BATTLEFIELD)
+    w.resolve()
+    assert len(w.me.zones[Zone.HAND].get_all()) == before + 1
+
+
+def test_day_of_judgment_destroys_all_creatures_at_once():
+    """603.10a: the Bloodwitch sees each creature of her controller that dies with her."""
+    w = World(["Vengeful Bloodwitch", "Savannah Lions", "Savannah Lions"])
+    w.says = {"": lambda q: None}
+    spell = cls("Day of Judgment")(owner=w.you, controller=w.you)
+    spell.on_resolve(w.g)
+    w.resolve()
+    assert (w.me.life, w.you.life) == (23, 17)
+
+
+def test_the_owner_arranges_what_the_ward_sends_to_their_graveyard():
+    """404.3: the payer's own cards go in the order they chose, the others as their owner arranges them."""
+    w = World(["Savannah Lions", "Llanowar Elves", "Swamp"], ["Emrakul, the Exigent Doom"])
+    first, second, own, emrakul = w.all[:4]
+    for card in (first, second):
+        w.take(card, w.you)
+    own_cards = w.g.controlled_permanents(w.you)
+    assert first in own_cards and second in own_cards
+    w.says = {"Sacrifice three": w.pick(first, second, emrakul), "Order the cards": w.pick(second, first)}
+    assert emrakul.ward_cost(w.g, w.you)
+    assert w.me.zones[Zone.GRAVEYARD].get_all() == [second, first]
+
+
+@pytest.mark.parametrize("name", ["Herald of Eternal Dawn", "Arahbo, the First Fang"])
+def test_a_static_ability_works_again_when_its_source_returns(name):
+    w = World([name, "Helpful Hunter"])
+    source, cat = w.all[:2]
+
+    def works():
+        w.g.effect_manager.apply_all(w.g)
+        return w.me.cant_lose if name.startswith("Herald") else cat.power == 2
+
+    assert works()
+    move_to_zone(w.g, source, Zone.BATTLEFIELD, Zone.HAND)
+    assert not works()
+    move_to_zone(w.g, source, Zone.HAND, Zone.BATTLEFIELD)
+    assert works()
+
+
+@pytest.mark.parametrize("name", ["Erudite Wizard", "Homunculus Horde", "Mischievous Mystic"])
+def test_the_second_draw_of_the_turn_counts_the_draws_before_it_came(name):
+    w = World([])
+    rules.draw_card(w.g, w.me)
+    card = _enter(w, w.me, name)
+    rules.draw_card(w.g, w.me)
+    w.resolve()
+    assert (card.counters == {"+1/+1": 1}) if name == "Erudite Wizard" else len(w.g.controlled_permanents(w.me)) == 2
+    rules.draw_card(w.g, w.me)
+    w.resolve()
+    assert card.power == (3 if name == "Erudite Wizard" else card.base_power) and len(w.g.controlled_permanents(w.me)) <= 2
+
+
+def test_the_demon_searches_for_who_controlled_its_ability():
+    """603.3a: also once the Demon has gone to its owner's graveyard."""
+    w = World()
+    demon = _exiled_by_inside_information(w, "Rune-Scarred Demon")
+    cast_spell(w.g, w.me, demon)
+    resolve_top_of_stack(w.g)
+    rules.destroy(w.g, demon)
+    w.resolve()
+    assert w.where(demon) == [(1, Zone.GRAVEYARD)]
+    assert [len(p.zones[Zone.HAND].get_all()) for p in w.g.players] == [1, 0]
+
+
+@pytest.mark.parametrize("illegal", [0, 1])
+def test_felling_blow_without_one_of_its_targets(illegal):
+    """608.2b"""
+    w = World(["Savannah Lions"], ["Savannah Lions"], ["Felling Blow"])
+    mine, theirs, spell = w.all[:3]
+    w.mana(w.me, GREEN=3)
+    w.says = {"you control": w.pick(mine), "opponent controls": w.pick(theirs)}
+    cast_spell(w.g, w.me, spell)
+    rules.destroy(w.g, (mine, theirs)[illegal])
+    w.resolve()
+    assert (mine.counters, theirs.damage_marked) == ({"+1/+1": 1} if illegal else {}, 0)
+
+
+def test_celestial_armor_has_flash_in_every_zone():
+    w = World([], [], ["Celestial Armor"])
+    armor = w.all[0]
+    assert Keyword.FLASH in armor.keywords
+    w.mana(w.me, WHITE=3)
+    cast_spell(w.g, w.me, armor)
+    from engine.stack import move_spell_off_stack
+    move_spell_off_stack(w.g, w.g.stack.objects()[0])
+    assert w.where(armor) == [(0, Zone.GRAVEYARD)] and Keyword.FLASH in armor.keywords
+
+
+@pytest.mark.parametrize("zone", [Zone.EXILE, Zone.GRAVEYARD, Zone.HAND])
+def test_a_copy_of_a_card_ceases_to_exist_outside_the_stack_and_the_battlefield(zone):
+    """704.5e; the copy of a prepared permanent stays in exile (722.3c)."""
+    from engine.copying import copy_card
+    w = World(["Bloodline Recollector"], [], ["Savannah Lions"])
+    recollector, lions = w.all[:2]
+    copy = copy_card(lions, w.me)
+    w.me.zones[zone].add(copy)
+    from engine.preparation import prepare
+    if not getattr(recollector, "prepared", False):
+        prepare(w.g, recollector, lambda **kw: cls("Savannah Lions")(**kw))
+    w.settle()
+    assert w.where(copy) == [] and w.where(recollector.prepared_copy) == [(0, Zone.EXILE)] and w.where(lions) == [(0, Zone.HAND)]
+
+
+def test_only_a_creature_is_presented_with_power_and_toughness():
+    """208.3"""
+    w = World(["Hall of Echoes", "Savannah Lions", "Soulstone Sanctuary"])
+    hall, lions, sanctuary = w.all[:3]
+
+    def shown(card):
+        attrs = dict(w.g.refs.object_decision(card, zone="battlefield", controller_seat=0).attrs)
+        return attrs.get("power"), attrs.get("toughness")
+
+    assert [shown(card) for card in w.all[:3]] == [(None, None), (2, 1), (None, None)]
+    become_copy(w.g, hall, lions)
+    assert shown(hall) == (2, 1)

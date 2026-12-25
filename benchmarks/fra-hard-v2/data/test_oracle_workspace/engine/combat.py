@@ -128,7 +128,6 @@ def _can_attack(creature: Any) -> bool:
     - It has summoning sickness (``summoning_sick``) and does not have ``HASTE``.
     - A continuous effect has set ``_cant_attack`` (e.g. Pacifism).
     """
-    from engine.types import CardType
     if hasattr(creature, 'card_types') and CardType.CREATURE not in creature.card_types:
         return False
     if getattr(creature, "is_tapped", False):
@@ -159,7 +158,6 @@ def _can_block(blocker: Any, attacker: Any) -> bool:
       (e.g. Rogue's Passage).
     - If the attacker has flying, the blocker must have flying or reach.
     """
-    from engine.types import CardType
     if hasattr(blocker, 'card_types') and CardType.CREATURE not in blocker.card_types:
         return False
     if getattr(blocker, "is_tapped", False):
@@ -413,7 +411,7 @@ def _untapped_creatures(game: GameState, player: Player) -> list[Any]:
     since a permanent whose control changed stays in its owner's zone."""
     return [
         c for p in game.players for c in p.zones[Zone.BATTLEFIELD].get_all()
-        if hasattr(c, "base_power") and not getattr(c, "is_tapped", False)
+        if CardType.CREATURE in getattr(c, "card_types", ()) and not getattr(c, "is_tapped", False)
         and (getattr(c, "controller", None) or p) is player
     ]
 

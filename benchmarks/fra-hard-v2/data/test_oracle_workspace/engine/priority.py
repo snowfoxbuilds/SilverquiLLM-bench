@@ -230,13 +230,13 @@ class GraveyardCastPermission:
 
     player: Any
     turn: int
-    stint: int
+    epoch: int
 
 
 def grant_graveyard_cast(game: GameState, player: Player, card: Any) -> None:
     """Let *player* cast *card* from their graveyard this turn."""
     card._castable_from_graveyard = GraveyardCastPermission(
-        player, game.turn_number, game.refs.instance_id(card, Zone.GRAVEYARD.value)
+        player, game.turn_number, game.refs.zone_epoch(card)
     )
     game.graveyard_cast_grants.append(card)
 
@@ -249,15 +249,22 @@ def expire_graveyard_cast_grants(game: GameState) -> None:
     game.graveyard_cast_grants.clear()
 
 
-def _graveyard_cast_mode(game: GameState, player: Player, card: Any) -> CastMode | None:
-    """How *card* may be cast from *player*'s graveyard, if at all."""
+def holds_graveyard_cast_grant(game: GameState, player: Player, card: Any) -> bool:
+    """Whether *card* is the object in *player*'s graveyard that a
+    :func:`grant_graveyard_cast` of this turn lets them cast."""
     permission = getattr(card, "_castable_from_graveyard", None)
-    if (
+    return (
         isinstance(permission, GraveyardCastPermission)
         and permission.player is player
         and permission.turn == game.turn_number
-        and permission.stint == game.refs.instance_id(card, Zone.GRAVEYARD.value)
-    ):
+        and game.get_graveyard(player).contains(card)
+        and permission.epoch == game.refs.zone_epoch(card)
+    )
+
+
+def _graveyard_cast_mode(game: GameState, player: Player, card: Any) -> CastMode | None:
+    """How *card* may be cast from *player*'s graveyard, if at all."""
+    if holds_graveyard_cast_grant(game, player, card):
         return CastMode.NORMAL
     owner = getattr(card, "owner", None)
     if owner in (None, player) and flashback_costs(game, card):

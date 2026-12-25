@@ -1,6 +1,6 @@
 from engine.card import Instant
 from engine.card_queries import query_yes_no
-from engine.casting import could_pay, pay_mana
+from engine.casting import could_pay, may_make_mana, pay_mana
 from engine.events import BeginningOfUpkeepTriggeredEvent
 from engine.game import destroy
 from engine.protection import get_colors
@@ -57,7 +57,8 @@ class SlaughterPact(Instant):
         controller = self.controller
 
         def pay_or_lose(state):
-            if (could_pay(state, controller, UPKEEP_COST)
+            # A player may make mana for the cost even if it falls short (rule 605.3a).
+            if ((could_pay(state, controller, UPKEEP_COST) or may_make_mana(state, controller))
                     and query_yes_no(state, controller, 'Pay {2}{B}?', source_card=self)
                     and pay_mana(state, controller, UPKEEP_COST, self)):
                 return

@@ -87,7 +87,7 @@ class InspiringPaladin(Creature):
                 if getattr(obj, "plus_one_counters", 0) > 0:
                     obj.keywords = obj.keywords | Keyword.FIRST_STRIKE
 
-        if self._first_strike_effect_ref is None:
+        if self._first_strike_effect_ref not in game.effect_manager:
             self._first_strike_effect_ref = game.effect_manager.add(ContinuousEffect(
                 source=self,
                 layer=Layer.ABILITY,

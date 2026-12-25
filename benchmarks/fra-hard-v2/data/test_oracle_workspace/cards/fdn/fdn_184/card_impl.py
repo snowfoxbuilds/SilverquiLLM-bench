@@ -42,11 +42,8 @@ class RuneScarredDemon(Creature):
         kwargs.setdefault('rules_text', 'Flying\nWhen this creature enters, search your library for a card, put it into your hand, then shuffle.')
         super().__init__(**kwargs)
 
-    def _tutor(self, game: 'GameState') -> None:
-        """Search library for any card, put into hand, shuffle."""
-        controller = self.controller
-        if controller is None:
-            return
+    def _tutor(self, game: 'GameState', controller: Any) -> None:
+        """*controller* searches their library for any card, puts it into their hand, then shuffles."""
         library = controller.zones[Zone.LIBRARY]
         candidates = library.get_all()
         if not candidates:
@@ -72,6 +69,6 @@ class RuneScarredDemon(Creature):
         def _condition(game: Any, event: dict) -> bool:
             return event.permanent is source
 
-        def _effect(game: 'GameState') -> None:
-            source._tutor(game)
+        def _effect(game: 'GameState', controller: Any) -> None:
+            source._tutor(game, controller)
         game.trigger_manager.register(TriggerRegistration(event_type=EntersBattlefieldTriggeredEvent, condition=_condition, effect=_effect, source=self, controller=controller, printed=RuneScarredDemonAbility2))

@@ -506,6 +506,9 @@ def move_to_zone(
             card.register_triggers(game)
         if hasattr(card, "register_replacement_effects"):
             card.register_replacement_effects(game)
+        # What enters is seen with the continuous effects that apply to it (rule 603.6a).
+        if len(game.effect_manager) > 0:
+            game.effect_manager.apply_all(game)
         game.trigger_manager.fire_event(
             game,
             EntersBattlefieldTriggeredEvent(

@@ -91,7 +91,7 @@ class HeraldOfEternalDawn(Creature):
                 if player is not ctrl:
                     player.cant_win = True
 
-        if self._cant_lose_effect_ref is None:
+        if self._cant_lose_effect_ref not in game.effect_manager:
             self._cant_lose_effect_ref = game.effect_manager.add(ContinuousEffect(
                 source=self,
                 layer=Layer.ABILITY,

@@ -111,5 +111,5 @@ class GarruksUprising(Enchantment):
         game.trigger_manager.register(TriggerRegistration(event_type=EntersBattlefieldTriggeredEvent, condition=_condition, effect=_effect, source=self, controller=controller, printed=GarruksUprisingAbility3))
 
     def register_replacement_effects(self, game: GameState) -> None:
-        if self._effect_ref is None:
+        if self._effect_ref not in game.effect_manager:
             self._register_effect(game)
