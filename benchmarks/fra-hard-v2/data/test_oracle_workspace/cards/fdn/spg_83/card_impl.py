@@ -5,7 +5,6 @@ from engine.card import ActivatedAbility, Artifact, Creature, Enchantment, Insta
 from engine.card_queries import choose_object
 from engine.continuous_effects import ContinuousEffect, DURATION_END_OF_TURN, DURATION_PERMANENT, Layer, SubLayer
 from engine.types import CardType, Color, HybridManaSymbol, Keyword, ManaCost, ManaType, Supertype, Zone
-from engine.events import EntersBattlefieldTriggeredEvent
 if TYPE_CHECKING:
     from engine.game_state import GameState
     from cards.registry import CardRegistry
@@ -146,13 +145,8 @@ class FiendArtisan(Creature):
                 chosen = choose_object(game, controller, candidates, f'Search for creature with MV ≤ {x_value}', source_card=source)
                 if chosen is None:
                     chosen = candidates[0]
-                library.remove(chosen)
-                chosen.owner = chosen.owner or controller
                 chosen.controller = controller
                 from engine.zones import move_to_zone
-                game.get_battlefield(controller).add(chosen)
-                if hasattr(chosen, 'register_triggers'):
-                    chosen.register_triggers(game)
-                game.trigger_manager.fire_event(game, EntersBattlefieldTriggeredEvent(permanent=chosen, controller=controller))
+                move_to_zone(game, chosen, Zone.LIBRARY, Zone.BATTLEFIELD)
             library.shuffle(game)
         return [ActivatedAbility(cost=_cost, effect=_effect, description='{X}{B/G}, {T}, Sacrifice another creature: Search your library for a creature card with mana value X or less, put it onto the battlefield, then shuffle. Activate only as a sorcery.', printed=FiendArtisanAbility2)]

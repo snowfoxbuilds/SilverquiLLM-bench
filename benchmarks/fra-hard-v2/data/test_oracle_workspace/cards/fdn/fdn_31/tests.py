@@ -120,5 +120,5 @@ class TestBigfinBouncerBounce:
         assert trigger.targets == [their_bear]
         their_bear.controller = p1  # the trigger's controller now controls it
         resolve_top_of_stack(game)
-        assert game.get_battlefield(p2).contains(their_bear)  # not bounced
+        assert game.get_battlefield(p1).contains(their_bear)  # not bounced
         assert not game.get_hand(p2).contains(their_bear)

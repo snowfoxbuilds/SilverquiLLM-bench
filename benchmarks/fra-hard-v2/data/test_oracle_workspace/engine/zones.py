@@ -114,7 +114,7 @@ class ZoneContainer:
 class Battlefield(ZoneContainer):
     """One player's part of the battlefield, which is one zone that all players
     share (rule 400.1). A permanent is stored where it entered and stays there
-    when its control changes, but it is listed with what its controller controls.
+    when its control changes, but every query answers for who controls it.
     """
 
     def __init__(self, stored: ZoneContainer, player: Any, game: GameState) -> None:
@@ -124,7 +124,8 @@ class Battlefield(ZoneContainer):
         self._game = game
 
     def stored(self) -> list[Any]:
-        """The permanents that are kept here, whoever controls them."""
+        """The permanents that are kept here, whoever controls them: for moving
+        them and for looking at each permanent once."""
         return list(self._objects)
 
     def remove(self, obj: Any) -> None:
@@ -136,8 +137,8 @@ class Battlefield(ZoneContainer):
         raise ValueError(f"{obj!r} not in zone")
 
     def contains(self, obj: Any) -> bool:
-        """Whether *obj* is stored here or controlled by this player."""
-        return super().contains(obj) or any(item is obj for item in self.get_all())
+        """Whether this player controls *obj*."""
+        return any(item is obj for item in self.get_all())
 
     def get_all(self) -> list[Any]:
         return self._game.controlled_permanents(self._player)

@@ -77,6 +77,7 @@ def cleanup_mechanical(game: GameState) -> None:
     expire_cast_permissions(game)
     if hasattr(game, "effect_manager"):
         game.effect_manager.remove_expired(game)
+        game.trigger_manager.remove_expired()
         # Reapply remaining effects so the game state is consistent.
         game.effect_manager.apply_all(game)
 

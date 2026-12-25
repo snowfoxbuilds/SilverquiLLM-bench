@@ -225,6 +225,7 @@ class EffectManager:
     def __init__(self) -> None:
         self._effects: list[ContinuousEffect] = []
         self._next_timestamp: int = 1
+        self._applying: ContinuousEffect | None = None
 
     # ------------------------------------------------------------------
     # Public API
@@ -248,6 +249,16 @@ class EffectManager:
                 self._next_timestamp = effect.timestamp + 1
         self._effects.append(effect)
         return effect
+
+    def new_timestamp(self) -> int:
+        """The timestamp of something that begins now (rule 613.7)."""
+        self._next_timestamp += 1
+        return self._next_timestamp - 1
+
+    @property
+    def applying_timestamp(self) -> int:
+        """The timestamp of the effect being applied, or else of the last one."""
+        return self._applying.timestamp if self._applying is not None else self._next_timestamp - 1
 
     def remove(self, effect: ContinuousEffect) -> bool:
         """Remove a specific effect by identity.
@@ -346,8 +357,9 @@ class EffectManager:
         if control:
             first = sorted_effects.index(control[0])
             sorted_effects[first:first + len(control)] = _in_dependency_order(control)
-        for effect in sorted_effects:
-            effect.apply(game)
+        for self._applying in sorted_effects:
+            self._applying.apply(game)
+        self._applying = None
         from engine.planeswalker import refresh_granted_abilities
         refresh_granted_abilities(game)
         from engine.mana_grants import refresh_mana_grants

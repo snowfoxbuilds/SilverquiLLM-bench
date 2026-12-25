@@ -8,12 +8,12 @@ from engine.types import ManaType, Zone
 
 
 def grant_double_colorless(game, land, source, exile_epoch, printed=None):
-    """``land`` gains "{T}: Add {C}{C}" until ``source`` is cast from the exile
+    """``land`` gains "{T}: Add {C}{C}" from now on until ``source`` is cast from the exile
     stint ``exile_epoch``; the granted ability carries ``printed``, the class of
     the printed ability whose text defines it."""
     grant = {"land": land, "land_epoch": game.refs.zone_epoch(land),
              "source": source, "exile_epoch": exile_epoch, "active": True,
-             "printed": printed}
+             "printed": printed, "granted_at": game.effect_manager.new_timestamp()}
     if not hasattr(game, "linked_mana_grants"):
         game.linked_mana_grants = []
     game.linked_mana_grants.append(grant)
@@ -25,13 +25,13 @@ def _listed(getter, game):
 
 
 def _granted_mana_abilities(game, land):
-    printed_abilities = land._printed_mana_method
-
     def abilities():
-        result = _listed(printed_abilities, game)
+        result = _listed(land._printed_mana_method, game)
+        lost_at = getattr(land, "abilities_lost_at", None)
         for item in getattr(game, "linked_mana_grants", []):
             if (item["land"] is not land or not item["active"]
-                    or game.refs.zone_epoch(land) != item["land_epoch"]):
+                    or game.refs.zone_epoch(land) != item["land_epoch"]
+                    or (lost_at is not None and item["granted_at"] < lost_at)):
                 continue
 
             def cost(state, source):

@@ -12,7 +12,7 @@ CHARACTERISTICS = ("name", "mana_cost", "rules_text", "card_types", "subtypes", 
 
 # What an object has been through, kept in fields that its class does not set.
 OBJECT_STATE = ("was_cast", "cast_from_zone", "x_value", "chosen_targets", "colors_spent", "prepared", "prepared_copy",
-                "is_card_copy", "whole_card", "adventure_face", "zone_departure_callbacks", "lost_abilities",
+                "is_card_copy", "whole_card", "adventure_face", "zone_departure_callbacks", "abilities_lost_at",
                 "_controller_before_effects", "_subtypes_before_effects", "_colors_before_effects", "_game",
                 "get_activated_abilities", "get_loyalty_abilities", "get_mana_abilities")
 # What a permanent that stops being a copy keeps, whatever it is then.
@@ -105,7 +105,7 @@ def copy_card(card, player):
 def _end_copied_object(game, card):
     """Take back what *card* has as the object it is a copy of: its abilities,
     the effects of its static ones, its characteristics and its fields."""
-    game.trigger_manager.unregister(card)
+    game.trigger_manager.unregister_own(card)
     game.replacement_manager.unregister(card)
     for effect in game.effect_manager.get_effects_by_source(card):
         if effect.duration == DURATION_PERMANENT and not effect.bound_to:

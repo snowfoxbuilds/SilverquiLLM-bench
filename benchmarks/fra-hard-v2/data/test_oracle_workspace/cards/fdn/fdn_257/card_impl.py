@@ -59,6 +59,7 @@ class SolemnSimulacrum(ArtifactCreature):
 
     def register_triggers(self, game: GameState) -> None:
         from engine.triggers import TriggerRegistration
+        from engine.zones import move_to_zone
         from engine.game import draw_card
         source = self
 
@@ -73,11 +74,9 @@ class SolemnSimulacrum(ArtifactCreature):
                 chosen = basics[0]
             else:
                 chosen = choose_object(game, controller, basics, 'Choose a basic land to put onto the battlefield', source_card=source)
-            library.remove(chosen)
             chosen.controller = controller
             chosen.is_tapped = True
-            bf = game.get_battlefield(controller)
-            bf.add(chosen)
+            move_to_zone(game, chosen, Zone.LIBRARY, Zone.BATTLEFIELD)
             library.shuffle(game)
 
         def _dies_effect(game: GameState, controller: Any) -> None:

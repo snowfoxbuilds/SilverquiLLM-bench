@@ -52,7 +52,7 @@ class SphinxOfForgottenLore(Creature):
     def register_triggers(self, game: 'GameState') -> None:
         """Register attack trigger: grant flashback to instant/sorcery in graveyard."""
         from engine.stack import stint_checked_targets
-        from engine.triggers import TriggerRegistration, choose_trigger_targets
+        from engine.triggers import TriggerRegistration, choose_trigger_targets, register_delayed_trigger
         source = self
         controller = getattr(self, 'controller', None) or game.active_player
 
@@ -76,13 +76,10 @@ class SphinxOfForgottenLore(Creature):
                 chosen.has_flashback = True
                 chosen.flashback_cost = getattr(chosen, 'mana_cost', None)
 
-                def _cleanup_flashback(game: Any, event: dict) -> bool:
-                    return True
-
                 def _remove_flashback(game: 'GameState') -> None:
                     if hasattr(chosen, 'has_flashback'):
                         chosen.has_flashback = False
                     if hasattr(chosen, 'flashback_cost'):
                         del chosen.flashback_cost
-                game.trigger_manager.register(TriggerRegistration(event_type=EndOfTurnTriggeredEvent, condition=_cleanup_flashback, effect=_remove_flashback, source=source, controller=ctrl, printed=SphinxOfForgottenLoreAbility3))
+                register_delayed_trigger(game, EndOfTurnTriggeredEvent, ctrl, _remove_flashback, source=source, printed=SphinxOfForgottenLoreAbility3)
         game.trigger_manager.register(TriggerRegistration(event_type=AttacksTriggeredEvent, condition=_attack_condition, effect=_attack_effect, source=self, controller=controller, targeting=_targeting, printed=SphinxOfForgottenLoreAbility3))

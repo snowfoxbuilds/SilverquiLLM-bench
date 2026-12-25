@@ -1,5 +1,5 @@
 diff --git a/cards/fdn/fdn_156/card_impl.py b/cards/fdn/fdn_156/card_impl.py
-index 9d3587d..5b7e19c 100644
+index 97ad473..5b7e19c 100644
 --- a/cards/fdn/fdn_156/card_impl.py
 +++ b/cards/fdn/fdn_156/card_impl.py
 @@ -2,17 +2,15 @@
@@ -33,7 +33,7 @@ index 9d3587d..5b7e19c 100644
  def _is_on_battlefield(game: Any, obj: Any) -> bool:
      """Check if *obj* is on any player's battlefield."""
      for player in game.players:
-@@ -65,82 +60,6 @@ def _creature_land_planeswalker_targets(game: Any) -> list[Any]:
+@@ -65,83 +60,6 @@ def _creature_land_planeswalker_targets(game: Any) -> list[Any]:
      return targets
  
  
@@ -71,7 +71,7 @@ index 9d3587d..5b7e19c 100644
 -
 -    def getter(*_: Any) -> list[Any]:
 -        if _imprisoned(game, perm):
--            return [colorless] if name == "get_mana_abilities" else []
+-            return [colorless] if name in ("get_mana_abilities", "_printed_mana_method") else []
 -        # Resolved now, not at install: the permanent may have become a copy.
 -        own = before if before is not None else getattr(type(perm), name, None)
 -        if own is None:
@@ -92,9 +92,10 @@ index 9d3587d..5b7e19c 100644
 -    :func:`_imprisonable` once and answer by whether the permanent is still
 -    imprisoned when asked; ``_reset_characteristics`` never has to undo them.
 -    """
--    perm.keywords = Keyword(0)
--    perm.lost_abilities = True
+-    perm.lose_abilities(game)
 -    for name in _ABILITY_GETTERS:
+-        if name == "get_mana_abilities" and "_printed_mana_method" in perm.__dict__:
+-            name = "_printed_mana_method"  # the getter over it adds the granted ones
 -        has_getter = name == "get_mana_abilities" or hasattr(perm, name)
 -        if has_getter and not getattr(perm.__dict__.get(name), "imprisonable", False):
 -            setattr(perm, name, _imprisonable(game, perm, name))
@@ -116,7 +117,7 @@ index 9d3587d..5b7e19c 100644
  class ImprisonedInTheMoon(Aura):
      """Imprisoned in the Moon — {2}{U}.
  
-@@ -161,6 +80,9 @@ class ImprisonedInTheMoon(Aura):
+@@ -162,6 +80,9 @@ class ImprisonedInTheMoon(Aura):
              '"{T}: Add {C}" and loses all other card types and abilities.',
          )
          super().__init__(**kwargs)
@@ -126,7 +127,7 @@ index 9d3587d..5b7e19c 100644
  
      # -- targeting --------------------------------------------------------
  
-@@ -195,47 +117,110 @@ class ImprisonedInTheMoon(Aura):
+@@ -196,47 +117,110 @@ class ImprisonedInTheMoon(Aura):
          if not (ctypes & {CardType.CREATURE, CardType.LAND, CardType.PLANESWALKER}):
              return
          self.attached_to = target

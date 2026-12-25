@@ -59,7 +59,7 @@ class LastKnownInformation:
     attached_to: Any | None
     keywords: Keyword = Keyword(0)
     colors: frozenset[Color] = frozenset()
-    lost_abilities: bool = False
+    abilities_lost_at: int | None = None
 
 
 def snapshot(card: Any, zone: Zone) -> LastKnownInformation:
@@ -83,7 +83,7 @@ def snapshot(card: Any, zone: Zone) -> LastKnownInformation:
         attached_to=getattr(card, "attached_to", None),
         keywords=getattr(card, "keywords", Keyword(0)),
         colors=frozenset(get_colors(card)),
-        lost_abilities=getattr(card, "lost_abilities", False),
+        abilities_lost_at=getattr(card, "abilities_lost_at", None),
     )
 
 

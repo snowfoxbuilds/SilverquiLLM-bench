@@ -342,8 +342,8 @@ class CardImpl(GameObject):
         # Clear granted protections so they are reapplied by active effects.
         if hasattr(self, "protections"):
             self.protections = []
-        # Set by a layer 6 effect that makes this lose all its abilities.
-        self.lost_abilities: bool = False
+        # The timestamp of the last layer 6 effect that makes this lose all its abilities.
+        self.abilities_lost_at: int | None = None
         # A layer 4 or 5 effect that changes subtypes or colors keeps what it
         # found under these keys, so each recalculation starts from the values
         # it would have without the effect — whatever they have become since.
@@ -355,6 +355,17 @@ class CardImpl(GameObject):
                 self.__dict__.pop("colors", None)
             else:
                 self.colors = colors
+
+    @property
+    def lost_abilities(self) -> bool:
+        """Whether an effect has made this lose all its abilities."""
+        return self.abilities_lost_at is not None
+
+    def lose_abilities(self, game: GameState) -> None:
+        """Lose all abilities to the continuous effect that is being applied;
+        one granted later stays (rules 613.1f, 613.7)."""
+        self.keywords = Keyword(0)
+        self.abilities_lost_at = game.effect_manager.applying_timestamp
 
     def reset_for_zone_change(self) -> None:
         """Forget everything this object accumulated on the battlefield.

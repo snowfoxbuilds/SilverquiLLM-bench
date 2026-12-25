@@ -137,6 +137,10 @@ class TriggerRegistration:
         marker: For a delayed triggered ability, an object of its own that it
             is registered under: it does not end as *source* leaves, and it
             stays under *controller*, whoever controls *source* (rule 603.7d).
+        granted_at: When an effect gave *source* this ability, on the clock of
+            the continuous effects; ``None`` for one that is printed on it or
+            that it was made with. Set by :func:`grant_trigger`.
+        until_end_of_turn: Whether a granted ability ends in the cleanup step.
     """
 
     event_type: type[TriggeredEvent]
@@ -148,6 +152,8 @@ class TriggerRegistration:
     capture: Callable[..., Any] | None = None
     printed: type | None = None
     marker: Any = None
+    granted_at: int | None = None
+    until_end_of_turn: bool = False
 
 
 @dataclass(frozen=True)
@@ -243,6 +249,17 @@ class TriggerManager:
             self._held.append(source)
             return
         self._triggers = [t for t in self._triggers if (t.marker or t.source) is not source]
+
+    def unregister_own(self, source: Any) -> None:
+        """Remove the triggers of what *source* is, which it stops being, and
+        keep those that effects have given it."""
+        self._triggers = [
+            t for t in self._triggers if (t.marker or t.source) is not source or t.granted_at is not None
+        ]
+
+    def remove_expired(self) -> None:
+        """End the abilities granted until end of turn (rule 514.2)."""
+        self._triggers = [t for t in self._triggers if not t.until_end_of_turn]
 
     def fire_event(self, game: GameState, event: TriggeredEvent) -> None:
         """Fire an event: every matching trigger's occurrence waits, with the
@@ -463,6 +480,14 @@ class TriggerManager:
         self._triggers.clear()
 
 
+def grant_trigger(game: GameState, trigger: TriggerRegistration, *, until_end_of_turn: bool = False) -> None:
+    """Give the permanent ``trigger.source`` the triggered ability *trigger*
+    from now on: until it leaves the battlefield, or the turn ends."""
+    game.trigger_manager.register(replace(
+        trigger, granted_at=game.effect_manager.new_timestamp(), until_end_of_turn=until_end_of_turn,
+    ))
+
+
 def register_delayed_trigger(
     game: GameState,
     event_type: type[TriggeredEvent],
@@ -538,13 +563,14 @@ def _resolve_targeted(game: GameState, obj: StackObject, trigger: TriggerRegistr
 
 
 def _is_lost(trigger: TriggerRegistration, left: Any) -> bool:
-    """Whether *trigger* is an ability its source has printed on it and has lost
-    to an effect, now or as it *left* the battlefield (rules 113.10b, 603.10a).
-    A delayed ability, or one that another card set up, is not the source's to lose."""
+    """Whether *trigger* is an ability its source has lost to an effect, now or
+    as it *left* the battlefield (rules 113.10b, 603.10a). One granted after that
+    effect began stays (613.7), and a delayed one is not the source's to lose."""
+    lost_at = getattr(left if left is not None else trigger.source, "abilities_lost_at", None)
     return (
         trigger.marker is None
-        and getattr(left if left is not None else trigger.source, "lost_abilities", False)
-        and getattr(trigger.printed, "__module__", None) == type(trigger.source).__module__
+        and lost_at is not None
+        and (trigger.granted_at is None or trigger.granted_at < lost_at)
     )
 
 

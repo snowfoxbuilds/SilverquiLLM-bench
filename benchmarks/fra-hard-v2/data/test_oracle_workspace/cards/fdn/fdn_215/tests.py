@@ -174,7 +174,7 @@ class TestBushwhackFightRevalidation:
         resolve_stack(game)
         assert ours.damage_marked == 0
         assert theirs.damage_marked == 0
-        assert game.get_battlefield(p2).contains(theirs)
+        assert game.get_battlefield(p1).contains(theirs)
 
     def test_target_ceases_to_be_creature_before_resolution_no_fight(self):
         """Negative revalidation: one target stops being a creature before
