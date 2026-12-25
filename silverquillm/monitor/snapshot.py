@@ -55,7 +55,7 @@ from .output import (
     retained_lines,
     sampled_claude_readings,
 )
-from .pools import ProfileStatus, login_profiles
+from .pools import ProfileStatus, account_slots, login_profiles
 from .queue import QueuedBatch, batch_runs, dispatch_mode, ledger_status, queued_batches
 from .usage import UsageInputs, accountable, canonical_login, profile_usage
 
@@ -117,9 +117,11 @@ class ProfileView:
     fable_run: bool = False
     """The run holding this profile (``run_id``) is a Fable model's."""
     observed: tuple[UsageReading, ...] = ()
-    """The readings seen live for this profile that ``weekly`` and ``fable`` were estimated
-    from (``Monitor._observe``), which its records may not hold yet: a Usage Limit set from
-    the monitor is checked with them."""
+    """The readings seen live for this profile's account that ``weekly`` and ``fable`` were
+    estimated from (``Monitor._observe``), which its records may not hold yet: a Usage Limit
+    set from the monitor is checked with them."""
+    account_slots: tuple[str, ...] = ()
+    """The other slots signed in to the same subscription account."""
 
     @property
     def shown(self) -> WeeklyUsage | None:
@@ -556,7 +558,8 @@ class Monitor:
                     holder,
                     usage.fable,
                     holder is not None and is_fable(self._live[holder].run.candidate.model),
-                    tuple(observed.get(profile.ref, ())),
+                    tuple(inputs.shared(observed, profile.ref)),
+                    tuple(p.slot for p in account_slots(profile, profiles)),
                 )
             )
         return views

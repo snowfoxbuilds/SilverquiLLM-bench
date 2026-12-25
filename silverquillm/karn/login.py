@@ -633,16 +633,21 @@ def enroll_login(
     A successful sign-in lifts the slot's Login Block before the slot is released, so it
     never lifts a block a later owner of the slot wrote.
     """
-    from .login_block import unblock  # login_block builds on this module
+    from .accounts import mark_quietly  # both build on this module
+    from .login_block import unblock
 
     with profile.exclusive():
         executable = executable or install_plugin(artifact, cache, python=python)
         with PluginProcess(artifact, executable, profile) as plugin:
             _preserve_before_settling(profile, plugin, stop_and_confirm)
             recover_login(profile, plugin, stop_and_confirm, cleanup=cleanup)
+            fresh = not (profile.directory / "secret.json").exists()
+            if not fresh:
+                mark_quietly(profile.directory, artifact.row["id"])
             status = plugin.setup()
             if status == 0:
                 unblock(profile.directory)
+                mark_quietly(profile.directory, artifact.row["id"], signed_in=True, fresh=fresh)
             return status
 
 

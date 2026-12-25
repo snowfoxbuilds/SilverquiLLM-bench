@@ -1,0 +1,156 @@
+"""What a login spent in a container that leaves no Run Record, such as a review judge.
+
+A run's readings and spend reach the Estimated Weekly Usage through its record. A judge has
+none, so its newest readings are kept beside the stored login instead (``unrecorded-usage.json``),
+with its spend only where the native CLI gave no weekly reading to cover it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import sys
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from .cooldowns import is_fable
+from .definition import KarnError, canonical, read_regular, strict_json
+from .login import write_private
+from .pricing import price_requests
+from .subscription_usage import MAX_STDOUT_BYTES, json_lines, subscription_usage
+
+if TYPE_CHECKING:
+    from silverquillm.monitor.history import UsageReading
+
+USAGE_FILE = "unrecorded-usage.json"
+FILE_LIMIT = 1024 * 1024
+KEPT = timedelta(days=14)
+"""A reading speaks for one week past its reset at most, and spend for one week."""
+MAX_SPEND = 5000
+WINDOWS = {"weekly": "value", "fable": "fable"}
+_UNREADABLE = (
+    KarnError,
+    OSError,
+    KeyError,
+    TypeError,
+    ValueError,
+    OverflowError,
+    InvalidOperation,
+    RecursionError,
+)
+
+
+@dataclass(frozen=True)
+class UnrecordedUsage:
+    readings: tuple[UsageReading, ...] = ()
+    spend: tuple[tuple[int, Decimal, bool], ...] = ()
+    """``(timestamp_ms, usd, for a Fable model)``."""
+
+
+def _document(directory: Path) -> dict[str, Any]:
+    path = Path(directory) / USAGE_FILE
+    if not path.exists():
+        return {}
+    document = strict_json(read_regular(path, limit=FILE_LIMIT))
+    return document if isinstance(document, dict) and document.get("format") == 1 else {}
+
+
+def _reading(kept: object, window: str) -> UsageReading | None:
+    from silverquillm.monitor.history import usage_reading
+
+    if not isinstance(kept, dict) or not isinstance(kept.get("bound"), str):
+        return None
+    return usage_reading(kept.get("reading"), datetime.fromisoformat(kept["bound"]), window)
+
+
+def _spend(document: dict) -> list[tuple[int, Decimal, bool]]:
+    rows = []
+    for stamp, usd, fable in document.get("spend", []):
+        amount = Decimal(usd)
+        if type(stamp) is int and amount.is_finite() and amount >= 0:
+            rows.append((stamp, amount, fable is True))
+    return rows
+
+
+def read_unrecorded(directory: Path) -> UnrecordedUsage:
+    """The slot's unrecorded usage; an unreadable file is none."""
+    try:
+        document = _document(directory)
+        readings = (_reading(document.get(window), window) for window in WINDOWS)
+        return UnrecordedUsage(tuple(r for r in readings if r is not None), tuple(_spend(document)))
+    except _UNREADABLE:
+        return UnrecordedUsage()
+
+
+def reported_spend(provider: str | None, stdout: Path, model: str | None) -> Decimal:
+    """What a container's native CLI output says it cost: Claude Code's own totals, or Codex's
+    token counts at the bench's prices. Output that cannot be read or priced adds nothing."""
+    try:
+        content = read_regular(stdout, limit=MAX_STDOUT_BYTES)
+    except KarnError:
+        return Decimal(0)
+    total = Decimal(0)
+    if provider == "claude":
+        for row in json_lines(content, b'"total_cost_usd"'):
+            cost = row.get("total_cost_usd") if row.get("type") == "result" else None
+            if isinstance(cost, int | float) and not isinstance(cost, bool) and 0 <= cost < 1e6:
+                total += Decimal(str(cost))
+    elif provider == "codex":
+        turns = [
+            {"response_id": str(number), "thread_id": str(number), "model": model, "usage": usage}
+            for number, row in enumerate(json_lines(content, b'"turn.completed"'))
+            if row.get("type") == "turn.completed" and isinstance(usage := row.get("usage"), dict)
+        ]
+        total += sum((Decimal(p["usd"]) for p in price_requests(turns) if p["usd"]), Decimal(0))
+    return total
+
+
+def add_unrecorded(
+    directory: Path,
+    provider: str | None,
+    *,
+    codex: dict[str, Any] | None,
+    stdout: Path,
+    model: str | None,
+    now: datetime,
+) -> None:
+    """Keep what one such container reported, while its login is still held."""
+    measured = subscription_usage(provider, codex=codex, stdout=stdout)
+    try:
+        document = _document(directory)
+        spend = _spend(document)
+    except _UNREADABLE:
+        document, spend = {}, []
+    kept: dict[str, Any] = {"format": 1}
+    for window, key in WINDOWS.items():
+        found = {"reading": measured.get(key), "bound": now.astimezone(UTC).isoformat()}
+        for candidate in (found, document.get(window)):
+            try:
+                usable = _reading(candidate, window) is not None
+            except _UNREADABLE:
+                usable = False
+            if usable:
+                kept[window] = candidate
+                break
+    if measured.get("value") is None:
+        cost = reported_spend(provider, stdout, model)
+        if cost > 0:
+            spend.append((int(now.timestamp() * 1000), cost, is_fable(model)))
+    oldest = int((now - KEPT).timestamp() * 1000)
+    kept["spend"] = [
+        [stamp, format(usd, "f"), fable] for stamp, usd, fable in spend if stamp > oldest
+    ][-MAX_SPEND:]
+    write_private(Path(directory) / USAGE_FILE, canonical(kept))
+
+
+def add_quietly(directory: Path, provider: str | None, **arguments) -> None:
+    """``add_unrecorded``, its failure reported and never raised: it must not cost a judge its
+    answers."""
+    try:
+        add_unrecorded(directory, provider, **arguments)
+    except Exception as error:  # noqa: BLE001 -- only the estimate misses this usage.
+        reason = str(error) if isinstance(error, KarnError) else type(error).__name__
+        with contextlib.suppress(Exception):  # nor may reporting it, on a closed stderr
+            print(f"unrecorded_usage_not_kept: {reason}", file=sys.stderr)

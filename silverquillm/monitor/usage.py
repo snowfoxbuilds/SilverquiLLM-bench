@@ -29,7 +29,7 @@ from .history import (
 )
 from .live import RecordCache, live_runs
 from .locks import PROC_LOCKS, held_locks
-from .pools import ProfileStatus, login_profiles
+from .pools import ProfileStatus, account_slots, login_profiles
 
 Cost = tuple[int, Decimal]
 """``(timestamp_ms, usd)`` of one priced request."""
@@ -93,6 +93,8 @@ class UsageInputs:
     """The Fable limit counts only Fable requests (``weekly_usage``, window ``fable``)."""
     executions: dict[str, tuple[str, RunSummary]] = field(default_factory=dict)
     """Each recorded execution's Login Profile and the one record whose spend counts."""
+    profiles: list[ProfileStatus] = field(default_factory=list)
+    """Every enrolled profile, which says whose usage counts together (``sources``)."""
 
     @classmethod
     def from_records(
@@ -111,7 +113,13 @@ class UsageInputs:
         only. Only validated records count, so invalid evidence neither charges spend nor
         anchors usage.
         """
-        inputs = cls()
+        inputs = cls(profiles=profiles)
+        for profile in profiles:
+            inputs.readings[profile.ref].extend(profile.unrecorded.readings)
+            for stamp, usd, fable in profile.unrecorded.spend:
+                inputs.costs[profile.ref].append((stamp, usd))
+                if fable:
+                    inputs.fable_costs[profile.ref].append((stamp, usd))
         best: dict[str, tuple[tuple, str, RunSummary]] = {}
         both = [*((summary, False) for summary in published), *((s, True) for s in local)]
         for summary, local_copy in both:
@@ -140,6 +148,52 @@ class UsageInputs:
     def add_reading(self, login: str, reading: UsageReading) -> None:
         self.readings[login].append(reading)
 
+    def sources(self, login: str) -> list[tuple[str, datetime | None]]:
+        """The profiles whose readings and spend count for ``login``, itself first, each with
+        the moment they start to count, None for always.
+
+        A provider meters the account, so every profile signed in to the same one counts, but
+        only since it was known to be: what it saw or spent before may be another account's.
+        An early reset the operator reported on any of them voids everything up to it.
+        """
+        own = next((profile for profile in self.profiles if profile.ref == login), None)
+        if own is None:
+            return [(login, None)]
+        others = account_slots(own, self.profiles)
+        # A profile's older reset may be of an account it has since left.
+        resets = [
+            p.usage_reset
+            for p in (own, *others)
+            if p.account is not None and p.usage_reset and p.usage_reset >= p.account.since
+        ]
+        changed = own.account.since if own.account is not None and own.account.changed else None
+        found = [(login, [changed, own.usage_reset])]
+        found += [(other.ref, [other.account.since]) for other in others]
+        return [
+            (ref, max((m for m in (*since, *resets) if m is not None), default=None))
+            for ref, since in found
+        ]
+
+    def shared(
+        self, readings: Mapping[str, Iterable[UsageReading]], login: str
+    ) -> list[UsageReading]:
+        """Those of ``readings``, kept per profile, that count for ``login``."""
+        return [
+            reading
+            for ref, since in self.sources(login)
+            for reading in readings.get(ref, ())
+            if since is None or (reading.effective_at is not None and reading.effective_at > since)
+        ]
+
+    def spent(self, costs: Mapping[str, Iterable[Cost]], login: str) -> list[Cost]:
+        """Those of ``costs``, kept per profile, that count for ``login``."""
+        return [
+            cost
+            for ref, since in self.sources(login)
+            for cost in costs.get(ref, ())
+            if since is None or cost[0] > since.timestamp() * 1000
+        ]
+
 
 @dataclass(frozen=True)
 class ProfileUsage:
@@ -160,21 +214,27 @@ def profile_usage(
     rates: Mapping[str, Decimal],
     now: datetime,
 ) -> ProfileUsage:
-    readings = inputs.readings[login]
+    readings = inputs.shared(inputs.readings, login)
     fable = None
     if any(r.window == FABLE for r in readings):
         fable = weekly_usage(
-            login, provider, rates, readings, inputs.fable_costs[login], now, FABLE
+            login,
+            provider,
+            rates,
+            readings,
+            inputs.spent(inputs.fable_costs, login),
+            now,
+            FABLE,
         )
     return ProfileUsage(
-        weekly_usage(login, provider, rates, readings, inputs.costs[login], now),
+        weekly_usage(login, provider, rates, readings, inputs.spent(inputs.costs, login), now),
         fable,
         newest_reading(provider, readings, WEEKLY),
         newest_reading(provider, readings, FABLE),
     )
 
 
-def estimate_profile_usage(
+def estimate_account_usage(
     login: str,
     provider: str,
     *,
@@ -188,8 +248,9 @@ def estimate_profile_usage(
     execution: ExecutionSpend | None = None,
     now: datetime,
     proc_locks: Path = PROC_LOCKS,
-) -> ProfileUsage:
-    """One Login Profile's estimates as the monitor would show them, without a monitor.
+) -> dict[str, ProfileUsage]:
+    """The estimates of a Login Profile, first, and of every other one on its subscription
+    account, as the monitor would show them, without a monitor.
 
     It reads this host's records and the provisional spend of every unrecorded run in the
     run directory, as the monitor does; ``readings`` are live readings only the caller
@@ -223,8 +284,10 @@ def estimate_profile_usage(
         cache.applicable_records(),
         replacing=replacing,
     )
+    counted = [ref for ref, _ in inputs.sources(login)]
     for run in runs:
-        if run.login_profile != login or run.run_id in inputs.executions:
+        spender = canonical_login(run.login_profile, profiles)
+        if spender not in counted or run.run_id in inputs.executions:
             continue
         if run.run_id == replacing:
             continue
@@ -232,7 +295,7 @@ def estimate_profile_usage(
         if run.native_telemetry:
             cost.read_snapshot()
         inputs.add_costs(
-            login,
+            spender,
             ((row.timestamp_ms, row.usd) for row in cost.requests if row.usd is not None),
             run.candidate.model,
         )
@@ -240,4 +303,4 @@ def estimate_profile_usage(
         inputs.add_costs(login, execution.costs, execution.model)
     for reading in readings:
         inputs.add_reading(login, reading)
-    return profile_usage(login, provider, inputs, rates, now)
+    return {ref: profile_usage(ref, provider, inputs, rates, now) for ref in counted}

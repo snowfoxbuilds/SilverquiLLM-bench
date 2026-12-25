@@ -57,7 +57,7 @@ from .records import (
 from .snapshots import WorkspaceSnapshots, retain_git_history
 from .subscription_usage import codex_usage, subscription_usage
 from .subscription_usage import provider_for as usage_provider
-from .usage_limit import check_quietly, read_limit, run_readings, run_spend
+from .usage_limit import check_quietly, pool_has_limit, run_readings, run_spend
 
 
 class RunNeverLaunchedError(KarnError):
@@ -314,7 +314,7 @@ def _usage_limit_check(run_dir, inputs, *, results_repo, state_root, live=True, 
     telemetry = (inputs.get("native_telemetry") if isinstance(inputs, dict) else None) or {}
 
     def check(profile) -> None:
-        if not login or read_limit(profile.directory) is None:
+        if not login or not pool_has_limit(profile.directory):
             return
         # As the recovered record attributes it: a run from before adapters was Codex's.
         provider = usage_provider(login, telemetry.get("adapter", "codex"))

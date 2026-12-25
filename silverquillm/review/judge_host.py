@@ -13,6 +13,7 @@ import threading
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 from silverquillm.karn.definition import KarnError, canonical, load_candidate, strict_json
@@ -20,7 +21,8 @@ from silverquillm.karn.execution import _login_pool
 from silverquillm.karn.host import DockerHost
 from silverquillm.karn.login_pool import LoginPoolBusyError
 from silverquillm.karn.records import KarnIdentity
-from silverquillm.karn.subscription_usage import provider_for
+from silverquillm.karn.subscription_usage import codex_usage, provider_for
+from silverquillm.karn.unrecorded_usage import add_quietly
 from silverquillm.karn.usage_limit import check_quietly
 from silverquillm.safe_files import open_directory, read_regular_at
 
@@ -161,6 +163,14 @@ class JudgeContainers:
                 "format_version": 1,
                 "questions": [{"id": key, "prompt": prompt} for key, prompt in questions],
             }
+            provider = provider_for(pool.ref(profile), None) if profile is not None else None
+            sessions = {}
+
+            def after_stop(result, native_state):
+                # The login harvest after this hook clears the sessions.
+                if provider == "codex" and native_state is not None:
+                    sessions["codex"] = codex_usage(native_state)
+
             with self.lock:
                 self.live.add(run_id)
             try:
@@ -173,16 +183,25 @@ class JudgeContainers:
                     budget_seconds=self.budget,
                     login_profile=profile,
                     login_lock_held=profile is not None,
+                    after_stop=after_stop,
                 )
             finally:
                 with self.lock:
                     self.live.discard(run_id)
             if profile is not None:
-                login = pool.ref(profile)
+                # A judge leaves no Run Record to carry what it read and spent.
+                add_quietly(
+                    profile.directory,
+                    provider,
+                    codex=sessions.get("codex"),
+                    stdout=directory / "host" / "stdout.log",
+                    model=candidate.model,
+                    now=datetime.now(UTC),
+                )
                 check_quietly(
                     profile.directory,
-                    login,
-                    provider_for(login, None),
+                    pool.ref(profile),
+                    provider,
                     state_root=self.state_root,
                     runs_dir=self.results_dir,
                     results_repo=self.results_repo,

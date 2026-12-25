@@ -345,8 +345,9 @@ _Avoid_: "billed cost", "subscription cost" for this estimate
 
 **Estimated Weekly Usage** *(operations)*
 
-The share of one Login Profile's weekly subscription allowance that is used up, as the operator monitor estimates it (grilling 2026-10-07).
+The share of the weekly subscription allowance behind one Login Profile that is used up, as the operator monitor estimates it (grilling 2026-10-07).
 It starts from the provider's own newest usage reading for that Login Profile while that reading's weekly window lasts, and adds Run Cost observed since, converted at a host-configured provider rate.
+Login Profiles known to be signed in to one Subscription Account spend one allowance, so their readings and spend count together.
 For one week after the reading's reset it counts Run Cost from the reset; past that, or with no reading, it counts the last seven days' Run Cost.
 It is an operating aid, not a measurement of any Benchmark Run.
 
@@ -535,6 +536,13 @@ The host-local set of Login Profiles enrolled through one login plugin, such as 
 A run takes any free profile from its candidate's pool, so the number of profiles is the number of runs that provider can serve at once (grilling 2026-09-28).
 
 _Avoid_: "credential pool" (a profile holds one login, never a copied credential)
+
+**Subscription Account** *(operations)*
+
+The provider's account that a Login Profile is signed in to, whose allowance the provider meters; several Login Profiles of one Login Pool may be signed in to the same one.
+The host tells only whether two profiles share one, never which it is; a profile whose account cannot be told is treated as having its own.
+
+_Avoid_: "login" (one sign-in to it), "subscription" alone
 
 **Login Profile** *(operations)*
 
@@ -873,7 +881,7 @@ _Avoid_: "retry" (a Top-up queues fresh runs; a run is never retried in place)
 **Usage Limit** *(operations)*
 
 An operator's per-Login-Profile ceiling on its Estimated Weekly Usage, and optionally on its Fable limit, kept to reserve the rest of the subscription for other use (grilling 2026-11-18).
-When a run's release of the profile finds the estimate at or above the ceiling, a Cooldown is written until the window's next reset, or for seven days when no reading tells when that is; a Fable ceiling's Cooldown is scoped to Fable runs.
+When a run or a judge releases a profile and the estimate is at or above the ceiling of that profile, or of another on its Subscription Account, a Cooldown is written until the window's next reset, or for seven days when no reading tells when that is; a Fable ceiling's Cooldown is scoped to Fable runs.
 It gates only new runs, so runs in flight may carry the usage past it.
 
 _Avoid_: "quota", "budget" (a run's budget is its time limit), "cap" alone
@@ -936,7 +944,7 @@ _Avoid_: "persistent engine" (deprecated — implied per-card sequential accumul
 - The Base Set's Draft Set cards (FDN 001–291 + SPG 074–083) are validated via Replay Validation against 17lands GRE JSON data before scored benchmark runs.
 - A Pipeline Validation Run exercises the orchestration pipeline; its observations are retained as learning data alongside other run outcomes.
 - The existing publication pipeline requires a Promoted Candidate that verifies by recomputation and permits its knowledge to be published; these publication rules do not gate collection or analysis of Karn run data.
-- Each Login Profile has one Estimated Weekly Usage, fed by every Benchmark Run that used it, excluded runs included.
+- Each Login Profile has one Estimated Weekly Usage, fed by every Benchmark Run and judge that used it or another Login Profile of its Subscription Account, excluded runs included.
 - A Login Profile or a GPU Slot has one Cooldown Schedule, which may hold any number of Cooldowns, overlapping or not; it takes no new run while any of them is in force for that run (grilling 2026-11-18).
 - A Login Profile has at most one Usage Limit, with a weekly ceiling and an optional Fable ceiling (grilling 2026-11-18).
 - A Login Profile is under at most one Login Block at a time, independent of its Cooldown Schedule.

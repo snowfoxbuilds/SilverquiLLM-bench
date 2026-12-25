@@ -16,14 +16,14 @@ from silverquillm.monitor import costs
 from silverquillm.monitor.costs import EVENTS_FILE, ProvisionalCost
 from silverquillm.monitor.estimates import newest_reading
 from silverquillm.monitor.history import UsageReading
-from silverquillm.monitor.usage import ExecutionSpend, estimate_profile_usage, execution_spend
+from silverquillm.monitor.usage import ExecutionSpend, estimate_account_usage, execution_spend
 
 from .test_monitor import NOW, event, finishes, make_run, ms, publish, retain
 from .test_monitor_records import PROFILE, RATES, Host, at, claude_usage, fable_run, live_cost
 
 
 def estimate(host: Host, *, readings=(), login=PROFILE, execution=None):
-    return estimate_profile_usage(
+    found = estimate_account_usage(
         login,
         "claude",
         rates=RATES,
@@ -36,6 +36,7 @@ def estimate(host: Host, *, readings=(), login=PROFILE, execution=None):
         now=host.now,
         proc_locks=host.locks,
     )
+    return found[login]
 
 
 def figures(usage):
@@ -115,7 +116,7 @@ def test_a_callers_reading_anchors_the_estimate(tmp_path):
 
 def test_no_rate_means_no_estimate(tmp_path):
     host = Host(tmp_path)
-    found = estimate_profile_usage(
+    found = estimate_account_usage(
         PROFILE,
         "claude",
         rates={"codex": Decimal(5)},
@@ -126,7 +127,7 @@ def test_no_rate_means_no_estimate(tmp_path):
         now=host.now,
         proc_locks=host.locks,
     )
-    assert found.weekly is None and found.fable is None
+    assert found[PROFILE].weekly is None and found[PROFILE].fable is None
 
 
 def test_the_newest_reading_is_kept_after_its_reset_passes(tmp_path):

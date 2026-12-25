@@ -139,12 +139,26 @@ silverquillm login limit --agent claude --weekly 80 --fable 90 --all
 silverquillm login limit --agent codex --clear --slots slot-2
 ```
 
-When a run releases a slot, or a recovery settles its login, the host checks the slot's estimate, the one `top` shows; at or above the weekly ceiling it adds a `usage-limit` Cooldown until the weekly window's next reset (seven days when no reading tells when that is), and at or above the Fable ceiling one that holds back only Fable runs until the Fable limit's reset.
+When a run or a review judge releases a slot, or a recovery settles its login, the host checks the slot's estimate, the one `top` shows; at or above the weekly ceiling it adds a `usage-limit` Cooldown until the weekly window's next reset (seven days when no reading tells when that is), and at or above the Fable ceiling one that holds back only Fable runs until the Fable limit's reset.
 Setting or lowering a limit checks it at once.
 A limit only keeps new runs off the slot: a run in flight is never stopped, so set the ceiling with room for what one run spends.
 A failed check is reported on stderr (`usage_limit_check_failed`) and never fails the run; without a `[usage_rates]` rate for the provider there is no estimate, and the limit never trips.
 `login ls` shows each slot's limit, and `top --json` reports it as `usage_limit`.
 A `usage-limit` Cooldown can be removed like any other; the slot's next run checks again when it ends.
+
+Slots signed in to the same subscription account spend one allowance, so their readings and spend count together and each check covers all of them; give each slot its own limit.
+`login ls` names the slots a slot shares its account with (`same account as slot-2`), and `top --json` lists them as `account_slots`, null for a login whose account cannot be told, which counts alone.
+The slots are compared at a sign-in and at each limit check, and lend each other only what they read and spend from the first comparison on.
+
+When the provider resets the weekly usage early, the last reading would keep closing the slots.
+Tell the host, naming any one slot of the account:
+
+```bash
+silverquillm login usage-reset codex slot-1
+```
+
+That drops every reading and all spend up to now for all slots of the account and removes their `usage-limit` Cooldowns; Cooldowns of your own stay.
+A Claude run in flight at that moment may still report a reading from before the reset when it ends, since Claude's readings carry no time; run the command again if that closes the slots.
 
 On a host that lists `[model_server] gpu_slots`, a GPU Slot takes Cooldowns the same way, to keep its GPUs free for other work at set times; it is named by its `gpu_slots` value:
 
